@@ -32,6 +32,10 @@ are described on their GitHub Release pages.
   calls, including guarded Antigravity planner groups. Task reports show
   confirmed outcomes, unresolved samples and the overlap between request
   retries and Run redos. Tool retries count separately.
+- **Member attribution and corrections** (#188). Review the work attributed
+  to each item separately from whole linked Runs. Count shared members
+  once across a selection. Resolve delegated work or correct fixed members
+  after a Run ends without changing native records or old links.
 
 ### Upgrading
 
@@ -40,6 +44,8 @@ are described on their GitHub Release pages.
   projection with `art sync rebuild`. Existing Run files and links stay as
   written. Older Runs have no declared root runtime. Historical default
   statuses do not count as confirmation in the new outcome report.
+  Refresh the projection to layout 34. Review whole-file publication of
+  member changes with `publish --dry-run` and confirm with `--expect-scope`.
   The claim catalog refreshes to version 13. Validation and rebuild
   reject attempts assigned to another Run's logical tool call.
 - T3 request counts now require independent coverage. Cost estimates and

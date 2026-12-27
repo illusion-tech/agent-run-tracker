@@ -245,3 +245,11 @@ candidate-record = { $tokens } tokens model={ $model } { $key }
 cost-mixed = mixed bases (never summed directly)
 cost-basis-line = { $basis }{ $versions }
 pricelist-model-line = { $model } @ { $date } ({ $tier })  ·  checked { $checked }  ·  registry { $registry }
+label-member-work = Member work
+label-member = Member
+label-member-gaps = Member gaps
+member-summary = { $tasks }  ·  { $assigned } tokens  ·  { $shared } shared  ·  { $pooled } pending allocation  ·  { $unassigned } unassigned  ·  Tool attempts { $attempts }
+member-detail = Stored by { $owner }  ·  Agent { $actor }  ·  { $usage } tokens  ·  { $state }  ·  { $key }
+member-gaps = Pending allocation { $pending }  ·  Unknown agent { $unknown }  ·  Outside member scope { $other }
+member-included = Included
+member-outside = Excluded

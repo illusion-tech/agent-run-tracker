@@ -1484,6 +1484,12 @@ rejected. The launch record grants no permission to read a log.
   outcomes](#request-outcomes-and-retries). In either version, a supplied
   `source` must be `MODEL`. A transcript
   copy needs the same verified `--source-anchor` in both commands.
+- When the launch proves a disjoint native range and the two distinct
+  host threads but delegation is still unproven, supply
+  `--agent-ref unassigned`, `agent_ref: "unassigned"`, `host_thread_id`
+  and `root_host_thread_id`. Omit both delegation objects. Only the engine
+  is resolved. Without the independent launch or disjointness proof
+  stop at inspection.
 - For a T3 delegation to either engine set `agent_ref` to `child-1`
   or another positive decimal child number, use the child's host thread
   and include `delegation` with `delegation_id`, `parent_host_thread_id`
@@ -1753,6 +1759,112 @@ interpreting elapsed time. Only consistent intervals contribute to the
 observed sum. A measured zero remains zero. With no verified interval,
 `cumulative_ms` is null. Top-level task tool totals also include historical
 tool records. Historical defaults supply no terminal evidence.
+
+#### Member attribution and corrections
+
+`report task X --members` expands the effective assignments in
+`member_work.members`. Use `--json` to get the immutable `record_id`, storing
+Run and current `tasks`, `agent` and `phase` objects. The linked Run totals
+above this view always describe the original item X. Add one or more
+`--include-task Y` options to take a union **only in the member view**.
+All items must name the same repository.
+
+- `assigned` counts selected requests and tool attempts once, with the
+  attributable Token subtotal and its cost evidence. `shared` is a subset.
+  `pooled` describes groups with unresolved recipients. A pool contributes
+  to the union only if it contains every candidate. `unassigned` records
+  withdrawals without a successor. Never add these columns.
+- `observed_request_count` counts identified requests. An exact count needs
+  a matching independent inventory for the same population. A narrower
+  slice cannot inherit a Run's proof. `total_tokens` stays null when an
+  unresolved allocation or an out-of-scope measurement prevents a total.
+  A known subtotal can still be zero. Summaries, tree coverage and process
+  counters have no selectable request identities.
+- `report runs X --run P` and `report breakdown X --by agent` show the
+  storing Run and the effective executor. An agent is scoped to its Run.
+  The executor's declared role and the observed phase are separate.
+  `report doctor` lists membership gaps. In a frozen comparison, inspect
+  each group's `member_work` and the union in `all.member_work`. Work
+  spanning the group boundary is shown in `boundary`. It cannot increase
+  both groups' comparison subtotals.
+
+**Correct one request after the Run ends.** In this PowerShell 7 example,
+`$art` names the executable and `$common` contains `--repo demo --data-repo`
+and the directory argument. Use the original `$run`, UTC `$month`, linked
+`$item`, an independently verified `$verifiedKey` and a fresh reference
+`$independentReference` to the evidence. Choose a new private file `$proof`
+outside the data repository. The preview writes no Run records.
+
+```powershell
+$report = & $art --json @common report task $item --members | ConvertFrom-Json -Depth 40
+$row = @($report.member_work.members | Where-Object {
+    $_.storing_run -eq $run -and $_.record_id -eq $verifiedKey
+})
+if ($row.Count -ne 1) { throw 'Check the Run and member key' }
+$change = @{
+    schema_version = 1
+    run_id = $run
+    observation = @{
+        source = 'member_change'
+        dataset = 'demo'
+        reason = 'correct'
+        evidence_id = $independentReference
+        edits = @(@{
+            record_id = $verifiedKey
+            before = $row[0].tasks
+            after = @{ axis = 'tasks'
+                       tasks = @('gh:example/demo#2')
+                       shared = $false }
+        })
+    }
+}
+$change | ConvertTo-Json -Depth 30 | Set-Content -LiteralPath $proof -Encoding utf8NoBOM
+& $art --json @common ingest evidence --run $run --year-month $month --evidence-file $proof
+```
+
+Check `projected_run.before` and `after` for each affected item, including
+agents, phases and estimated costs. Check the unchanged Run links, the
+whole file and the dependencies in `publication`. Only after review repeat
+the last command with `--expect-selection` and the returned selection.
+Keep the same private input. After a competing change, inspect the current
+assignment and re-evaluate the evidence. Never refresh a digest blindly.
+
+**Allowed changes.** Supply a sorted, unique task list. One task is
+exclusive. Two or more with `shared: true` are explicitly shared. With
+`shared: false` they form a pool. Use `bind` for an initial fixed scope
+within existing links, `correct` for an independently verified replacement
+(including an item in the same dataset never linked to the ended Run), and
+`withdraw` with an empty task list or null agent or phase to remove an
+assignment. Copy the complete corresponding cursor into `before`. Each
+entry in `edits` covers exactly one record and axis. A phase uses
+`{"axis":"phase","phase":"review"}` or another Run role. A tool attempt
+has its own key. Selecting a request never selects all its tools.
+
+**Resolve a delegate.** Register the child with the verified parent
+(`run start --parent P`), entry surface and root runtime. Use the original
+Run P for corrections. Set `after` to `{"axis":"agent","agent":"C:root"}`
+with the full child Run ID in place of C. For the example host launch above
+include the following object as `observation.delegation`. Replace all
+example identifiers with observed values.
+
+```json
+{
+  "target_run": "run_01k6z8f7q2w9x4m3n5p6q7r8sa",
+  "parent_thread_id": "host-A",
+  "child_thread_id": "host-B",
+  "delegation_id": "delegation-A",
+  "first": 3,
+  "last": 3
+}
+```
+
+Use inclusive native positions. A first-level native Codex delegation
+requires `native_codex: true` and the native parent and child thread IDs.
+A handoff, common session, matching amount or model cannot prove a
+delegation. For an independently verified local root, use the storing
+Run ID followed by `:root`. This cannot convert a hosted delegate into
+the root. ART checks the consistency of the evidence. The operator
+remains responsible for the source of each assertion.
 
 #### Preview identity and selection
 
@@ -2046,7 +2158,7 @@ JSONL and JSON files of the dataset, idempotently, and reports `db` and
 ```text
 art publish (--task <TASK_ID> | --run <RUN_ID>) --via <pr|push>
             [--auto-merge [--merge-method <merge|rebase|squash>]]
-            [--remote <NAME>] [--base-branch <BRANCH>] [--dry-run]
+            [--remote <NAME>] [--base-branch <BRANCH>] [--dry-run | --expect-scope <SELECTION>]
 ```
 
 `art publish` sends the records of one unit to the remote of the data
@@ -2059,6 +2171,20 @@ work item, Runs that link other work items too included, and the PR, task and
 link records of the work item. `--run` selects one Run file. ART refuses a Run
 that has not ended (`run_not_ended`) or links no work item
 (`run_without_work_item`), and a unit that selects nothing.
+
+**Corrected members.** Task selection follows original links and both
+sides of [member changes](#member-attribution-and-corrections), even
+after a withdrawal. A file can contain work for several items. Review
+`files`, `member_scope.affected_tasks` and `member_scope.required_runs`
+with `--dry-run`. Every delegated endpoint in the history must be selected
+or already present at the baseline. A missing endpoint stops the
+publication. Review the missing Run separately. After obtaining permission
+for the whole scope, repeat the same publication with
+`--expect-scope <member_scope.selection>` in place of `--dry-run`.
+A changed remote, base branch, baseline commit, selection or file
+requires fresh review. Push URLs must point to the reviewed repository,
+including with `--via push`. An unchanged unit needs no additional
+confirmation.
 
 **Steps.** The working tree, index and branch of the data repository do not
 change.

@@ -252,7 +252,7 @@ pub(crate) fn check_run(records: &HashMap<String, EventEnvelope>) -> Result<(), 
                 ledger.insert(&event.run_id, f)?;
             }
             EventPayload::ExecutionEvidence {
-                fact: ExecutionFact::Outcome(_),
+                fact: ExecutionFact::Outcome(_) | ExecutionFact::MemberChange(_),
             } => (),
             EventPayload::RequestCompleted { .. }
             | EventPayload::DesktopUsage { .. }

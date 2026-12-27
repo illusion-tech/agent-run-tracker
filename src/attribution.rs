@@ -1,0 +1,557 @@
+//! Immutable member edits. A cursor is local to one original record and one
+//! axis. A second successor of that cursor is never a later "winner".
+use crate::{
+    execution::{HostedMember, record_digest},
+    identity::{DesktopRecord, PublicAnchor, RecordKey, T3_DESKTOP},
+    schema::{EventEnvelope, EventPayload, ExecutionFact, MetricMode, MetricScope, RunRole},
+    work_item::{Datasets, parse_work_item, work_item_violation},
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+type Result<T> = std::result::Result<T, &'static str>;
+pub(crate) const KEYS: &[&str] = &[
+    "kind",
+    "dataset",
+    "reason",
+    "evidence",
+    "delegation",
+    "edits",
+    "snapshot",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reason {
+    Bind,
+    Correct,
+    Withdraw,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Delegation {
+    pub target_run: String,
+    pub target_start: PublicAnchor,
+    pub parent_thread: PublicAnchor,
+    pub child_thread: PublicAnchor,
+    pub delegation: PublicAnchor,
+    pub first: u64,
+    pub last: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "axis", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Value {
+    /// A set with more than one candidate needs affirmative sharing evidence.
+    Tasks {
+        tasks: Vec<String>,
+        shared: bool,
+    },
+    Agent {
+        agent: Option<String>,
+    },
+    Phase {
+        phase: Option<RunRole>,
+    },
+}
+
+impl Value {
+    pub fn tasks(&self) -> &[String] {
+        match self {
+            Self::Tasks { tasks, .. } => tasks,
+            _ => &[],
+        }
+    }
+
+    fn valid(&self) -> bool {
+        match self {
+            Self::Tasks { tasks, shared } => {
+                (!shared || tasks.len() >= 2)
+                    && tasks.windows(2).all(|w| w[0] < w[1])
+                    && tasks.iter().all(|s| parse_work_item(s).is_ok())
+            }
+            Self::Agent { agent: Some(agent) } => agent.split_once(':').is_some_and(|(id, who)| {
+                crate::run_id::validate_run_id(id).is_ok()
+                    && (who == "root"
+                        || who.strip_prefix("child-").is_some_and(|s| {
+                            s.parse::<u32>().is_ok_and(|i| i > 0 && i.to_string() == s)
+                        }))
+            }),
+            _ => true,
+        }
+    }
+
+    fn empty(&self) -> bool {
+        match self {
+            Self::Tasks { tasks, .. } => tasks.is_empty(),
+            Self::Agent { agent } => agent.is_none(),
+            Self::Phase { phase } => phase.is_none(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Cursor {
+    pub key: String,
+    pub digest: PublicAnchor,
+    pub value: Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Edit {
+    pub record_id: String,
+    pub before: Cursor,
+    pub after: Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Change {
+    pub dataset: String,
+    pub reason: Reason,
+    pub evidence: PublicAnchor,
+    pub delegation: Option<Delegation>,
+    pub edits: Vec<Edit>,
+    /// Binds the reviewed local inputs, never a path or an upstream ID.
+    pub snapshot: PublicAnchor,
+}
+
+impl Change {
+    pub fn tasks(&self) -> impl Iterator<Item = &String> {
+        self.edits
+            .iter()
+            .flat_map(|edit| edit.before.value.tasks().iter().chain(edit.after.tasks()))
+    }
+
+    pub(crate) fn valid(&self) -> bool {
+        crate::layout::validate_repo_key(&self.dataset).is_ok()
+            && !self.edits.is_empty()
+            && self.delegation.as_ref().is_none_or(|d| {
+                crate::run_id::validate_run_id(&d.target_run).is_ok()
+                    && d.first <= d.last
+                    && d.parent_thread != d.child_thread
+            })
+            && self.edits.iter().all(|e| {
+                RecordKey::decode(&e.record_id).is_ok()
+                    && RecordKey::decode(&e.before.key).is_ok()
+                    && e.before.value.valid()
+                    && e.after.valid()
+                    && std::mem::discriminant(&e.before.value) == std::mem::discriminant(&e.after)
+                    && (self.reason == Reason::Withdraw) == e.after.empty()
+                    && (e.after != e.before.value
+                        || self.reason == Reason::Bind && e.before.key == e.record_id)
+            })
+    }
+
+    pub(crate) fn check_dataset(&self, key: &str, datasets: Option<&Datasets>) -> Result<()> {
+        if self.dataset != key
+            || self
+                .tasks()
+                .any(|t| work_item_violation(datasets, key, t).is_some())
+        {
+            return Err("member_work_item_elsewhere");
+        }
+        Ok(())
+    }
+}
+
+/// Recheck the other endpoints under the repository writer lock. No other
+/// Run file is rewritten, even for a child registered after its parent.
+pub(crate) fn check_append<'a>(
+    root: &std::path::Path,
+    dataset: &str,
+    owner: &str,
+    events: impl Iterator<Item = &'a EventEnvelope>,
+    datasets: Option<&Datasets>,
+) -> Result<()> {
+    use crate::layout::{ReadLayout, repo_sources, repos_dir};
+    let repos = repos_dir(root);
+    let mut layout = ReadLayout::new(&repos);
+    let mut graph = Graph::default();
+    let mut run = Run::default();
+    for event in events {
+        if let Some(c) = change(event) {
+            c.check_dataset(dataset, datasets)?;
+        }
+        run.observe(event)?;
+    }
+    graph.add(owner, &run);
+    for file in repo_sources(&mut layout, Some(&repos.join(dataset)))
+        .map_err(|_| "invalid_member_dataset")?
+        .runs
+    {
+        let id = file
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .ok_or("invalid_member_run")?;
+        if id == owner {
+            continue;
+        }
+        let mut other = Run::default();
+        let contents = std::fs::read_to_string(&file).map_err(|_| "unreadable_member_run")?;
+        for line in contents.lines().filter(|s| !s.trim().is_empty()) {
+            let e: EventEnvelope = serde_json::from_str(line).map_err(|_| "invalid_member_run")?;
+            if e.run_id != id {
+                return Err("invalid_member_run");
+            }
+            other.observe(&e)?;
+        }
+        graph.add(id, &other);
+    }
+    graph.check()
+}
+
+pub fn change(e: &EventEnvelope) -> Option<&Change> {
+    match &e.payload {
+        EventPayload::ExecutionEvidence {
+            fact: ExecutionFact::MemberChange(c),
+        } => Some(c),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Seed {
+    pub origin: PublicAnchor,
+    pub tool: bool,
+    request: Option<PublicAnchor>,
+    tasks: Option<Cursor>,
+    actor: Option<Cursor>,
+    phase: Option<Cursor>,
+}
+
+#[derive(Default, Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Header {
+    pub start: Option<PublicAnchor>,
+    parent: Option<String>,
+    t3: bool,
+    runtime: Option<String>,
+    root: Option<PublicAnchor>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Edge {
+    proof: Delegation,
+    runtime: String,
+    native: bool,
+}
+
+#[derive(Default, Debug, Serialize, Deserialize)]
+pub(crate) struct Run {
+    pub header: Header,
+    pub linked: BTreeSet<String>,
+    pub affected: BTreeSet<String>,
+    pub seeds: BTreeMap<String, Seed>,
+    hosts: BTreeMap<String, HostedMember>,
+    subjects: BTreeMap<PublicAnchor, String>,
+    evidence: BTreeSet<PublicAnchor>,
+    edges: Vec<Edge>,
+}
+
+impl Run {
+    pub fn has_execution_context(&self) -> bool {
+        self.header.t3 || !self.hosts.is_empty()
+    }
+
+    pub fn changed(&self) -> bool {
+        !self.evidence.is_empty()
+    }
+
+    pub fn runtime_for(&self, id: &str) -> Option<String> {
+        self.host(id).map(|m| m.runtime_id.clone())
+    }
+
+    fn host(&self, id: &str) -> Option<&HostedMember> {
+        let request = self
+            .seeds
+            .get(id)?
+            .request
+            .as_ref()
+            .and_then(|s| self.subjects.get(s))
+            .map_or(id, String::as_str);
+        self.hosts.get(request)
+    }
+
+    pub fn cursors(&self, owner: &str, id: &str) -> [Cursor; 3] {
+        let seed = &self.seeds[id];
+        let host = self.host(id);
+        let initial = |value: Value| {
+            let launch = matches!(value, Value::Agent { .. })
+                .then_some(host)
+                .flatten();
+            let scope = serde_json::to_string(&(owner, id, &seed.origin, &value, launch))
+                .expect("member scope");
+            Cursor {
+                key: id.into(),
+                digest: PublicAnchor::derive("art-member-v1", &scope),
+                value,
+            }
+        };
+        [
+            seed.tasks.clone().unwrap_or_else(|| {
+                initial(Value::Tasks {
+                    tasks: self.linked.iter().cloned().collect(),
+                    shared: false,
+                })
+            }),
+            seed.actor.clone().unwrap_or_else(|| {
+                initial(Value::Agent {
+                    agent: host
+                        .filter(|h| h.agent_ref != "unassigned")
+                        .map(|m| format!("{owner}:{}", m.agent_ref)),
+                })
+            }),
+            seed.phase
+                .clone()
+                .unwrap_or_else(|| initial(Value::Phase { phase: None })),
+        ]
+    }
+
+    fn verify_transfer(&self, id: &str, target: &str, proof: &Delegation) -> Result<Edge> {
+        let host = self.host(id).ok_or("missing_delegation")?;
+        let position = match RecordKey::decode(&host.record_id) {
+            Ok(RecordKey::CodexDesktop {
+                record: DesktopRecord::Position(n),
+                ..
+            }) => n,
+            Ok(RecordKey::Antigravity { step, .. }) => step,
+            _ => return Err("missing_delegation"),
+        };
+        let native = host.native_parent.is_some();
+        let (parent, child) = if let Some(parent) = &host.native_parent {
+            let key = RecordKey::decode(&host.record_id).map_err(|_| "missing_delegation")?;
+            (
+                parent.clone(),
+                key.anchor().ok_or("missing_delegation")?.clone(),
+            )
+        } else {
+            (host.root_thread.clone(), host.host_thread.clone())
+        };
+        if target != format!("{}:root", proof.target_run)
+            || host.agent_ref == "root"
+            || parent != proof.parent_thread
+            || child != proof.child_thread
+            || host
+                .delegation
+                .as_ref()
+                .is_some_and(|d| *d != proof.delegation)
+            || !(proof.first..=proof.last).contains(&position)
+        {
+            return Err("invalid_delegation");
+        }
+        Ok(Edge {
+            proof: proof.clone(),
+            runtime: host.runtime_id.clone(),
+            native,
+        })
+    }
+
+    fn apply(&mut self, event: &EventEnvelope, c: &Change) -> Result<()> {
+        if !c.valid() || self.header.start.is_none() || !self.evidence.insert(c.evidence.clone()) {
+            return Err("invalid_member_change");
+        }
+        let receipt = record_digest(event);
+        let mut touched = BTreeSet::new();
+        let mut edge = None;
+        for edit in &c.edits {
+            let id = &edit.record_id;
+            if !self.seeds.contains_key(id) {
+                return Err("unknown_member");
+            }
+            let index = match &edit.after {
+                Value::Tasks { tasks, .. } => {
+                    if c.reason == Reason::Bind && tasks.iter().any(|t| !self.linked.contains(t)) {
+                        return Err("unlinked_member_task");
+                    }
+                    0
+                }
+                Value::Agent { agent } => {
+                    if let Some(actor) = agent {
+                        if actor == &format!("{}:root", event.run_id) {
+                            // A missing or delegated hosted subject must never fall back to the storing root.
+                            if self.header.t3 && self.host(id).is_none_or(|m| m.agent_ref != "root")
+                            {
+                                return Err("invalid_delegation");
+                            }
+                        } else {
+                            let d = c.delegation.as_ref().ok_or("missing_delegation")?;
+                            edge = Some(self.verify_transfer(id, actor, d)?);
+                        }
+                    }
+                    1
+                }
+                Value::Phase { .. } => 2,
+            };
+            if !touched.insert((id, index)) || self.cursors(&event.run_id, id)[index] != edit.before
+            {
+                return Err("stale_member_binding");
+            }
+            if c.reason == Reason::Bind && edit.before.key != *id {
+                return Err("member_already_bound");
+            }
+            let cursor = Cursor {
+                key: event.ingest_event_id.clone(),
+                digest: receipt.clone(),
+                value: edit.after.clone(),
+            };
+            let seed = self.seeds.get_mut(id).expect("checked member");
+            match index {
+                0 => seed.tasks = Some(cursor),
+                1 => seed.actor = Some(cursor),
+                _ => seed.phase = Some(cursor),
+            }
+        }
+        if edge.is_some() != c.delegation.is_some() {
+            return Err("unused_delegation");
+        }
+        self.edges.extend(edge);
+        self.affected.extend(c.tasks().cloned());
+        Ok(())
+    }
+
+    pub fn observe(&mut self, e: &EventEnvelope) -> Result<()> {
+        let mut attempt = None;
+        let tool = match &e.payload {
+            EventPayload::RunStarted {
+                parent_run_id,
+                harness_id,
+                ..
+            } => {
+                self.header.parent.clone_from(parent_run_id);
+                self.header.start = Some(record_digest(e));
+                self.header.t3 = harness_id == T3_DESKTOP;
+                return Ok(());
+            }
+            EventPayload::TaskLinked { task_id } => {
+                self.linked.insert(task_id.clone());
+                return Ok(());
+            }
+            EventPayload::ExecutionEvidence {
+                fact: ExecutionFact::RootRuntimeDeclared(r),
+            } => {
+                self.header.runtime = Some(r.runtime_id.clone());
+                return Ok(());
+            }
+            EventPayload::ExecutionEvidence {
+                fact: ExecutionFact::HostedMember(m),
+            } => {
+                self.header.root = Some(m.root_thread.clone());
+                self.subjects.insert(m.subject(), m.record_id.clone());
+                self.hosts.insert(m.record_id.clone(), *m.clone());
+                return Ok(());
+            }
+            EventPayload::ExecutionEvidence {
+                fact: ExecutionFact::CodexMeter(f),
+            } => {
+                // Only the independently identified native rows can be selected.
+                // A process counter or an unassigned residual is not a request.
+                if let crate::codex_meter::Reading::Rollout { requests } = &f.reading {
+                    for request in requests {
+                        let id = request.key(&f.scope).encode();
+                        let origin = PublicAnchor::derive(
+                            "art-native-member-v1",
+                            &serde_json::to_string(&(&f.scope, &f.launch, request))
+                                .expect("meter request"),
+                        );
+                        self.seeds.entry(id).or_insert(Seed {
+                            origin,
+                            tool: false,
+                            request: None,
+                            tasks: None,
+                            actor: None,
+                            phase: None,
+                        });
+                    }
+                }
+                return Ok(());
+            }
+            EventPayload::ExecutionEvidence {
+                fact: ExecutionFact::MemberChange(c),
+            } => return self.apply(e, c),
+            EventPayload::ExecutionEvidence {
+                fact: ExecutionFact::Outcome(f),
+            } => {
+                let crate::outcomes::Fact::ToolAttempt { request, .. } = f.as_ref() else {
+                    return Ok(());
+                };
+                attempt.clone_from(request);
+                true
+            }
+            EventPayload::ToolCallCompleted { .. } => true,
+            EventPayload::RequestCompleted { provenance, .. }
+                if provenance.metric_mode == MetricMode::Delta
+                    && provenance.scope != MetricScope::RunTree
+                    && RecordKey::decode(&e.ingest_event_id).is_ok_and(|k| {
+                        k.names_request()
+                            && k.entity(&e.run_id) == format!("{}:{}", e.run_id, e.ingest_event_id)
+                            && !(provenance.scope == MetricScope::RunSelf
+                                && provenance.source == crate::identity::CODEX_DESKTOP)
+                    }) =>
+            {
+                false
+            }
+            _ => return Ok(()),
+        };
+        self.seeds
+            .entry(e.ingest_event_id.clone())
+            .or_insert_with(|| Seed {
+                origin: record_digest(e),
+                tool,
+                request: attempt,
+                tasks: None,
+                actor: None,
+                phase: None,
+            });
+        Ok(())
+    }
+}
+
+/// Cross-file checks are deferred until the complete dataset is available.
+/// Keep revoked endpoints too. They remain dependencies of the history.
+#[derive(Default)]
+pub(crate) struct Graph {
+    headers: BTreeMap<String, Header>,
+    edges: Vec<(String, Edge)>,
+}
+
+impl Graph {
+    pub fn add(&mut self, id: &str, run: &Run) {
+        self.headers.insert(id.to_owned(), run.header.clone());
+        self.edges
+            .extend(run.edges.iter().cloned().map(|e| (id.to_owned(), e)));
+    }
+
+    pub fn check(&self) -> Result<()> {
+        let mut threads = BTreeMap::new();
+        for (owner, edge) in &self.edges {
+            let d = &edge.proof;
+            let child = self
+                .headers
+                .get(&d.target_run)
+                .ok_or("missing_member_endpoint")?;
+            if !child.t3
+                || child.parent.as_ref() != Some(owner)
+                || child.start.as_ref() != Some(&d.target_start)
+                || child.runtime.as_ref() != Some(&edge.runtime)
+                || (!edge.native && child.root.as_ref().is_some_and(|t| t != &d.child_thread))
+                || threads
+                    .insert(&d.target_run, &d.child_thread)
+                    .is_some_and(|prev| prev != &d.child_thread)
+            {
+                return Err("invalid_member_endpoint");
+            }
+            let mut seen = BTreeSet::new();
+            let mut current = Some(&d.target_run);
+            while let Some(id) = current {
+                if !seen.insert(id) {
+                    return Err("member_delegation_cycle");
+                }
+                current = self.headers.get(id).and_then(|h| h.parent.as_ref());
+            }
+        }
+        Ok(())
+    }
+}

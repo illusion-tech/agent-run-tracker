@@ -3,6 +3,7 @@
 use super::{invalid, read, stale, usable};
 use crate::{CliError, GlobalOpts, RunTarget, UserConfig, resolve_run_target};
 use agent_run_tracker::{
+    attribution,
     execution::{ANTIGRAVITY_RUNTIME, CODEX},
     identity::{ANTIGRAVITY, AntigravityPart, CODEX_DESKTOP, PublicAnchor, RecordKey, T3_DESKTOP},
     observations::{Inventory, Response, codex_response, instance, subject},
@@ -41,6 +42,13 @@ struct Input {
 #[derive(Deserialize)]
 #[serde(tag = "source", rename_all = "snake_case", deny_unknown_fields)]
 enum Observation {
+    MemberChange {
+        dataset: String,
+        reason: attribution::Reason,
+        evidence_id: String,
+        edits: Vec<attribution::Edit>,
+        delegation: Option<Transfer>,
+    },
     RequestRetry {
         previous: Entry,
         next: Entry,
@@ -277,6 +285,7 @@ impl NativeTool {
 impl Observation {
     fn facts(self) -> Option<Vec<ExecutionFact>> {
         match self {
+            Self::MemberChange { .. } => None,
             Self::RequestRetry {
                 previous,
                 next,
@@ -369,7 +378,188 @@ impl Observation {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Transfer {
+    target_run: String,
+    parent_thread_id: String,
+    child_thread_id: String,
+    delegation_id: String,
+    first: u64,
+    last: u64,
+    #[serde(default)]
+    native_codex: bool,
+}
+
+impl Transfer {
+    fn verify(self, db: &TelemetryDb) -> Option<attribution::Delegation> {
+        if !usable(&self.parent_thread_id)
+            || !usable(&self.child_thread_id)
+            || !usable(&self.delegation_id)
+        {
+            return None;
+        }
+        let (thread, proof) = if self.native_codex {
+            (CODEX_DESKTOP, "art-codex-delegation-v1")
+        } else {
+            ("art-t3-thread-v1", "art-t3-delegation-v1")
+        };
+        Some(attribution::Delegation {
+            target_start: db.member_endpoint(&self.target_run).ok()??,
+            target_run: self.target_run,
+            parent_thread: PublicAnchor::derive(thread, &self.parent_thread_id),
+            child_thread: PublicAnchor::derive(thread, &self.child_thread_id),
+            delegation: PublicAnchor::derive(proof, &self.delegation_id),
+            first: self.first,
+            last: self.last,
+        })
+    }
+}
+
+fn check_members(target: &RunTarget, held: &str, raw: &str, input: Observation) -> Option<Checked> {
+    use agent_run_tracker::{
+        layout::repos_dir,
+        store::RunFilter,
+        work_item::{Datasets, work_item_violation},
+    };
+    use std::collections::BTreeSet;
+    let Observation::MemberChange {
+        dataset,
+        reason,
+        evidence_id,
+        edits,
+        delegation,
+    } = input
+    else {
+        return None;
+    };
+    if dataset != target.repo || !usable(&evidence_id) {
+        return None;
+    }
+    let mut db = TelemetryDb::open_in_memory().ok()?;
+    db.load_repo_dir(&repos_dir(&target.root).join(&dataset))
+        .ok()?;
+    let datasets = Datasets::load(&target.root).ok()?;
+    let evidence = PublicAnchor::derive("art-member-proof-v1", &evidence_id);
+    let mut tasks = BTreeSet::new();
+    let mut prior = None;
+    let mut events = vec![];
+    for line in held.lines().filter(|s| !s.trim().is_empty()) {
+        let e: EventEnvelope = serde_json::from_str(line).ok()?;
+        if e.run_id != target.id {
+            return None;
+        }
+        if let EventPayload::TaskLinked { task_id } = &e.payload {
+            tasks.insert(task_id.clone());
+        }
+        if let Some(c) = attribution::change(&e) {
+            tasks.extend(c.tasks().cloned());
+            if c.evidence == evidence {
+                prior = Some((e.clone(), c.snapshot.clone()));
+            }
+        }
+        events.push(e);
+    }
+    let transfer = match delegation {
+        Some(d) => Some(d.verify(&db)?),
+        None => None,
+    };
+    let mut change = attribution::Change {
+        dataset,
+        reason,
+        evidence,
+        edits,
+        delegation: transfer,
+        snapshot: PublicAnchor::derive("art-member-review-v1", held),
+    };
+    let original_links: BTreeSet<_> = events
+        .iter()
+        .filter_map(|event| match &event.payload {
+            EventPayload::TaskLinked { task_id } => Some(task_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    tasks.extend(change.tasks().cloned());
+    if tasks.is_empty()
+        || tasks
+            .iter()
+            .any(|t| work_item_violation(datasets.as_ref(), &target.repo, t).is_some())
+    {
+        return None;
+    }
+    let filter = RunFilter {
+        run_id: Some(&target.id),
+        ..RunFilter::default()
+    };
+    let items: Vec<_> = tasks.into_iter().collect();
+    let project = |db: &TelemetryDb| {
+        let mut out = vec![];
+        for t in &items {
+            let row = db
+                .member_work(std::slice::from_ref(t), false, filter)
+                .ok()?;
+            out.push(
+                json!({"task":t,"assigned":row.assigned,"shared":row.shared,"pooled":row.pooled,
+                "unassigned":row.unassigned,"by_agent":row.by_agent,"by_phase":row.by_phase}),
+            );
+        }
+        Some(out)
+    };
+    let mut bindings = vec![];
+    for task in &original_links {
+        let links = db.report_links(task, Some(&target.id), false).ok()?;
+        for link in links.links {
+            bindings.push(
+                json!({"task":task,"id":link.id,"binding":link.binding,"status":link.status}),
+            );
+        }
+    }
+    let before = project(&db)?;
+    let replay = prior.is_some();
+    let at = if let Some((old, snapshot)) = prior {
+        change.snapshot = snapshot;
+        if attribution::change(&old) != Some(&change) {
+            return None;
+        }
+        old.recorded_at_ms?
+    } else {
+        let reviewed =
+            serde_json::to_string(&(&change.snapshot, &before, &bindings, &change.delegation))
+                .ok()?;
+        change.snapshot = PublicAnchor::derive("art-member-review-v1", &reviewed);
+        crate::now_ms()
+    };
+    let event = ExecutionFact::MemberChange(Box::new(change)).event(&target.id, at);
+    if !record_violations(&event).is_empty() {
+        return None;
+    }
+    db.ingest_events(std::slice::from_ref(&event)).ok()?;
+    let after = project(&db)?;
+    let selection = serde_json::to_vec(&(
+        "art-member-selection-v1",
+        &target.month,
+        &target.id,
+        crate::content_digest(raw),
+        &event.ingest_event_id,
+    ))
+    .ok()?;
+    let impact = json!({
+        "replayed":replay, "before":before, "after":after,
+        "unchanged_run_links":original_links, "unchanged_link_bindings":bindings, "unchanged_measurements":true,
+        "publication":{"whole_run":target.id,"year_month":target.month,"affected_tasks":items,
+            "requires_run":attribution::change(&event)?.delegation.as_ref().map(|d| &d.target_run)}
+    });
+    Some(Checked {
+        summary: json!(attribution::change(&event)?),
+        selection: format!("sel_{}", crate::bytes_digest(&selection)),
+        batch: vec![event],
+        events: vec![],
+        member_impact: Some(impact),
+    })
+}
+
 struct Checked {
+    member_impact: Option<serde_json::Value>,
     batch: Vec<EventEnvelope>,
     selection: String,
     summary: serde_json::Value,
@@ -380,6 +570,9 @@ impl Checked {
     /// Use the report projection for this Run only. Never echo arbitrary
     /// model labels from a supplied file or touch a persistent cache.
     fn impact(&self) -> Option<serde_json::Value> {
+        if let Some(projection) = &self.member_impact {
+            return Some(projection.clone());
+        }
         let mut db = TelemetryDb::open_in_memory().ok()?;
         db.ingest_events(&self.events).ok()?;
         let report = db.doctor_report().ok()?;
@@ -399,6 +592,9 @@ fn check(target: &RunTarget, held: &str, raw: &str) -> Option<Checked> {
     let input: Input = serde_json::from_str(raw).ok()?;
     if input.schema_version != 1 || input.run_id != target.id {
         return None;
+    }
+    if matches!(input.observation, Observation::MemberChange { .. }) {
+        return check_members(target, held, raw, input.observation);
     }
     let facts = input.observation.facts()?;
     let mut batch = vec![];
@@ -452,7 +648,11 @@ fn check(target: &RunTarget, held: &str, raw: &str) -> Option<Checked> {
         } else {
             state.push(line);
         }
-        events.push(old);
+        // Receipt impact concerns the storing Run only. Its model and
+        // request coverage do not depend on assignments in other Runs.
+        if attribution::change(&old).is_none() {
+            events.push(old);
+        }
     }
     for event in &batch {
         if !replay.contains(&event.ingest_event_id) {
@@ -482,6 +682,7 @@ fn check(target: &RunTarget, held: &str, raw: &str) -> Option<Checked> {
     ))
     .ok()?;
     Some(Checked {
+        member_impact: None,
         batch,
         events,
         selection: format!("sel_{}", crate::bytes_digest(&bound)),

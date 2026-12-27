@@ -420,6 +420,34 @@ impl<'r> RunTxn<'r> {
 
         let (to_write, skipped) = replay(open, events)?;
 
+        if to_write
+            .iter()
+            .any(|e| crate::attribution::change(e).is_some())
+            || (to_write
+                .iter()
+                .any(|e| crate::execution::member(e).is_some())
+                && open.all().any(|e| {
+                    matches!(
+                        &e.payload,
+                        EventPayload::RunStarted {
+                            parent_run_id: Some(_),
+                            ..
+                        }
+                    )
+                }))
+        {
+            // The ingest lock protects both endpoints. Check the whole proposed
+            // history, including earlier calls to stage() in this transaction.
+            crate::attribution::check_append(
+                &open.root,
+                &open.repo,
+                &open.run_id,
+                open.all().chain(&to_write),
+                datasets.as_ref(),
+            )
+            .map_err(|code| WriteError::Validation(code.into()))?;
+        }
+
         // The root declaration belongs to the creation transaction.
         // Replaying it later is harmless. A new declaration cannot be
         // backdated into a Run that was already committed.

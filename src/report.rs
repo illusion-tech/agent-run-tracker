@@ -908,6 +908,7 @@ impl Text {
                 }
             }
         }
+        self.member_gaps(&d.member_gaps);
         self.hosted_evidence(&d.request_coverage, &d.model_evidence);
         self.finish()
     }

@@ -265,6 +265,9 @@ reported. The receipt can fill missing usage without counting another call.
 Use `report task` to check [request outcomes and retries](docs/cli-design.md#request-outcomes-and-retries).
 The success rate covers confirmed results only. The report flags incomplete
 coverage and counts unresolved attempts separately.
+Use `report task TASK_ID --members` to distinguish the storing Run from
+the executor. [Review and correct individual assignments](docs/cli-design.md#member-attribution-and-corrections)
+without copying requests. Check the whole publication scope before sharing.
 Version 0.11.0 lacks this entry surface.
 
 ## Data and privacy

@@ -119,6 +119,7 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
     let mut work_items = WorkItems::load(root, &mut report);
     let mut claims = ClaimRegistry::default();
     let mut ledger = crate::codex_meter::Ledger::default();
+    let mut graphs = std::collections::BTreeMap::<String, crate::attribution::Graph>::new();
     let mut anchors = AnchorRegistry::default();
     // A Run has one file, in any repository or month.
     let mut run_files: std::collections::HashMap<String, std::path::PathBuf> =
@@ -158,6 +159,7 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
         let content = fs::read_to_string(&file)
             .map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
         let mut run = RunChecker::new(&expected_run_id);
+        let mut members = crate::attribution::Run::default();
         let mut retired: std::collections::BTreeMap<&str, usize> =
             std::collections::BTreeMap::new();
         for (idx, line) in content.lines().enumerate() {
@@ -231,6 +233,22 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
             if let (Some(key), EventPayload::TaskLinked { task_id }) = (&dataset, &event.payload) {
                 found.extend(work_items.check(key, task_id));
             }
+            if let Some(c) = crate::attribution::change(&event)
+                && let Some(key) = &dataset
+                && let Err(code) = c.check_dataset(
+                    key,
+                    work_items.datasets.as_ref().ok().and_then(Option::as_ref),
+                )
+            {
+                report
+                    .errors
+                    .push(format!("{}:{line_no}: {code}", file.display()));
+            }
+            if let Err(code) = members.observe(&event) {
+                report
+                    .errors
+                    .push(format!("{}:{line_no}: {code}", file.display()));
+            }
             run.push(line_no, &event);
             for violation in found {
                 // 原始 JSON 阶段已报告的脱敏问题不重复列出。
@@ -247,6 +265,12 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
                     .push(format!("{}:{line_no}: {violation}", file.display()));
             }
         }
+        if let Some(key) = dataset {
+            graphs
+                .entry(key)
+                .or_default()
+                .add(&expected_run_id, &members);
+        }
         for (line_no, violation) in run.finish() {
             report
                 .errors
@@ -261,6 +285,11 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
     }
 
     // 校验 data/v1 下的 prs/**/*.json 与 tasks/**/*.json
+    for graph in graphs.values() {
+        if let Err(code) = graph.check() {
+            report.errors.push(code.into());
+        }
+    }
     if let Err(code) = ledger.project() {
         report.errors.push(code.to_owned());
     }

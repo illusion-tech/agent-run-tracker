@@ -134,13 +134,7 @@ impl<'a> Observations<'a> {
             // The storing Run is a namespace, never the executing subject.
             for (groups, key) in [
                 (&mut self.runtimes, record.runtime_id.clone()),
-                (
-                    &mut self.agents,
-                    record
-                        .agent_ref
-                        .as_ref()
-                        .map(|a| format!("{}:{a}", run.row.run_id)),
-                ),
+                (&mut self.agents, record.agent_ref.clone()),
             ] {
                 let (records, sum) = groups.entry(key).or_default();
                 *records += 1;

@@ -6,6 +6,8 @@ use super::{
 use serde_json::{Value, json};
 use std::{fs, process::Output};
 
+#[path = "hosted_members.rs"]
+mod members;
 #[path = "hosted_outcomes.rs"]
 mod outcomes;
 

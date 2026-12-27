@@ -681,3 +681,47 @@ fn late_tool_result_stays_with_the_original_run_across_resume_and_offline_rebuil
     reject(command(&w, &["validate", "--base", &base]));
     assert!(!command(&w, &["sync", "rebuild"]).status.success());
 }
+
+#[test]
+fn a23_known_codex_work_can_gain_a_root_without_a_provider_model_or_more_usage() {
+    let w = Workspace::new("member-meter");
+    let run = closed(&w, "one");
+    exec(&run, "private-A", fresh(), &[(300, 100)]).append(&w);
+    let before = task(&w, "one");
+    assert_eq!(before["member_work"]["assigned"]["requests"], 0);
+    assert_eq!(before["member_work"]["gaps"]["unmeasured_records"], 1);
+    rollout(&w, &run, &[(300, 100, false)]).append(&w);
+    let report = || {
+        success(command(
+            &w,
+            &["report", "task", &work_item("one"), "--members"],
+        ))
+    };
+    let initial = report();
+    let member = &initial["member_work"]["members"][0];
+    assert_eq!(initial["member_work"]["by_agent"]["unknown"]["tokens"], 400);
+    let change = json!({"source":"member_change","dataset":"demo","evidence_id":"private-process","reason":"bind",
+        "edits":[{"record_id":member["record_id"],"before":member["agent"],
+            "after":{"axis":"agent","agent":format!("{run}:root")}}]});
+    let token = success(super::evidence::evidence(&w, &run, &change, None));
+    success(super::evidence::evidence(
+        &w,
+        &run,
+        &change,
+        token["selection"].as_str(),
+    ));
+    success(command(&w, &["validate"]));
+    success(command(&w, &["sync", "rebuild"]));
+    let after = report();
+    assert_eq!(
+        initial["member_work"]["by_runtime"],
+        after["member_work"]["by_runtime"]
+    );
+    assert_eq!(after["member_work"]["by_runtime"][CX]["tokens"], 400);
+    assert_eq!(
+        after["member_work"]["by_agent"][format!("{run}:root")]["tokens"],
+        400
+    );
+    assert_eq!(after["total_tokens"], 400);
+    assert_eq!(initial["model_evidence"], after["model_evidence"]);
+}

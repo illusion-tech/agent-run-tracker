@@ -1065,6 +1065,45 @@ index. Reports group the existing measurements by these bindings, never
 their evidence rows. See [guarded T3 imports](cli-design.md#guarded-t3-imports)
 for the private evidence boundary and limitations.
 
+#### Fixed members and changes
+
+`member_change` is one immutable `execution_evidence` fact per batch.
+Its owner is always the original Run. Each edit names one individual
+request or tool attempt, the effective evidence key, its digest and
+prior value, and the replacement value on the same axis. The initial
+cursor binds the native record, owner and original assignment. A later
+cursor identifies the preceding edit. Host and native thread references
+use distinct namespaces. Source proof identifiers are opaque. The
+review captures the original selection. No token, price or counter
+is writable through a member edit.
+
+Resolve changes in append order within each Run. Reject a second successor
+of a cursor, repeated edits to one axis in a batch, repeated proof IDs,
+unknown keys and stale digests. The original transaction can replay
+after another change without becoming current again. Resolve edges
+across Runs only after loading the dataset. Check the child's immutable
+start, declared parent, runtime and any observed host thread against
+the delegation and each selected native position. Reject cycles,
+cross-dataset references and missing dependencies. Keep revoked endpoints
+in the validation graph. Do not use registration time to choose a winner.
+
+A single linked item supplies the default scope. Multiple links without
+member evidence supply an unresolved pool. A fixed assignment is immune
+to later `task_linked` records. Actor, phase and task bindings advance
+independently. A withdrawal leaves that axis unknown. A replacement
+needs new evidence. A correction can name an item in the same declared
+repository after the Run has ended. It creates no Run link.
+
+The derived `member_scopes` projection uses only public records.
+`member_tasks` indexes the original and corrected items, including
+withdrawals. The report joins those records to the existing reconciled
+request rows by original owner and key, once per selected population.
+An explicit shared request contributes once to each recipient and once
+to a union. A pool contributes only when the selection contains all
+candidates. Comparison groups keep cross-boundary work separate. The
+original Run view, request keys and v1 rework bindings stay intact.
+See [member attribution](cli-design.md#member-attribution-and-corrections).
+
 #### Outcomes and retry membership
 
 A v3 `execution_evidence` record of kind `outcome` observes an existing
@@ -1106,7 +1145,7 @@ the instance, session and native planner request key. Raw identifiers
 stay local. Different observations retain separate immutable identities
 and times of first registration.
 
-Layout 33 indexes observations by Run, keeps the native request bounds
+Layout 34 indexes observations by Run, keeps the native request bounds
 before deduction, and resolves supplements only for reporting. For each
 field, take the one disclosed value if all witnesses agree. Omission
 provides no value. Explicit zero participates. Conflicting values withdraw
@@ -1137,7 +1176,7 @@ checks run under the writer lock and again in offline validation.
 
 The append-only log separates exec turns, origin evidence, native
 intervals and whole-Run inventories. Only normalized counters and
-opaque references cross the evidence boundary. Layout 33 rebuilds
+opaque references cross the evidence boundary. Layout 34 rebuilds
 derived request rows in causal order. An endpoint from another business
 repository enters only as context. Process chains are acyclic. Missing
 or regressing fields cannot carry an endpoint forward. Adding a native

@@ -82,6 +82,7 @@ pub struct CostRate {
 
 #[derive(Debug, Default, Serialize)]
 pub struct Row {
+    pub member_work: super::members::Report,
     pub items: usize,
     pub accepted: usize,
     pub abandoned: usize,
@@ -206,13 +207,33 @@ impl Row {
             self.p50_ms = Some(self.delivery_ms[self.accepted.div_ceil(2) - 1]);
             self.p90_ms = Some(self.delivery_ms[self.accepted - self.accepted / 10 - 1]);
         }
-        let a = self.included.amount;
+        let work = &self.member_work;
+        let a = if work.revised {
+            self.warnings.insert("member_scope");
+            if work.boundary.requests > 0 {
+                self.warnings.insert("member_scope_boundary");
+            }
+            Amount {
+                tokens: work.total_tokens,
+                observed_tokens: work
+                    .assigned
+                    .tokens
+                    .or(work.assigned.observed_tokens)
+                    .filter(|_| work.assigned.requests > 0),
+            }
+        } else {
+            self.included.amount
+        };
         self.per_accepted = a.tokens.or(a.observed_tokens).map(|n| Rate {
             numerator: n,
             denominator: self.accepted,
             lower_bound: a.tokens.is_none(),
         });
-        let c = &self.included.cost;
+        let c = if work.revised {
+            &work.assigned.cost
+        } else {
+            &self.included.cost
+        };
         if let Some(basis) = c.cost_basis
             && basis != ReportedCostBasis::Mixed
             && let Some(usd) = c.estimated_cost_usd.or(c.observed_estimated_cost_usd)
@@ -220,7 +241,8 @@ impl Row {
             self.per_accepted_cost = Some(CostRate {
                 numerator_usd: usd,
                 denominator: self.accepted,
-                lower_bound: c.estimated_cost_usd.is_none(),
+                lower_bound: c.estimated_cost_usd.is_none()
+                    || (work.revised && work.total_tokens.is_none()),
             });
         }
     }
@@ -360,6 +382,18 @@ impl TelemetryDb {
                 has_links = true;
                 break;
             }
+        }
+        // Membership is evaluated at the same cutoff. A boundary may be
+        // internal to the whole cohort but external to either subgroup.
+        let mut grouped = vec![Vec::new(); rows.len()];
+        let mut union = Vec::new();
+        for (id, (idx, _)) in &tasks {
+            union.push((*id).to_owned());
+            grouped[*idx].push((*id).to_owned());
+        }
+        all.member_work = self.select_members(&union, false, Default::default(), true)?;
+        for (group, row) in grouped.iter().zip(&mut rows) {
+            row.member_work = self.select_members(group, false, Default::default(), true)?;
         }
         all.finish(mixed_rules);
         let groups = cohort

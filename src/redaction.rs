@@ -313,6 +313,7 @@ fn check_raw_event_json(raw: &Value, frozen: bool) -> Result<(), Vec<String>> {
                         Some("hosted_member") => crate::execution::MEMBER_KEYS,
                         Some("codex_meter") => crate::codex_meter::KEYS,
                         Some("outcome") => crate::outcomes::KEYS,
+                        Some("member_change") => crate::attribution::KEYS,
                         Some("codex_sampling") => &["kind", "subject", "configured", "requested"],
                         Some("openai_response") => &[
                             "kind",

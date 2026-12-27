@@ -189,6 +189,7 @@ fn one_run_level_reading_never_turns_into_one_request_or_a_latency() {
 #[test]
 fn doctor_limits_are_per_category_and_untrusted_values_stay_in_one_row() {
     let mut d = DoctorReport {
+        member_gaps: Default::default(),
         model_evidence: Default::default(),
         request_coverage: Default::default(),
         completeness_gaps: vec![],
@@ -246,6 +247,7 @@ fn doctor_limits_are_per_category_and_untrusted_values_stay_in_one_row() {
 #[test]
 fn doctor_names_the_transcript_checks_a_lower_bound_run_misses() {
     let mut d = DoctorReport {
+        member_gaps: Default::default(),
         model_evidence: Default::default(),
         request_coverage: Default::default(),
         completeness_gaps: vec![],
