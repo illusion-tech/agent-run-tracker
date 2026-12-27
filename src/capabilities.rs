@@ -371,7 +371,7 @@ pub(super) fn execute(
             if harness == T3 {
                 value["guarded_import"] = json!({
                     "scope": "bounded_requests",
-                    "launch_versions": if s.source==ANTIGRAVITY {json!([1,2])}else{json!([1])},
+                    "launch_versions": if s.source == ANTIGRAVITY { [1, 2] } else { [1, 3] },
                     "requires": ["--run", "--runtime", "--evidence-file", "--expect-selection","--repo","--data-repo"],
                     "range": if s.source == CODEX_DESKTOP { "ordinal" } else { "step_index" }
                 });

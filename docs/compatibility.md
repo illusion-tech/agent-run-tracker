@@ -40,6 +40,16 @@ bindings require no migration. A Run without an explicit root declaration
 keeps that field absent. Its models and file formats cannot establish the
 missing declaration.
 
+Guarded Codex revert suffixes add a response-based record key and
+`hosted_member.history`. Existing ordinal records keep their keys.
+Readers must also understand `planner_usage` and the optional inventory
+`supersedes` reference. These changes preserve the event schema version
+and require coordinated reader upgrades. Neither a private launch version
+nor the development binary's package version alone proves support.
+Verify advertised versions, validate the combined repository against
+its base and rebuild before upgrading writers. See
+[the mixed-data checks](acceptance-188.md#upgrade-and-privacy).
+
 A v3 `member_change` preserves the original owner, event IDs and
 `task_linked` history. Readers without this fact need an upgrade before
 sharing data. Existing Run reports keep their whole-Run fields. Render

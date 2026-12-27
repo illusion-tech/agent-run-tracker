@@ -5,7 +5,7 @@ use crate::{
     codex_meter::Reading,
     identity::PublicAnchor,
     observations,
-    outcomes::{Exit, Fact, Outcome, State, States},
+    outcomes::{Fact, Outcome, States},
     schema::ExecutionFact,
 };
 use serde::Serialize;
@@ -157,16 +157,7 @@ impl Accumulator {
                     ended_at_ms,
                 } => {
                     let a = attempts.entry(attempt).or_default();
-                    a.states.observe(state);
-                    if let Some(code) = exit {
-                        // A killed process can exit nonzero after a timeout or
-                        // cancellation. Its specific cause remains authoritative.
-                        match (state, code) {
-                            (State::TimedOut | State::Cancelled, Exit::Nonzero) => (),
-                            (_, Exit::Zero) => a.states.observe(State::Succeeded),
-                            (_, Exit::Nonzero) => a.states.observe(State::Failed),
-                        }
-                    }
+                    a.states.observe_tool(state, exit);
                     a.starts.extend(started_at_ms);
                     a.ends.extend(ended_at_ms);
                 }

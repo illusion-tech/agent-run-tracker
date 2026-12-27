@@ -553,15 +553,10 @@ impl Process {
             if self.exec.is_some() {
                 let mut extra = Bounds::zero();
                 for i in 0..usage::FIELDS {
-                    let conflict = row.workload.exact[i]
-                        .zip(covered.exact[i])
-                        .is_some_and(|(x, y)| x != y)
-                        || row.workload.lower[i]
-                            .zip(covered.exact[i])
-                            .is_some_and(|(x, y)| x > y)
-                        || covered.lower[i]
-                            .zip(row.workload.exact[i])
-                            .is_some_and(|(x, y)| x > y);
+                    let mut amount = crate::request_coverage::tokens::Constraint::default();
+                    amount.include(row.workload.lower[i], row.workload.exact[i]);
+                    amount.include(covered.lower[i], covered.exact[i]);
+                    let conflict = amount.conflict;
                     if conflict {
                         all.exact[i] = None;
                         if !row.gaps.contains(&"usage_field_conflict") {

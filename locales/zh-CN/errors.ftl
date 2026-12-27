@@ -118,6 +118,7 @@ run-clock = 当前时间 { $end } 早于 { $id } 的开始时间 { $start }，�
 invalid-end = { $id } 的结束时间 { $end } 早于开始时间 { $start }，未写入。
 exists-end = { $id } 已有 run_ended。若原工作树仍有匹配指针，请核对后用 art run clear-ended { $id } 清理。
 wrong-end = { $id } 已有终态 { $status }，与 --status 不符。请核对后用 art run clear-ended { $id } 清理指针。
+unresolved-tools-at-end = 工具尝试仍有待定、未知或冲突的结果。请补导结果，或以 --completeness partial --gap-reason unresolved_tool_results 收尾 (unresolved_tools_at_end)。
 missing-end = { $id } 尚无 run_ended，保留活动指针。
 no-month-dir = 缺少 Run 月份目录：{ $path }
 verify-old = 无法核对旧记录 { $path }：{ $reason }

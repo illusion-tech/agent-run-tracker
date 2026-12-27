@@ -8,6 +8,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+pub mod planner;
 
 /// The client sampling field has been checked for this native generation.
 pub const CODEX_SAMPLING_VERSION: &str = "0.179.0";
@@ -65,6 +66,8 @@ impl Response {
 #[serde(deny_unknown_fields)]
 pub struct Inventory {
     pub inventory: PublicAnchor,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes: Option<PublicAnchor>,
     pub root_thread: PublicAnchor,
     pub started_at_ms: i64,
     pub ended_at_ms: i64,
@@ -122,6 +125,7 @@ pub(crate) fn valid(fact: &ExecutionFact) -> bool {
         ExecutionFact::Outcome(f) => f.valid(),
         ExecutionFact::MemberChange(c) => c.valid(),
         ExecutionFact::WorkResult(f) => f.valid(),
+        ExecutionFact::PlannerUsage(u) => u.valid(),
         ExecutionFact::GeminiResponse(r) => label(&r.model),
         ExecutionFact::CodexSampling(s) => {
             (s.configured.is_some() || s.requested.is_some())
@@ -160,6 +164,8 @@ pub(crate) fn check_targets(
         }
     }
     let mut inventory_root = root.cloned();
+    let mut inventories = HashMap::new();
+    let mut updates = HashMap::new();
     for event in records.values() {
         match host_fact(event) {
             Some(ExecutionFact::CodexSampling(s)) => {
@@ -177,6 +183,9 @@ pub(crate) fn check_targets(
                 {
                     return Err("invalid_sampling_source");
                 }
+            }
+            Some(ExecutionFact::PlannerUsage(u)) => {
+                updates.insert(u.identity(), u.as_ref());
             }
             Some(ExecutionFact::GeminiResponse(r)) => {
                 if !subjects
@@ -203,8 +212,35 @@ pub(crate) fn check_targets(
             {
                 return Err("invalid_inventory_scope");
             }
+            Some(ExecutionFact::RunInventory(i))
+                if inventories
+                    .insert(&i.inventory, i.supersedes.as_ref())
+                    .is_some() =>
+            {
+                return Err("conflicting_inventory_identity");
+            }
             _ => {}
         }
+    }
+    planner::check(records, subjects, &updates)?;
+    // Check the entire predecessor chain on replay as well as on import.
+    // Competing tips remain independent evidence, never last-write-wins.
+    let mut done = std::collections::HashSet::new();
+    for id in inventories.keys() {
+        let mut path = std::collections::HashSet::new();
+        let mut cursor = Some(*id);
+        while let Some(current) = cursor {
+            if done.contains(current) {
+                break;
+            }
+            if !path.insert(current) {
+                return Err("cyclic_inventory_revision");
+            }
+            cursor = *inventories
+                .get(current)
+                .ok_or("unknown_inventory_predecessor")?;
+        }
+        done.extend(path);
     }
     Ok(())
 }

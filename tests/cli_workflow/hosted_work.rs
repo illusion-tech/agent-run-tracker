@@ -39,7 +39,7 @@ fn start(w: &Workspace, runtime: &str, role: &str) -> String {
         .into()
 }
 
-fn gemini() -> Value {
+pub(super) fn gemini() -> Value {
     json!({"source":"gemini_generate_content",
         "binding":{"instance_id":"private-google","session_id":"private-transcript","step_index":3,"response_id":"private-provider-id"},
         "response":{"responseId":"private-provider-id","modelVersion":"gemini-4-neon"}})
@@ -64,6 +64,148 @@ fn handoff_pair(label: &str) -> (Workspace, String, String, Value, Value) {
     let find = |r: &str| data.iter().find(|m| m["storing_run"] == r).unwrap().clone();
     let (first, second) = (find(&a), find(&b));
     (w, a, b, first, second)
+}
+
+#[test]
+fn joint_return_to_the_first_engine_keeps_two_edges_and_three_distinct_requests() {
+    let (w, a, b, first, second) = handoff_pair("work-return");
+    let c = start(&w, AG, "implementation");
+    let mut proof_c = ag(&c);
+    proof_c.as_object_mut().unwrap().remove("delegation");
+    proof_c["agent_ref"] = json!("root");
+    proof_c["from"] = json!(4);
+    proof_c["to"] = json!(4);
+    proof_c["requests"][0]["position"] = json!(4);
+    let original = ANTI.replace("500", "100");
+    let next = ANTI.replace("\"step_index\":3", "\"step_index\":4");
+    fs::write(w.tree.join("ag.jsonl"), format!("{original}{next}")).unwrap();
+    ingest_child(&w, &c, "root", proof_c);
+    close(&w);
+    let data = rows(&w);
+    let last = data.iter().find(|x| x["storing_run"] == c).unwrap();
+    for (owner, from, to, name) in [
+        (&a, &first, &second, "forward"),
+        (&b, &second, last, "return"),
+    ] {
+        let mut transfer = proof(from, name, json!({"kind":"handoff","next":endpoint(to)}));
+        if owner == &b {
+            // The review has its own output. The previous patch's immutable
+            // scope cannot be reused to designate the reviewer's work.
+            reject(evidence(&w, owner, &transfer, None));
+            transfer["output_id"] = json!("private-review-B");
+        }
+        write(&w, owner, &transfer);
+    }
+    write(
+        &w,
+        &c,
+        &change("repair", "bind", vec![phase(last, "repair")]),
+    );
+    rebuild(&w);
+    let r = task(&w);
+    let m = &r["member_work"];
+    assert_eq!(r["total_tokens"], 1200);
+    assert_eq!(r["request_coverage"]["observed_request_count"], 3);
+    assert!(r["request_coverage"]["exact_request_count"].is_null());
+    assert_eq!(m["by_runtime"][AG]["tokens"], 800);
+    assert_eq!(m["by_runtime"][CX]["tokens"], 400);
+    let edges = m["analysis"]["handoffs"].as_array().unwrap();
+    assert_eq!(edges.len(), 2);
+    for (from, to) in [(&a, &b), (&b, &c)] {
+        assert!(
+            edges
+                .iter()
+                .any(|edge| edge["from_run"] == *from && edge["to_agent"] == format!("{to}:root"))
+        );
+    }
+}
+
+#[test]
+fn joint_tool_results_cross_engine_handoff_without_moving_work_or_granting_a_pass() {
+    let w = Workspace::new("joint-tools");
+    w.declare(&w.tree);
+    let a = start(&w, AG, "implementation");
+    let ag_snapshot = |status: &str| {
+        super::outcomes::planner(
+            &w,
+            &a,
+            Some("DONE"),
+            1,
+            &[super::outcomes::generic(status)],
+            false,
+        );
+        let mut proof = ag(&a);
+        proof.as_object_mut().unwrap().remove("delegation");
+        proof["agent_ref"] = json!("root");
+        proof["schema_version"] = json!(2);
+        ingest_child(&w, &a, "root", proof);
+    };
+    ag_snapshot("IN_PROGRESS");
+    super::outcomes::partial_end(&w);
+    let b = start(&w, CX, "review");
+    fs::write(w.tree.join("cx.json"), cx(&b).to_string()).unwrap();
+    fs::write(w.tree.join("cx.jsonl"), CODEX).unwrap();
+    ingest(&w, &b, CX);
+    let call = |status| super::outcomes::tool("private-joint", "private-attempt", None, status);
+    append(&w, &b, &call(None));
+    super::outcomes::partial_end(&w);
+    let data = rows(&w);
+    let member = |n| data.iter().find(|r| r["usage"]["tokens"] == n).unwrap();
+    let first = member(600);
+    let second = member(400);
+    write(
+        &w,
+        &a,
+        &proof(
+            first,
+            "handoff",
+            json!({"kind":"handoff","next":endpoint(second)}),
+        ),
+    );
+    write(&w, &a, &proof(first, "review", accept(second)));
+    let before = task(&w);
+    assert_eq!(before["outcomes"]["tools"]["results"], json!({"pending":2}));
+    assert_eq!(before["request_coverage"]["observed_request_count"], 2);
+    assert_eq!(before["total_tokens"], 1000);
+    assert!(before["request_coverage"]["exact_request_count"].is_null());
+    let path = |r: &str| w.runs().join(format!("{r}.jsonl"));
+    let original = fs::read(path(&b)).unwrap();
+    ag_snapshot("ERROR");
+    ag_snapshot("ERROR");
+    assert_eq!(fs::read(path(&b)).unwrap(), original);
+    let half = task(&w);
+    assert_eq!(
+        half["outcomes"]["tools"]["results"],
+        json!({"pending":1,"failed":1})
+    );
+    assert_eq!(half["total_tokens"], 1000);
+    super::outcomes::submit(&w, &b, &call(Some("success")), 1);
+    rebuild(&w);
+    let after = task(&w);
+    assert_eq!(
+        after["outcomes"]["tools"]["results"],
+        json!({"succeeded":1,"failed":1})
+    );
+    assert_eq!(after["tool_total_attempts"], 2);
+    assert_eq!(after["tool_cumulative_time_ms"], 20);
+    assert_eq!(after["request_coverage"], before["request_coverage"]);
+    assert_eq!(after["total_tokens"], 1000);
+    assert_eq!(after["member_work"]["by_runtime"][CX]["tokens"], 400);
+    assert_eq!(after["member_work"]["by_runtime"][AG]["tokens"], 600);
+    let analysis = &after["member_work"]["analysis"];
+    assert_eq!(analysis["handoffs"][0]["from_run"], a);
+    assert_eq!(analysis["handoffs"][0]["to_agent"], format!("{b}:root"));
+    assert_eq!(analysis["outputs"][0]["independent_acceptance"], "unknown");
+    write(
+        &w,
+        &b,
+        &change("reviewer", "bind", vec![phase(second, "review")]),
+    );
+    rebuild(&w);
+    assert_eq!(
+        task(&w)["member_work"]["analysis"]["outputs"][0]["independent_acceptance"],
+        "pass"
+    );
 }
 
 #[test]

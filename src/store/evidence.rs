@@ -49,10 +49,20 @@ impl TelemetryDb {
             .collect::<Result<HashMap<_, _>, _>>()
         };
         let bindings = bindings().map_err(|e| e.to_string())?;
-        for fact in inventories {
+        let retired: BTreeSet<_> = inventories
+            .iter()
+            .filter_map(|f| match f {
+                ExecutionFact::RunInventory(i) => i.supersedes.as_ref(),
+                _ => None,
+            })
+            .collect();
+        for fact in &inventories {
             let ExecutionFact::RunInventory(inventory) = fact else {
                 return Err("invalid_inventory_scope".into());
             };
+            if retired.contains(&inventory.inventory) {
+                continue;
+            }
             proof.manifests.push(
                 inventory
                     .members
@@ -80,6 +90,13 @@ impl TelemetryDb {
                     let observation = facts.entry(s.subject.to_string()).or_default();
                     observation.models.configured.observe(s.configured);
                     observation.models.requested.observe(s.requested);
+                }
+                ExecutionFact::PlannerUsage(u) => {
+                    facts
+                        .entry(u.subject.to_string())
+                        .or_default()
+                        .planner
+                        .push(*u);
                 }
                 ExecutionFact::GeminiResponse(r) => {
                     facts
@@ -150,12 +167,20 @@ pub(super) struct Models {
 pub(super) struct RequestFacts {
     models: Models,
     receipts: Vec<usage::Fields>,
+    planner: Vec<crate::observations::planner::PlannerUsage>,
 }
 
 impl RequestFacts {
     /// Collect all values before closing the ranges. A third witness
     /// repeating either side cannot turn a conflict back into agreement.
     pub(super) fn reconcile(mut self, mut bounds: Bounds) -> (Models, Bounds) {
+        if !self.planner.is_empty() {
+            let (native, rows) = crate::observations::planner::active(self.planner);
+            if !native {
+                bounds = Bounds::default();
+            }
+            self.receipts.extend(rows);
+        }
         let mut conflict = [false; FIELDS];
         for receipt in self.receipts {
             for (i, value) in receipt.into_iter().enumerate() {

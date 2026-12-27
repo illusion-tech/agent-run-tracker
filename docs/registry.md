@@ -37,6 +37,8 @@ price reaches a consumer through the next ART release that the consumer adopts.
 | `member_change` | Independent evidence for a fixed request or tool attempt | Check the original owner, target Run and declared dataset. Reassignment never substitutes an engine, provider model or commit identity. |
 | `work_result` | Independent observation of an output or handoff | Resolve the original members and any other endpoint in the declared dataset. A verdict cannot change the executing agent or establish a provider model. |
 | `gemini_response` | A GenerateContent response matched to one Antigravity planner step | Resolve `modelVersion` through the embedded registry. Retain disagreements and withhold the disputed estimate. |
+| `planner_usage` | Later usage for a bound Antigravity step | Check the subject and any predecessor. A usage revision cannot establish a model or change the runtime. |
+| `run_inventory` | Independent enumeration of a closed Run | Check the root, interval and active sets after explicit supersessions. Inventory membership cannot supply usage or execution identity. |
 | `outcome` | A bound request or a scoped tool attempt | Only the matching runtime and subject support a result. A result cannot establish a model, entry surface or usage. |
 | `openai_response` | A provider receipt for one bound response | Canonicalize the reported model through the embedded registry. Different canonical IDs at this layer withhold model attribution and reference pricing for that request. |
 | Model name in a request record (`raw_model_id`) | Observed: what the upstream log wrote | Never rejected. Reports name the model by the registry (architecture section 3.4) and list `unregistered_models`; `art report doctor` lists them as models to register. |
@@ -173,6 +175,12 @@ For T3 Code Desktop use `t3tools/t3code/desktop` only after verifying the
 actual surface. The hints `T3 Code` and `T3 Code Desktop` require confirmation.
 No web surface is registered for this product. Commit trailers keep their
 existing meaning and spelling.
+
+Check the reader separately with `ingest capabilities`. For this surface
+`guarded_import.launch_versions` advertises versions 1 and 3 for Codex
+and versions 1 and 2 for Antigravity. The numbers describe private
+launch formats. They are independent of the registry and public event
+schema versions.
 
 ## 3. Model Registry
 

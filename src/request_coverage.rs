@@ -4,6 +4,8 @@
 //! aliases and apply verified supersessions *before* feeding it active
 //! facts. Rebuild for another cutoff. No input list is trusted by the CLI.
 
+pub mod tokens;
+
 use std::collections::BTreeSet;
 
 use serde::Serialize;

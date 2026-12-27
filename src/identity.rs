@@ -221,6 +221,9 @@ pub enum OtlpRecord {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum DesktopRecord {
     Position(u64),
+    /// A verified branch can reuse ordinals. Its request has a scoped
+    /// response identity. The log and local position live in its binding.
+    Response(PublicAnchor),
     /// Metadata learned at a later position for the response at `ordinal`.
     Revision {
         ordinal: u64,
@@ -488,7 +491,9 @@ impl RecordKey {
             Self::ClaudeOtlp(record) => !matches!(record, OtlpRecord::Tool(_)),
             Self::CodexDesktop { record, .. } => matches!(
                 record,
-                DesktopRecord::Position(_) | DesktopRecord::Revision { .. }
+                DesktopRecord::Position(_)
+                    | DesktopRecord::Response(_)
+                    | DesktopRecord::Revision { .. }
             ),
             Self::CodexCli { .. } => true,
             Self::Antigravity { part, .. } => *part == AntigravityPart::Request,
@@ -529,6 +534,9 @@ impl RecordKey {
                 match record {
                     DesktopRecord::Position(ordinal) => {
                         out.extend(["ord".into(), ordinal.to_string()]);
+                    }
+                    DesktopRecord::Response(subject) => {
+                        out.extend(["response".into(), subject.to_string()])
                     }
                     DesktopRecord::Revision { ordinal, revision } => out.extend([
                         "ord".into(),
@@ -695,6 +703,7 @@ impl RecordKey {
                     .ok_or_else(|| grammar(value, "<anchor>:…"))?;
                 let record = match tail {
                     ["ord", ordinal] => DesktopRecord::Position(number(ordinal)?),
+                    ["response", subject] => DesktopRecord::Response(PublicAnchor::parse(subject)?),
                     ["ord", ordinal, "metadata", revision] => DesktopRecord::Revision {
                         ordinal: number(ordinal)?,
                         revision: number(revision)?,
@@ -1014,6 +1023,12 @@ pub fn claims(event: &EventEnvelope) -> Vec<Claim> {
     }
     if let Some(f) = crate::outcomes::fact(event) {
         out.extend(f.claims());
+    }
+    if let Some(h) = crate::execution::member(event).and_then(|m| m.history.as_ref()) {
+        out.push(Claim::Record(format!(
+            "codex-rollout:{}:{}",
+            h.log, h.ordinal
+        )));
     }
     if let Some(response) = crate::execution::member(event).and_then(|m| m.response.as_ref()) {
         out.push(Claim::Message {

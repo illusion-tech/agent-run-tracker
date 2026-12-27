@@ -118,6 +118,7 @@ run-clock = Current time { $end } precedes the start of { $id } at { $start }. N
 invalid-end = End time { $end } precedes the start of { $id } at { $start }. No record was written.
 exists-end = { $id } already has run_ended. If the original worktree still has its pointer, verify it and use art run clear-ended { $id }.
 wrong-end = The recorded status of { $id } is { $status }, which conflicts with --status. Verify it and use art run clear-ended { $id }.
+unresolved-tools-at-end = There are unresolved tool attempts. Import their results or end with --completeness partial --gap-reason unresolved_tool_results (unresolved_tools_at_end).
 missing-end = { $id } has no run_ended. The active pointer was kept.
 no-month-dir = Missing Run month directory for { $path }.
 verify-old = Cannot verify the old record { $path }: { $reason }

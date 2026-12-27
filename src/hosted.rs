@@ -83,6 +83,49 @@ struct Launch {
     requests: Vec<Witness>,
     #[serde(default)]
     ordered_tool_results: bool,
+    history: Option<Branch>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Branch {
+    rollout_id: String,
+    base: HistoryBase,
+}
+
+#[derive(Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct HistoryBase {
+    thread_id: String,
+    end_ordinal_exclusive: u64,
+    end_byte_offset: u64,
+}
+
+impl Branch {
+    fn history(&self, instance: &PublicAnchor, ordinal: u64) -> execution::History {
+        let anchor = |log: &str| {
+            PublicAnchor::derive(
+                "art-codex-rollout-v1",
+                &serde_json::to_string(&(instance, log)).expect("scoped rollout"),
+            )
+        };
+        execution::History {
+            log: anchor(&self.rollout_id),
+            predecessor: anchor(&self.base.thread_id),
+            boundary: PublicAnchor::derive(
+                "art-codex-base-v1",
+                &serde_json::to_string(&(
+                    instance,
+                    &self.base.thread_id,
+                    self.base.end_ordinal_exclusive,
+                    self.base.end_byte_offset,
+                ))
+                .expect("scoped boundary"),
+            ),
+            first: self.base.end_ordinal_exclusive,
+            ordinal,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -107,6 +150,50 @@ struct Witness {
     position: u64,
     response_id: Option<String>,
     created_at_ms: Option<i64>,
+    usage_revision: Option<observations::planner::Revision>,
+}
+
+/// A second native view can change only usage and its completeness gap.
+/// Compare all other fields, then replay the first envelope and bind an
+/// independent observation to it. The input supplies no amount override.
+fn planner_update(
+    record: &mut EventEnvelope,
+    original: Option<&EventEnvelope>,
+    witness: &Witness,
+) -> Option<Option<agent_run_tracker::usage::Fields>> {
+    let Some(old) = original else {
+        return witness.usage_revision.is_none().then_some(None);
+    };
+    if old.same_record(record) && witness.usage_revision.is_none() {
+        return Some(None);
+    }
+    let EventPayload::RequestCompleted {
+        usage: base,
+        raw_usage: raw,
+        provenance: source,
+        ..
+    } = &old.payload
+    else {
+        return None;
+    };
+    let EventPayload::RequestCompleted {
+        usage,
+        raw_usage,
+        provenance,
+        ..
+    } = &mut record.payload
+    else {
+        return None;
+    };
+    let fields = agent_run_tracker::usage::fields(usage);
+    *usage = base.clone();
+    raw_usage.clone_from(raw);
+    provenance.completeness = source.completeness;
+    provenance.gap_reason.clone_from(&source.gap_reason);
+    if !old.same_record(record) {
+        return None;
+    }
+    Some(Some(fields))
 }
 
 // Keep unregistered labels out of previews of private inputs.
@@ -160,7 +247,19 @@ impl Guard {
         };
         let outcomes =
             launch.schema_version == 2 && matches!(log.adapter, CliAdapterKind::Antigravity);
-        if (!outcomes && (launch.schema_version != 1 || launch.ordered_tool_results))
+        let branch = launch.schema_version == 3 && matches!(log.adapter, CliAdapterKind::Codex);
+        if !(launch.schema_version == 1 || outcomes || branch)
+            || (!outcomes && launch.ordered_tool_results)
+            || (!outcomes && launch.requests.iter().any(|w| w.usage_revision.is_some()))
+            || branch != launch.history.is_some()
+            || launch.history.as_ref().is_some_and(|h| {
+                !usable(&h.rollout_id)
+                    || !usable(&h.base.thread_id)
+                    || h.rollout_id == h.base.thread_id
+                    || launch.thread_id.as_ref() == Some(&h.rollout_id)
+                    || h.base.end_ordinal_exclusive >= launch.from
+                    || h.base.end_byte_offset == 0
+            })
             || launch.run_id != target.id
             || launch.harness_id != T3_DESKTOP
             || launch.runtime_id != runtime
@@ -241,9 +340,9 @@ impl Guard {
                 .native_delegation
                 .as_ref()
                 .map(|d| &d.parent_thread_id),
-            launch.from,
-            launch.to,
+            (launch.from, launch.to),
             launch.requests.len(),
+            launch.history.as_ref(),
         )
     }
 
@@ -252,9 +351,9 @@ impl Guard {
         session_id: &String,
         thread_id: Option<&String>,
         parent: Option<&String>,
-        from: u64,
-        to: u64,
+        (from, to): (u64, u64),
         count: usize,
+        branch: Option<&Branch>,
     ) -> Option<NativeSelection> {
         #[derive(Deserialize)]
         struct Line<'a> {
@@ -281,7 +380,8 @@ impl Guard {
             parent_thread_id: Option<String>,
             #[serde(default)]
             missing_initial_baseline: bool,
-            history_base: Option<serde::de::IgnoredAny>,
+            history_base: Option<HistoryBase>,
+            forked_from_ordinal_exclusive: Option<u64>,
             forked_from_id: Option<String>,
             cli_version: Option<Value>,
         }
@@ -321,7 +421,9 @@ impl Guard {
             } else {
                 line.step_index?
             };
-            if last.is_some_and(|n| n >= position) {
+            if (last.is_none() && branch.is_some() && line.kind != "session_meta")
+                || last.is_some_and(|n| n >= position)
+            {
                 return None;
             }
             last = Some(position);
@@ -343,7 +445,13 @@ impl Guard {
                             || m.session_id.as_ref().unwrap_or(&m.id) != session_id
                             || m.parent_thread_id.as_ref() != parent
                             || m.missing_initial_baseline
-                            || m.history_base.is_some()
+                            || m.history_base.as_ref() != branch.map(|b| &b.base)
+                            || branch.is_some_and(|b| {
+                                position != b.base.end_ordinal_exclusive
+                                    || m.cli_version.as_ref().and_then(Value::as_str)
+                                        != Some(observations::CODEX_SAMPLING_VERSION)
+                            })
+                            || m.forked_from_ordinal_exclusive.is_some()
                             || m.forked_from_id.is_some()
                             || (thread != session_id && parent.is_none())
                         {
@@ -395,7 +503,7 @@ impl Guard {
 
     fn join(
         &self,
-        record: &EventEnvelope,
+        record: &mut EventEnvelope,
         witness: &Witness,
         selection: &NativeSelection,
     ) -> Option<HostedMember> {
@@ -446,6 +554,26 @@ impl Guard {
         let host = |id: &str| PublicAnchor::derive("art-t3-thread-v1", id);
         let d = l.delegation.as_ref();
         let native = l.native_delegation.as_ref();
+        let instance = observations::instance(&l.runtime_id, &l.instance_id);
+        let history = l
+            .history
+            .as_ref()
+            .map(|b| b.history(&instance, witness.position));
+        if history.is_some() {
+            let key = RecordKey::CodexDesktop {
+                anchor: PublicAnchor::derive(CODEX_DESKTOP, l.thread_id.as_deref()?),
+                record: DesktopRecord::Response(observations::subject(
+                    &instance,
+                    &session,
+                    response.as_ref()?.as_str(),
+                )),
+            };
+            let EventPayload::RequestCompleted { request_id, .. } = &mut record.payload else {
+                return None;
+            };
+            *request_id = key.entity(&record.run_id);
+            record.ingest_event_id = key.encode();
+        }
         let fact = HostedMember {
             record_id: record.ingest_event_id.clone(),
             record_digest: execution::record_digest(record),
@@ -453,7 +581,8 @@ impl Guard {
             runtime_version: selection.version.clone(),
             native_parent: native.map(|n| PublicAnchor::derive(CODEX_DESKTOP, &n.parent_thread_id)),
             agent_ref: l.agent_ref.clone(),
-            instance: observations::instance(&l.runtime_id, &l.instance_id),
+            instance,
+            history,
             session,
             host_thread: host(&l.host_thread_id),
             root_thread: host(
@@ -478,7 +607,7 @@ impl Guard {
         target: &RunTarget,
         held: &str,
         log: &SourceLog<'_>,
-        records: &[EventEnvelope],
+        records: &mut [EventEnvelope],
         diagnostics: Option<&codex::Diagnostics>,
         cli: &GlobalOpts,
     ) -> Result<Batch, CliError> {
@@ -517,7 +646,13 @@ impl Guard {
         let mut facts = Vec::new();
         let mut choices = Vec::new();
         let now = crate::now_ms();
-        for (record, witness) in records.iter().zip(&l.requests) {
+        for (record, witness) in records.iter_mut().zip(&l.requests) {
+            let update = if l.schema_version == 2 {
+                let old = known.get(&record.ingest_event_id);
+                planner_update(record, old, witness).ok_or_else(|| invalid(cli))?
+            } else {
+                None
+            };
             let member = self
                 .join(record, witness, &selection)
                 .ok_or_else(|| invalid(cli))?;
@@ -547,9 +682,17 @@ impl Guard {
             } else {
                 vec![]
             };
+            let usage = update.map(|fields| {
+                ExecutionFact::PlannerUsage(Box::new(observations::planner::PlannerUsage {
+                    subject: member.subject(),
+                    fields,
+                    revision: witness.usage_revision.clone(),
+                }))
+            });
             let start = facts.len();
             for observation in std::iter::once(ExecutionFact::HostedMember(Box::new(member)))
                 .chain(sampling)
+                .chain(usage)
                 .chain(
                     outcomes
                         .into_iter()
@@ -564,7 +707,7 @@ impl Guard {
                 }
                 facts.push(fact);
             }
-            for event in std::iter::once(record).chain(&facts[start..]) {
+            for event in std::iter::once(&*record).chain(&facts[start..]) {
                 if !record_violations(event).is_empty() {
                     return Err(invalid(cli));
                 }
@@ -633,7 +776,24 @@ impl Batch {
             .iter()
             .filter_map(agent_run_tracker::outcomes::fact)
             .collect();
+        let updates: Vec<_> = self
+            .facts
+            .iter()
+            .filter_map(|event| match &event.payload {
+                EventPayload::ExecutionEvidence {
+                    fact: ExecutionFact::PlannerUsage(u),
+                } => Some(json!({
+                    "id": u.identity(),
+                    "subject": u.subject,
+                    "usage": agent_run_tracker::usage::usage_of(u.fields),
+                    "revision": u.revision,
+                })),
+                _ => None,
+            })
+            .collect();
         json!({
+            "usage_observations":updates,
+            "history":m.history,
             "outcome_observations":results,
             "agent_ref": m.agent_ref,
             "runtime_id": m.runtime_id,
@@ -749,7 +909,7 @@ impl Import {
                 // A file may grow while waiting for the catalog. Reread the
                 // projection on change, including late joins beyond the end.
                 let current = read(log.file, cli)?;
-                let output = if guard.launch.schema_version == 1 && current == guard.snapshot {
+                let mut output = if guard.launch.schema_version == 1 && current == guard.snapshot {
                     initial
                 } else {
                     guard.refresh(current, log.selection.finalize, cli)?;
@@ -759,7 +919,7 @@ impl Import {
                     &target,
                     txn.contents(),
                     &log,
-                    &output.events,
+                    &mut output.events,
                     output.codex.as_ref(),
                     cli,
                 )?;

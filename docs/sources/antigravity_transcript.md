@@ -164,6 +164,17 @@ remain disputed. A tool outcome is independent of the planner
 outcome. The first start across all paired
 tools can bound planner latency. Replaying a result adds no time.
 
+## Later planner usage
+
+For guarded version 2 imports, a new native snapshot may supply missing
+counters on the same planner step. The adapter checks all non-usage
+measurement fields against the first record, including its model and
+start time. A changed agent or delegation cannot reuse the binding.
+An explicit zero is a known value. Disagreeing counters stay disputed
+until the source identifies the earlier reading it corrects. Follow
+[the revision procedure](../cli-design.md#request-outcomes-and-retries).
+The transcript alone supplies no ordering guarantee for corrections.
+
 ## Provider model evidence
 
 The transcript alone cannot establish the provider model. Use the separate

@@ -231,9 +231,9 @@ impl Input<'_> {
                     &w.session_id,
                     Some(&w.thread_id),
                     None,
-                    *from,
-                    *to,
+                    (*from, *to),
                     requests.len(),
+                    None,
                 )?;
                 if native.version.as_deref() != Some(meter::VERSION) {
                     return None;

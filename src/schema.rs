@@ -550,6 +550,8 @@ pub enum ExecutionFact {
     WorkResult(Box<crate::work::Fact>),
     /// A separately joined GenerateContent response, never the planner label.
     GeminiResponse(Box<crate::observations::GeminiResponse>),
+    /// A later native measurement with an optional upstream predecessor.
+    PlannerUsage(Box<crate::observations::planner::PlannerUsage>),
 }
 
 impl ExecutionFact {

@@ -86,6 +86,22 @@ independent delegation observation. A rollback marker, a fork or a missing
 initial baseline blocks this write path. Unnumbered files, tool batches
 and usage summaries also remain outside it.
 
+## Reverted threads
+
+For version 0.179.0, the [history position](https://github.com/openai/codex/blob/def35dcf1e9d26e96d542cbe87d9db15d088cb6b/codex-rs/protocol/src/protocol.rs#L3603-L3616)
+identifies a predecessor log in `thread_id`. The native thread itself
+survives a revert. The [new ordinal sequence](https://github.com/openai/codex/blob/def35dcf1e9d26e96d542cbe87d9db15d088cb6b/codex-rs/rollout/src/ordinal.rs#L23-L32)
+starts at the exclusive prefix boundary. Require a separately verified
+new rollout ID and a version 3 private launch. Match both exclusive
+positions and the predecessor against `session_meta.payload.history_base`.
+Preserve the thread in `payload.id`. Only explicit per-response deltas
+after the new header qualify. Distinct responses at a reused ordinal
+are separate requests. A copied response cannot establish new work.
+An unresolved rollback marker, a fork or a cumulative reading remains
+outside this path.
+
+## Sampling and tool evidence
+
 For a bound request on version `0.179.0`, `turn_context.model` supplies
 `configured`. An explicit `token_usage_record.model` supplies `requested`.
 The client may have fallen back to the turn model before recording this

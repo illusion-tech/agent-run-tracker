@@ -1562,6 +1562,29 @@ Run is linked by these flags. The binding establishes execution and
 measured usage only. In particular, a Codex usage record and its adapter
 status do not prove a successful response, delivery or acceptance.
 
+For a verified Codex 0.179.0 revert, first query `ingest capabilities`
+and require `3` in `guarded_import.launch_versions`. Set the private
+launch `schema_version` to `3` and add the following `history` object
+alongside the existing native thread and response identifiers.
+
+```json
+{
+  "rollout_id": "log-after-revert",
+  "base": {
+    "thread_id": "previous-log",
+    "end_ordinal_exclusive": 2,
+    "end_byte_offset": 120
+  }
+}
+```
+
+Use the exact predecessor position reported by the source. The new
+log starts with `session_meta` at ordinal 2 in this example. Select only
+later response ordinals, such as 3 through 3. Check `binding.history`
+against the [source rules](sources/codex_desktop_jsonl.md#reverted-threads).
+Leave a gap if the new log cannot be identified. Keep the original
+log separate. This operation never opens its predecessor.
+
 #### Independent request evidence
 
 On builds with `ingest evidence --help`, supply one authorized local export
@@ -1625,6 +1648,12 @@ Only matching sets prove the exact count. An explicit empty inventory
 proves zero until a new request contradicts it. Incompatible inventories
 retain a conflict. A matching count alone cannot close the gap.
 
+For a verified upstream correction, give the new complete inventory
+its own `inventory_id` and add `"supersedes": "previous-inventory-id"`
+to the observation. The previous inventory must already cover that Run.
+Independent lists remain active. Never edit a list in place, infer a
+revision from its timestamp, or silently select the list that matches.
+
 **Response receipt.** Use only the allowlisted fields below from an
 independently obtained [OpenAI response object](https://developers.openai.com/api/reference/resources/responses/methods/retrieve).
 Do not supply a full API response. Verify the provider instance and native
@@ -1686,6 +1715,24 @@ when the source guarantees that consecutive anonymous results form an
 ordered prefix of the calls. See [the pairing rules](sources/antigravity_transcript.md#guarded-planner-outcomes).
 Repeat preview and import with `--finalize` after checking the source
 has stopped. Later terminal evidence still belongs to the original Run.
+
+For later native usage on the same version 2 step, repeat the guarded
+preview with the updated transcript. Inspect `binding.usage_observations`.
+An independent reading requires no extra fields. When the source
+explicitly corrects an earlier reading, the matching entry in `requests`
+can include `"usage_revision": {"sequence":1,"replaces":"native"}` for
+the original, or `"usage_revision": {"sequence":2,"replaces":{"observation":"ID"}}`
+for the opaque `id` of a prior usage observation. Use the source sequence
+and include every formerly disclosed counter in the native reading.
+Without upstream revision evidence leave conflicts visible. Never
+put counters in the launch file.
+
+If an observed attempt still has no confirmed terminal, first seek a
+matching result. To close with that gap use
+`art run end --status succeeded --completeness partial --gap-reason unresolved_tool_results`
+when the work succeeded. Choose the actual work status. Include separate
+reasons for missing model responses. An unresolved tool can later be
+confirmed by importing into its original Run, even after handoff.
 
 For a Codex receipt add `status` inside `response`. For a metered direct
 CLI Run supply only `object`, `id` and `status` against a verified native

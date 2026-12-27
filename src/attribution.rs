@@ -358,6 +358,10 @@ impl Run {
                 record: DesktopRecord::Position(n),
                 ..
             }) => n,
+            Ok(RecordKey::CodexDesktop {
+                record: DesktopRecord::Response(_),
+                ..
+            }) => host.history.as_ref().ok_or("missing_history")?.ordinal,
             Ok(RecordKey::Antigravity { step, .. }) => step,
             _ => return Err("missing_delegation"),
         };
