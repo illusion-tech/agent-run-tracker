@@ -84,7 +84,11 @@ const SOURCES: &[Source] = &[
         inspect_only: false,
     },
     Source {
-        harnesses: CLAUDE,
+        harnesses: &[
+            "anthropic/claude-code/cli",
+            "anthropic/claude-code/desktop",
+            T3,
+        ],
         adapter: CliAdapterKind::ClaudeCode.name(),
         source: CLAUDE_TRANSCRIPT,
         format: "Claude Code transcript JSONL",
@@ -222,6 +226,7 @@ impl Source {
         match self.source {
             CODEX_CLI | CODEX_DESKTOP => Some("openai/codex"),
             ANTIGRAVITY => Some("google/antigravity"),
+            CLAUDE_TRANSCRIPT => Some(agent_run_tracker::execution::CLAUDE),
             _ => None,
         }
     }
@@ -364,7 +369,7 @@ pub(super) fn execute(
         report["supported"] = json!(!sources.is_empty());
         report["sources"] = sources.iter().map(|s| {
             let mut value = json!(s);
-            value["runtime_id"] = json!(s.runtime());
+            value["runtime_id"] = json!(if harness!=T3 && s.source==CLAUDE_TRANSCRIPT {None} else {s.runtime()});
             value["version_target"] = json!(s.version_source.map(|_| {
                 if harness == T3 { "runtime_version" } else { "harness_version" }
             }));
@@ -375,6 +380,23 @@ pub(super) fn execute(
                     "requires": ["--run", "--runtime", "--evidence-file", "--expect-selection","--repo","--data-repo"],
                     "range": if s.source == CODEX_DESKTOP { "ordinal" } else { "step_index" }
                 });
+                value["timeline"] = json!({
+                    "command":"ingest t3", "schema_version":5, "stdin":true,
+                    "file_index":"zero_based", "coverage":if s.source == CODEX_DESKTOP {"turn_or_prefix"} else {"matched_requests"}
+                });
+                if s.source == CLAUDE_TRANSCRIPT {
+                    value["guarded_import"] = json!({
+                        "scope":"bounded_requests","launch_versions":[5],
+                        "requires":["--run","--file","--evidence-file","--expect-selection","--repo","--data-repo"],
+                        "range":"activity_items"
+                    });
+                    value["adapter"]=json!("t3");
+                    value["ranges"]=json!([]);
+                    value["required_args"]=json!(["--run","--file","--evidence-file"]);
+                    value["guidance"]=json!(opts.lang.text("host-timeline"));
+                    value["version_target"]=serde_json::Value::Null;
+                    value["version_source"]=serde_json::Value::Null;
+                }
                 if s.source == CODEX_DESKTOP {
                     value["guarded_import"]["native_tools"] = json!("scoped_attempts");
                     value["guarded_import"]["code_mode"] = json!({"runtime_version":"0.180.0","results":"script_and_wait","poll":"nonterminal_poll"});
@@ -387,6 +409,7 @@ pub(super) fn execute(
                 value["integration"] = json!(match s.source {
                     CODEX_DESKTOP => "app_server",
                     ANTIGRAVITY => "acp",
+                    CLAUDE_TRANSCRIPT => "agent_sdk",
                     _ => unreachable!(),
                 });
             }
@@ -412,7 +435,11 @@ pub(super) fn execute(
         }).collect();
         report["harness_version_required"] = json!(false);
         if !sources.is_empty() {
-            report["preview"] = json!(guidance);
+            report["preview"] = if harness == T3 {
+                json!(opts.lang.text("host-timeline"))
+            } else {
+                json!(guidance)
+            };
         }
         println!("{report}");
     } else if !opts.quiet {
@@ -427,8 +454,17 @@ pub(super) fn execute(
             return Ok(());
         }
         for s in sources {
-            if let Some(engine) = s.runtime() {
+            if let Some(engine) = s.runtime()
+                && (harness == T3 || s.source != CLAUDE_TRANSCRIPT)
+            {
                 lang.field("runtime", 0, engine);
+            }
+            if harness == T3 && s.source == CLAUDE_TRANSCRIPT {
+                println!(
+                    "{} ({})  art ingest t3 --run <RUN> --file <FILE> --evidence-file -",
+                    s.source, s.format
+                );
+                continue;
             }
             if harness == T3 {
                 println!("{}", lang.text("host-preview"));
@@ -471,7 +507,14 @@ pub(super) fn execute(
                 lang.text(&format!("guidance-{}", s.source.replace('_', "-")))
             );
         }
-        println!("{}", lang.text("preview-hint"));
+        println!(
+            "{}",
+            lang.text(if harness == T3 {
+                "host-timeline"
+            } else {
+                "preview-hint"
+            })
+        );
     }
     Ok(())
 }

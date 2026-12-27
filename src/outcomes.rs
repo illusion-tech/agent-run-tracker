@@ -130,6 +130,8 @@ impl From<i32> for Exit {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "observation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Fact {
+    /// One T3 launch. Empty membership records an observed gap, never zero usage.
+    T3Run(crate::execution::T3Run),
     /// A verified prefix or closed root turn. These references never add usage.
     CodexTurn {
         subject: PublicAnchor,
@@ -183,6 +185,10 @@ pub(crate) const KEYS: &[&str] = &[
     "observation",
     "subject",
     "host_run",
+    "root_thread",
+    "runtime_id",
+    "instance",
+    "subjects",
     "native_turn",
     "first",
     "last",
@@ -244,6 +250,7 @@ fn position_key(thread: &PublicAnchor, log: Option<&PublicAnchor>, ordinal: u64)
 impl Fact {
     pub(crate) fn valid(&self) -> bool {
         match self {
+            Self::T3Run(r) => r.valid(),
             Self::RequestRetry { previous, next, .. } | Self::ToolRetry { previous, next, .. } => {
                 previous != next
             }
@@ -275,6 +282,15 @@ impl Fact {
         }
     }
     pub(crate) fn claims(&self) -> Vec<Claim> {
+        if let Self::T3Run(r) = self {
+            return vec![
+                Claim::Message {
+                    source: "art-t3-run".into(),
+                    message: r.host_run.to_string(),
+                },
+                Claim::Record(format!("t3-ordinal:{}:{}", r.root_thread, r.ordinal)),
+            ];
+        }
         if let Self::CodexTurn {
             host_run,
             native_turn,
@@ -377,7 +393,7 @@ pub(crate) fn check_run(records: &HashMap<String, EventEnvelope>) -> Result<(), 
     for event in records.values() {
         if let Some(m) = execution::member(event) {
             let key = RecordKey::decode(&m.record_id).map_err(|_| "invalid_outcome_member")?;
-            let thread = key.anchor().ok_or("invalid_outcome_member")?;
+            let thread = key.anchor().unwrap_or(&m.session);
             let owner = scope(&m.instance, &m.session, thread);
             if m.runtime_id == CODEX {
                 if m.agent_ref == "root"
@@ -490,7 +506,7 @@ pub(crate) fn check_run(records: &HashMap<String, EventEnvelope>) -> Result<(), 
                     return Err("invalid_tool_retry");
                 }
             }
-            Fact::ToolResult { .. } | Fact::CodexToolPosition { .. } => (),
+            Fact::T3Run(_) | Fact::ToolResult { .. } | Fact::CodexToolPosition { .. } => (),
         }
     }
     let mut previous: Option<(&PublicAnchor, u64, bool, &[PublicAnchor])> = None;

@@ -194,6 +194,10 @@ thread. A turn count cannot stand in for a request count.
 Respect `inspect_only`. For T3, preview an authorized explicit native
 file and range with the same host and engine. When the source advertises
 `guarded_import`, follow the [hosted procedure](references/ingestion.md#hosted-t3-requests).
+When the task switches engines or uses Claude Code, check for
+`timeline.schema_version = 5` and [collect the T3 task across engines](references/ingestion.md#collect-a-t3-task-across-engines).
+Bind one ART Run per root provider segment to the same work item. Keep
+unmeasured launches visible in the selected interval.
 If `guarded_import.turn_evidence` is available, [collect the selected
 Codex turn](references/ingestion.md#collect-a-t3-codex-turn) using one
 T3 item and the original file. A running prefix can be extended after

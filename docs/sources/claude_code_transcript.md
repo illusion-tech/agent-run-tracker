@@ -10,7 +10,16 @@ it in the same format, with no setup.
 | `<project>/<session>/subagents/agent-*.jsonl` | One subagent per file | `claude-code-transcript-0.1` |
 | `<project>/<session>/subagents/model-calls/calls.jsonl.record` | The [compaction log](#compaction-calls), first observed on engine 2.1.340 | `claude-code-transcript-0.2` |
 
-Every import also writes [coverage proofs](#coverage-proof), which carry
+For a [T3 task interval](../cli-design.md#collect-a-t3-task-across-engines)
+use `ingest t3` and the explicitly authorized main file. Its message,
+block and tool identifiers can link an assistant response to one T3
+launch. The transcript reader combines repeated blocks of that response
+before projecting usage. A matched subset gives no evidence of whole-file
+coverage. Hosted requests have derived message keys and reserve the
+corresponding direct claims. Never import the same message through both
+paths. The remaining instructions describe direct imports.
+
+Every direct import also writes [coverage proofs](#coverage-proof), which carry
 `claude-code-transcript-0.3`.
 
 Import each file separately with `art ingest claude-code`;

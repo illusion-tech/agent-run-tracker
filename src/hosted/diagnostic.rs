@@ -9,6 +9,7 @@ use serde_json::json;
 pub(crate) enum Reason {
     Context,
     Activity,
+    Segment,
     Turn,
     Selection,
     Format,
@@ -60,6 +61,7 @@ impl Reason {
         let code = match self {
             Self::Context => "missing_host_context",
             Self::Activity => "unverified_t3_item",
+            Self::Segment => "t3_segment_mismatch",
             Self::Turn => "unverified_codex_turn",
             Self::Selection => "missing_host_selection",
             Self::Format => "invalid_evidence_format",

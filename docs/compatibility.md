@@ -34,8 +34,8 @@ any other.
 Version 0.11.0 cannot validate T3 Code Desktop or read the new
 `execution_evidence` event. Upgrade readers and validators, then move the
 data repository pin before publishing either change. Rebuild the local
-projection for layout 37. Writers refresh the derived claim catalog at
-version 13. Existing v3 events, their identities and v1 link
+projection for layout 38. Writers refresh the derived claim catalog at
+version 14. Existing v3 events, their identities and v1 link
 bindings require no migration. A Run without an explicit root declaration
 keeps that field absent. Its models and file formats cannot establish the
 missing declaration.
@@ -112,12 +112,23 @@ Guarded Codex imports can append a `codex_tool_position` observation
 for each native initiation. Private versions 1 and 3 remain available.
 Version 4 binds a T3 activity item to a Codex 0.180.0 root turn. Require
 `guarded_import.native_tools = "scoped_attempts"` on the Codex source. The member projection stores verified thread and position
-references. Layout 37 also tracks prefix closure and compaction gaps by
-turn. Rebuild even if you used development layout 36. Direct
+references. Layout 38 tracks prefix closure, compaction gaps and
+cross-Run ordinal coverage. Rebuild even if you used development layout 37. Direct
 Desktop imports and their ordinal keys are unchanged. An existing ordinal
 claim blocks a second owner in either import order. Avoid importing
 unverified copies with changed positions. Legacy rows alone cannot
 establish a stable native call ID.
+
+Version 5 takes an explicit T3 task interval, one ART Run per consecutive
+provider segment and authorized native files. Check `timeline.schema_version`.
+New versions 4 and 5 both write `t3_run` observations. Readers of earlier
+drafts must upgrade first. Existing events have no new requirements.
+Older imported turns cannot reveal an omitted stage from their IDs
+alone. Re-preview the authorized sources and append evidence to the
+same targets. When the resulting interval has a hole, an earlier exact
+task total can become an observed lower bound. New hosted Claude message
+records use opaque IDs. Catalog 14 also reserves the corresponding
+digest when indexing direct transcript imports.
 
 The public v3 outcome vocabulary adds `codex_turn` and a tool result
 state of `nonterminal_poll`. Check `guarded_import.turn_evidence` for

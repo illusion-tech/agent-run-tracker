@@ -102,6 +102,9 @@ impl HostedMember {
 
 pub(crate) fn host_fact(event: &EventEnvelope) -> Option<&ExecutionFact> {
     match &event.payload {
+        EventPayload::ExecutionEvidence {
+            fact: f @ ExecutionFact::Outcome(o),
+        } if matches!(o.as_ref(), crate::outcomes::Fact::T3Run(_)) => Some(f),
         EventPayload::ExecutionEvidence { fact }
             if !matches!(
                 fact,

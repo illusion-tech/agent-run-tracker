@@ -162,7 +162,8 @@ const ADDED_SINCE_V070: &[(&str, &str, &str)] = &[
     (
         "ingest",
         "Commands:\n",
-        "  evidence  只读预览独立的请求清单或提供方回执。使用 --expect-selection 后才写入。",
+        "  evidence  只读预览独立的请求清单或提供方回执。使用 --expect-selection 后才写入。
+  t3  按连续引擎段核对同一 T3 任务的原生用量。复核后使用 --expect-selection 导入。",
     ),
     (
         "run",

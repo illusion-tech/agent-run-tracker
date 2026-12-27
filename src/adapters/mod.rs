@@ -76,10 +76,10 @@ impl AnchorResolver {
 }
 
 /// 将 RFC 3339 时间戳（如 `2026-12-03T12:36:58.123Z` 或带 `±HH:MM` 偏移）解析为 Unix 毫秒。
-pub(crate) fn parse_rfc3339_to_epoch_ms(input: &str) -> Option<i64> {
+pub fn parse_rfc3339_to_epoch_ms(input: &str) -> Option<i64> {
     let input = input.trim();
     let bytes = input.as_bytes();
-    if bytes.len() < 20 {
+    if !input.is_ascii() || bytes.len() < 20 {
         return None;
     }
     let year: i64 = input.get(0..4)?.parse().ok()?;

@@ -15,6 +15,7 @@ observed-requests = observed requests
 exact-requests = exact requests
 declared-root-runtime = declared root runtime
 runtime-version = runtime version
+host-timeline = For engine switches or Claude Code, preview with art ingest t3 --evidence-file -. Repeat --run for consecutive provider segments and --file for authorized native logs. Supply --expect-selection only after review.
 host-preview = Specify an authorized native file. To import bounded requests, preview with --harness t3tools/t3code/desktop, --run, --runtime and --evidence-file, then supply --expect-selection.
 selection = selection
 host-written = records written

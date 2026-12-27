@@ -42,6 +42,7 @@ pub mod members;
 mod meter;
 pub mod outcomes;
 mod rewrites;
+pub mod t3;
 pub use details::{
     ModelEvidence, RunDetail, RunDetails, RunFilter, RunUsageDetail, TokenCounts, TokenEvidence,
 };
@@ -393,7 +394,8 @@ pub struct TelemetryDb {
 
 /// SQLite cache layout version, tied to the run event schema.
 // Layout 37 keeps hosted turn coverage separate from request measurements.
-const CACHE_SCHEMA_VERSION: u32 = 37;
+// Layout 38 replays observed T3 launch coverage and missing ordinals.
+const CACHE_SCHEMA_VERSION: u32 = 38;
 
 /// The fewest hexadecimal digits by which the cache resolves an abbreviated
 /// commit link: Git's shortest default abbreviation.
@@ -425,6 +427,7 @@ const DERIVED_TABLES: &[&str] = &[
     "member_tasks",
     "hosted_members",
     "hosted_turns",
+    "t3_runs",
     "ingested_events",
     "projection_state",
     "counter_observations",
@@ -595,6 +598,12 @@ impl TelemetryDb {
                 CREATE TABLE IF NOT EXISTS member_tasks (
                     task_id TEXT NOT NULL, owner TEXT NOT NULL, PRIMARY KEY(task_id,owner)
                 );
+                CREATE TABLE IF NOT EXISTS t3_runs (
+                    owner TEXT NOT NULL, ordinal INTEGER NOT NULL, runtime_id TEXT,
+                    measured INTEGER NOT NULL, thread TEXT NOT NULL,
+                    first INTEGER NOT NULL, last INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS t3_runs_owner ON t3_runs(owner, ordinal);
                 CREATE TABLE IF NOT EXISTS hosted_turns (
                     owner TEXT NOT NULL, native_turn TEXT NOT NULL, closed INTEGER NOT NULL,
                     compaction TEXT
@@ -1209,6 +1218,23 @@ impl TelemetryDb {
                 CREATE TEMP VIEW IF NOT EXISTS run_gaps AS
                         SELECT run_id, COALESCE(gap_reason, 'request_' || completeness) AS reason, request_id
                         FROM projected_requests WHERE completeness != 'complete'
+                        UNION ALL
+                        -- An explicitly observed launch can be filled later. A jump
+                        -- between snapshots also leaves a gap until every turn arrives.
+                        SELECT owner, 'missing_t3_turn', NULL FROM t3_runs
+                        GROUP BY owner, ordinal HAVING MAX(measured) = 0
+                        UNION ALL
+                        SELECT DISTINCT r.owner, 'missing_t3_turn', NULL FROM t3_runs r
+                        JOIN run_tasks t ON t.run_id=r.owner
+                        JOIN (
+                            SELECT a.task_id, x.thread FROM t3_runs x
+                            JOIN run_tasks a ON a.run_id=x.owner
+                            GROUP BY a.task_id,x.thread
+                            HAVING MAX(x.last)-MIN(x.first)+1 != COUNT(DISTINCT x.ordinal)
+                        ) missing ON missing.task_id=t.task_id AND missing.thread=r.thread
+                        UNION ALL
+                        SELECT DISTINCT owner, 'partial_t3_turn', NULL FROM t3_runs
+                        WHERE measured AND runtime_id != 'openai/codex'
                         UNION ALL
                         -- Only the matching closed turn settles an active prefix.
                         SELECT owner, 'uncollected_tail', NULL FROM hosted_turns
@@ -1843,6 +1869,13 @@ impl TelemetryDb {
                     | crate::schema::ExecutionFact::WorkResult(_),
             } => {}
             EventPayload::ExecutionEvidence { fact } => {
+                if let Some(crate::outcomes::Fact::T3Run(r)) = crate::outcomes::fact(event) {
+                    self.conn.execute(
+                        "INSERT INTO t3_runs (owner,ordinal,runtime_id,measured,thread,first,last)
+                         VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                        params![event.run_id, r.ordinal, r.runtime_id, !r.subjects.is_empty(),r.root_thread.as_str(),r.first,r.last]
+                    ).map_err(|e|e.to_string())?;
+                }
                 if let crate::schema::ExecutionFact::Outcome(f) = fact
                     && let crate::outcomes::Fact::CodexTurn {
                         native_turn,

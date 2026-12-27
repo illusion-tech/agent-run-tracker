@@ -1037,8 +1037,9 @@ declaration. The v1 binding inputs of existing Runs remain unchanged.
 #### Hosted request evidence
 
 For a T3 Run, admit a native request and its `execution_evidence` fact
-of kind `hosted_member` in one transaction. The request keeps its original
-key and remains the only measurement. Its evidence names that key and
+of kind `hosted_member` in one transaction. Codex and Antigravity keep the
+native reader's key. Hosted Claude Code uses a derived message digest.
+Each request remains the only measurement. Its evidence names that key and
 binds the canonical event with the producer ID cleared. The same
 observation from a second importer reuses the first registration time.
 The evidence key uses the same Run-scoped digest as a declaration.
@@ -1211,6 +1212,31 @@ have one Run owner. A separate tool retry edge can arrive later. Until
 then the attempt counts without an inferred predecessor. Require
 matching predecessors and an acyclic graph. Request retry edges connect
 separate requests. They cannot supply a missing request or a tool result.
+
+A public `t3_run` observation names one host launch through derived
+thread, launch and provider references. The ordinal belongs to the
+thread. `first` and `last` bound the expected work interval, including
+other ART Runs. The sorted subject set may be empty until a source
+becomes available. All measured subjects bind to the same root context.
+A different root provider requires a new ART Run. An observation must
+agree with the root declaration and cannot reassign a measured subject.
+Both the launch and the thread/ordinal pair are exclusive across ART Runs.
+
+A task groups these observations by work item and T3 thread. Repeated
+observations can fill a missing launch or extend a prefix. A hole between
+the earliest and latest bounds, including a tail left by an interrupted
+multi-file import, prevents an exact token total. This also covers
+independent version 4 imports on either side of a missing turn. No scope
+can prove what happened before the first bound or after the last one.
+The per-Run detail joins unique member subjects to the same reconciled
+measurements as the task report. No token count comes from a host summary.
+
+The direct Claude transcript reader reserves an additional claim for
+the public message digest. This prevents cross-reader double counting
+without changing the original record. The hosted reader folds all blocks
+of the same message before replacing its ID and drops the raw usage object.
+A matched subset cannot prove transcript completeness. Distinct tool-use
+IDs in one message cannot multiply the token amount.
 
 A version 4 private T3 observation joins one host Run and provider
 instance to a Codex root turn through a unique completed native item.
