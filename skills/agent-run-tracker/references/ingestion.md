@@ -86,8 +86,13 @@ its own launch evidence.
    matching completed item as described below. For Claude Code pass
    the main transcript, including messages with only tool or thinking
    blocks. For Antigravity use the native conversation's transcript
-   with matching planner tool IDs. If separately witnessed, supply
-   `steps` with exact native `position` and `created_at_ms` pairs.
+   with matching planner tool IDs. For ACP without matching IDs, use
+   `transcript_full.jsonl` and pass the authorized ACP server log as
+   another `--file`. Set `acpLogIndex` to its zero-based index. Check the
+   T3 provider's own Antigravity data directory for `brain/` and `log/`.
+   ART verifies response IDs using the T3 message step and the ACP send.
+   A changed diagnostic requires a fresh preview. Alternatively, supply
+   independently verified `steps` with native `position` and `created_at_ms` pairs.
    A session ID alone proves no planner step. Withhold `fileIndex` if a
    source cannot be verified. Never copy amounts from T3 usage totals.
 4. Use the latest header as `view` and include that page in `pages`.
@@ -114,9 +119,9 @@ function taskProof(view, pages, artRun, first, last, bindings) {
   for (const r of view.recentRuns) {
     const { runId, ordinal, status, providerInstanceId } = r
     if (ordinal < first || ordinal > last) continue
-    const { driverKind, fileIndex, itemId, steps } = bindings.get(ordinal) ?? {}
+    const { driverKind, fileIndex, itemId, steps, acpLogIndex } = bindings.get(ordinal) ?? {}
     const driver = driverKind ?? providerInstanceId
-    recentRuns.push({ runId, ordinal, status, providerInstanceId, driverKind, fileIndex, steps })
+    recentRuns.push({ runId, ordinal, status, providerInstanceId, driverKind, fileIndex, steps, acpLogIndex })
     if (fileIndex === undefined) continue
     const rows = [...all.values()].filter(i => i.runId === runId &&
       i.itemId.startsWith("turn-item:provider:" + driver + ":native-item:"))

@@ -41,11 +41,13 @@ pub(super) fn decode_uri(value: &str) -> Option<String> {
 struct Evidence {
     session: String,
     calls: HashSet<String>,
+    anchors: Vec<u64>,
 }
 
 fn identify(items: &[&Item], instance: &str) -> Result<Evidence, Reason> {
     let mut session = None;
     let mut calls = HashSet::new();
+    let mut anchors = Vec::new();
     for item in items {
         let Some(encoded) = item.item_id.strip_prefix(PREFIX) else {
             continue;
@@ -87,6 +89,12 @@ fn identify(items: &[&Item], instance: &str) -> Result<Evidence, Reason> {
             if !recognized || ordinal.parse::<u64>().is_err() {
                 continue;
             }
+            if let Some(s) = part.split_once(":message:step-").map(|(_, s)| s)
+                && let Ok(index) = s.parse::<u64>()
+                && index.to_string() == s
+            {
+                anchors.push(index);
+            }
         } else {
             // T3 also emits synthetic events with unrelated ID formats.
             continue;
@@ -107,6 +115,7 @@ fn identify(items: &[&Item], instance: &str) -> Result<Evidence, Reason> {
     Ok(Evidence {
         session: session.ok_or(Reason::Activity)?,
         calls,
+        anchors,
     })
 }
 
@@ -124,6 +133,7 @@ struct Step {
     source: Option<String>,
     created_at: Option<String>,
     tool_calls: Option<Vec<Call>>,
+    response_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -141,7 +151,7 @@ pub(super) fn select(
     items: &[&Item],
     instance: &str,
 ) -> Result<(String, Steps), Reason> {
-    let Evidence { session, calls } = identify(items, instance)?;
+    let Evidence { session, calls, .. } = identify(items, instance)?;
     if calls.is_empty() {
         return Err(Reason::Activity);
     }
@@ -191,6 +201,134 @@ pub(super) fn select(
         return Err(Reason::Activity);
     }
     Ok((session, selected))
+}
+
+/// Use the message step only to locate a user interval. The independent
+/// server receipt for each response must belong to the same send, in
+/// native order. Extra server calls (e.g. background work) have no charge.
+pub(super) fn from_acp(
+    raw: &str,
+    items: &[&Item],
+    instance: &str,
+    log: &str,
+) -> Result<(String, Steps), Reason> {
+    let Evidence {
+        session, anchors, ..
+    } = identify(items, instance)?;
+    let last = *anchors.iter().max().ok_or(Reason::Activity)?;
+    let rows: Vec<Step> = raw
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).map_err(|_| Reason::Native))
+        .collect::<Result<_, _>>()?;
+    if rows.windows(2).any(|w| w[0].step_index >= w[1].step_index) {
+        return Err(Reason::Position);
+    }
+    let end = rows
+        .iter()
+        .position(|r| r.step_index == last)
+        .ok_or(Reason::Activity)?;
+    let start = rows[..=end]
+        .iter()
+        .rposition(|r| r.kind == "USER_INPUT")
+        .ok_or(Reason::Activity)?;
+    let window = &rows[start..=end];
+    if window
+        .windows(2)
+        .any(|w| w[0].step_index + 1 != w[1].step_index)
+        || anchors.iter().any(|n| {
+            !window
+                .iter()
+                .any(|s| s.kind == "PLANNER_RESPONSE" && s.step_index == *n)
+        })
+    {
+        return Err(Reason::Activity);
+    }
+    let mut seen = HashSet::new();
+    for row in &rows {
+        if let Some(id) = row.response_id.as_deref()
+            && !seen.insert(id)
+        {
+            return Err(Reason::Response);
+        }
+    }
+    let mut expected = Vec::new();
+    let mut selected = Vec::new();
+    for row in window.iter().filter(|s| s.kind == "PLANNER_RESPONSE") {
+        if row.source.as_deref() != Some("MODEL") {
+            return Err(Reason::Planner);
+        }
+        let id = row
+            .response_id
+            .as_deref()
+            .filter(|id| super::super::usable(id))
+            .ok_or(Reason::Response)?;
+        expected.push(id);
+        let time = row
+            .created_at
+            .as_deref()
+            .filter(|s| s.is_ascii())
+            .and_then(parse_rfc3339_to_epoch_ms)
+            .ok_or(Reason::Planner)?;
+        selected.push((row.step_index, time));
+    }
+    verify_receipts(log, &session, &expected)?;
+    Ok((session, selected))
+}
+
+fn verify_receipts(log: &str, session: &str, expected: &[&str]) -> Result<(), Reason> {
+    let wanted: HashSet<_> = expected.iter().copied().collect();
+    let mut sender = None;
+    let mut found = 0;
+    let mut launch = None;
+    for (line_no, line) in log.lines().enumerate() {
+        let Some((head, msg)) = line.split_once("] ") else {
+            continue;
+        };
+        let Some((src, number)) = head
+            .split_whitespace()
+            .next_back()
+            .and_then(|x| x.split_once(':'))
+        else {
+            continue;
+        };
+        if !line.starts_with('I') || number.parse::<u32>().is_err() {
+            continue;
+        }
+        if src == "server.go" {
+            if let Some(rest) = msg.strip_prefix("Sending user message to conversation ") {
+                sender = rest.split_whitespace().next().map(|id| (line_no, id));
+            } else if msg.starts_with("Stream goroutine exited for ") {
+                sender = None;
+            }
+        } else if src == "http_helpers.go" {
+            let fields = msg.split_ascii_whitespace().collect::<Vec<_>>();
+            let ["URL:", url, "Trace:", _, "ResponseID:", id] = fields.as_slice() else {
+                continue;
+            };
+            if !url
+                .split('?')
+                .next()
+                .is_some_and(|u| u.ends_with("/v1internal:streamGenerateContent"))
+                || !wanted.contains(id)
+            {
+                continue;
+            }
+            let (send, owner) = sender.ok_or(Reason::Session)?;
+            if owner != session || launch.replace(send).is_some_and(|n| n != send) {
+                return Err(Reason::Session);
+            }
+            if expected.get(found) != Some(id) {
+                return Err(Reason::Response);
+            }
+            found += 1;
+        }
+    }
+    if found != expected.len() {
+        return Err(Reason::Response);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

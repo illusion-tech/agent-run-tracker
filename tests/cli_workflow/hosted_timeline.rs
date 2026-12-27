@@ -574,3 +574,80 @@ fn acp_message_can_bind_a_session_but_needs_an_independent_step_witness() {
         "invalid_planner_evidence",
     );
 }
+
+#[test]
+fn acp_server_receipts_bind_the_anchored_prompt_only() {
+    let (w, runs, mut proof) = fixture("timeline-acp");
+    let mut prompt: Value = serde_json::from_str(ANTI).unwrap();
+    prompt["response_id"] = json!("private-first");
+    let mut second = prompt.clone();
+    second["step_index"] = json!(4);
+    second["response_id"] = json!("private-second");
+    let input = json!({"step_index":2,"type":"USER_INPUT"});
+    let later = json!({"step_index":5,"type":"USER_INPUT"});
+    fs::write(
+        w.tree.join(FILES[2]),
+        format!("{input}\n{prompt}\n{second}\n{later}\n"),
+    )
+    .unwrap();
+    proof["items"][3] = item(
+        3,
+        "antigravity",
+        "assistant_message",
+        "provider-instance%3Aantigravity%3Aprivate-ag%3Aturn%3A1%3Aassistant%3Amessage%3Astep-4",
+    );
+    proof["recentRuns"][2]["acpLogIndex"] = json!(4);
+    let files = [FILES[0], FILES[1], FILES[2], FILES[3], "acp.log"];
+    let send = "I0101 01:02:03.000000 1 server.go:10] Sending user message to conversation private-ag (items=1)\n";
+    let receipt = |id: &str| {
+        format!(
+            "I0101 01:02:04.000000 2 http_helpers.go:11] URL: https://test.invalid/v1internal:streamGenerateContent?alt=sse Trace: hidden ResponseID: {id}\n"
+        )
+    };
+    let a = receipt("private-first");
+    let b = receipt("private-second");
+    let good = format!("{send}{a}{}{b}", receipt("unrelated"));
+    let log = w.tree.join("acp.log");
+    fs::write(&log, &good).unwrap();
+    let preview = success(ingest(&w, &runs, &proof, &files, None));
+    assert_eq!(preview["turns"][2]["requests"], 2);
+    assert_eq!(preview["turns"][2]["observed_usage"]["input_tokens"], 1000);
+    assert!(!preview.to_string().contains("private-"));
+    let held = snapshot(&w, &runs);
+    for bad in [
+        format!("{send}{b}{a}"),
+        format!("{send}{a}"),
+        format!("{good}{b}"),
+    ] {
+        fs::write(&log, bad).unwrap();
+        reject(
+            ingest(&w, &runs, &proof, &files, None),
+            "evidence_response_mismatch",
+        );
+    }
+    for bad in [
+        good.replace("private-ag", "another"),
+        format!("{send}{a}{send}{b}"),
+    ] {
+        fs::write(&log, bad).unwrap();
+        reject(
+            ingest(&w, &runs, &proof, &files, None),
+            "evidence_session_mismatch",
+        );
+    }
+    fs::write(&log, format!("{good}extra\n")).unwrap();
+    reject(
+        ingest(&w, &runs, &proof, &files, preview["selection"].as_str()),
+        "stale_selection",
+    );
+    assert_eq!(held, snapshot(&w, &runs));
+    fs::write(&log, &good).unwrap();
+    success(ingest(
+        &w,
+        &runs,
+        &proof,
+        &files,
+        preview["selection"].as_str(),
+    ));
+    assert!(!snapshot(&w, &runs).join("").contains("private-first"));
+}

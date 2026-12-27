@@ -74,6 +74,7 @@ struct Run {
     status: String,
     driver_kind: Option<String>,
     file_index: Option<usize>,
+    acp_log_index: Option<usize>,
     #[serde(default)]
     steps: Vec<Step>,
 }
@@ -196,6 +197,13 @@ impl Plan {
             }
             if r.file_index
                 .is_some_and(|i| i >= files || r.engine().is_none())
+                || r.acp_log_index.is_some_and(|i| {
+                    i >= files
+                        || r.file_index.is_none()
+                        || r.file_index == Some(i)
+                        || r.engine() != Some(ANTIGRAVITY_RUNTIME)
+                        || !r.steps.is_empty()
+                })
                 || (!r.steps.is_empty()
                     && (r.engine() != Some(ANTIGRAVITY_RUNTIME)
                         || r.file_index.is_none()
@@ -463,6 +471,7 @@ impl Reader<'_> {
         file: &Path,
         raw: &str,
         items: &[&Item],
+        diagnostic: Option<&str>,
         checked: &mut Checked,
     ) -> Result<(), CliError> {
         let cli = self.cli;
@@ -486,7 +495,11 @@ impl Reader<'_> {
             }
             Some(ANTIGRAVITY_RUNTIME) => {
                 let provider = &r.provider_instance_id;
-                let (session, steps) = if r.steps.is_empty() {
+                let (session, steps) = if let Some(log) = diagnostic {
+                    let verified = antigravity::from_acp(raw, items, provider, log).map_err(err)?;
+                    checked.bindings.push(crate::content_digest(log));
+                    verified
+                } else if r.steps.is_empty() {
                     antigravity::select(raw, items, provider).map_err(err)?
                 } else {
                     // The v2 independent launch witness is also usable for
@@ -535,11 +548,20 @@ impl Reader<'_> {
                 && let Some(index) = r.file_index
             {
                 let path = &files[index];
-                if let std::collections::hash_map::Entry::Vacant(entry) = logs.entry(index) {
-                    entry.insert(read(path, self.cli)?);
+                for i in [Some(index), r.acp_log_index].into_iter().flatten() {
+                    if let std::collections::hash_map::Entry::Vacant(entry) = logs.entry(i) {
+                        entry.insert(read(&files[i], self.cli)?);
+                    }
                 }
                 let items = by_run.get(r.run_id.as_str()).map_or(&[][..], Vec::as_slice);
-                self.measure(r, path, &logs[&index], items, &mut checked)?;
+                self.measure(
+                    r,
+                    path,
+                    &logs[&index],
+                    items,
+                    r.acp_log_index.map(|i| logs[&i].as_str()),
+                    &mut checked,
+                )?;
             }
             let rows = &checked.events[start..];
             let requests = rows

@@ -22,6 +22,8 @@ are described on their GitHub Release pages.
   Review per-turn observed usage in `report runs --json`. A skipped
   launch can change an apparent total to a lower bound. Matched Claude
   messages and Antigravity steps keep partial coverage visible.
+  With an authorized ACP server log and full transcript, ART can now
+  match Antigravity responses even when native tool IDs are missing.
 - **Collect one Codex turn in T3** (#188). On Codex 0.180.0, match a
   completed T3 activity item to the authorized native file. Pass the
   minimal T3 record on stdin or in a private file. Preview observed

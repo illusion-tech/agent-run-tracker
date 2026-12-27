@@ -384,6 +384,9 @@ pub(super) fn execute(
                     "command":"ingest t3", "schema_version":5, "stdin":true,
                     "file_index":"zero_based", "coverage":if s.source == CODEX_DESKTOP {"turn_or_prefix"} else {"matched_requests"}
                 });
+                if s.source == ANTIGRAVITY {
+                    value["timeline"]["acp_log_index"] = json!("stream_response_ids");
+                }
                 if s.source == CLAUDE_TRANSCRIPT {
                     value["guarded_import"] = json!({
                         "scope":"bounded_requests","launch_versions":[5],
