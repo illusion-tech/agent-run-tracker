@@ -285,6 +285,7 @@ pub(super) fn request_ref(id: &str, entity: &str) -> String {
 pub(super) struct MemberLinks {
     // Repair participation survives an unknown or indivisible amount.
     pub repair_runs: std::collections::BTreeSet<String>,
+    pub repair_requests: std::collections::BTreeSet<String>,
     pub repairs: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
     pub redos: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
     pub unresolved: usize,
@@ -311,11 +312,14 @@ impl TelemetryDb {
             if revoked.contains(l.id.as_str()) {
                 continue;
             }
-            if l.kind == Kind::Repair
-                && matches!(l.scope, Scope::Run {})
-                && matches!(evidence.issue(l), None | Some("shared_run"))
-            {
-                out.repair_runs.insert(l.run.clone());
+            if l.kind == Kind::Repair && matches!(evidence.issue(l), None | Some("shared_run")) {
+                match &l.scope {
+                    Scope::Run {} => {
+                        out.repair_runs.insert(l.run.clone());
+                    }
+                    Scope::Requests { refs } => out.repair_requests.extend(refs.iter().cloned()),
+                    Scope::Unmeasured {} => {}
+                }
             }
             let Some(keys) = evidence.retry_members(l) else {
                 out.unresolved += 1;

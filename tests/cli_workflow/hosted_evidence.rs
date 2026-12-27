@@ -724,3 +724,36 @@ fn a_receipt_cannot_choose_a_member_by_timing_label_or_position() {
     reject_other(command(&w, &["validate"]), "missing_hosted_member");
     assert!(!command(&w, &["sync", "rebuild"]).status.success());
 }
+
+#[test]
+fn native_tool_times_bound_cohort_entry_and_exclusive_snapshot_cutoff() {
+    const END: i64 = 4_070_908_800_000;
+    let (w, id) = started("native-tool-boundary");
+    ingest(&w, &id, CX);
+    let mut observed = outcomes::tool("private-call", "attempt", None, Some("success"));
+    observed["tool"]["result"]["ended_at_ms"] = json!(END);
+    outcomes::submit(&w, &id, &observed, 2);
+    close(&w);
+    compare(&w);
+    let file = w.tree.join("cohort.json");
+    let template: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    let query = |entry: i64, cutoff: i64| {
+        let mut cohort = template.clone();
+        cohort["scope"]["end_exclusive_ms"] = json!(200);
+        cohort["scope"]["cutoff_ms"] = json!(cutoff);
+        cohort["members"][0]["entry_ms"] = json!(entry);
+        fs::write(&file, cohort.to_string()).unwrap();
+        command(&w, &["report", "compare", "--cohort", "cohort.json"])
+    };
+    let within = success(query(100, END + 1));
+    assert_eq!(within["all"]["member_work"]["assigned"]["tokens"], 400);
+    let early = success(query(101, END + 1));
+    for group in [&early["all"], &early["groups"][0]] {
+        assert_eq!(group["member_work"]["boundary"]["tokens"], 400);
+        assert_eq!(group["member_work"]["assigned"]["tokens"], 0);
+    }
+    assert_eq!(early["outside"]["tokens"], 400, "{}", early["outside"]);
+    for cutoff in [END - 1, END] {
+        assert!(!query(100, cutoff).status.success());
+    }
+}

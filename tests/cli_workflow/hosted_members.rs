@@ -56,6 +56,10 @@ pub(super) fn write(w: &Workspace, owner: &str, fact: &Value) -> Value {
 }
 
 fn register(w: &Workspace, parent: &str) -> String {
+    register_for(w, parent, AG)
+}
+
+pub(super) fn register_for(w: &Workspace, parent: &str, runtime: &str) -> String {
     let started = success(w.run(
         &w.tree,
         &[
@@ -63,7 +67,7 @@ fn register(w: &Workspace, parent: &str) -> String {
             "--harness",
             T3,
             "--runtime",
-            AG,
+            runtime,
             "--parent",
             parent,
             "--role",
@@ -78,7 +82,7 @@ fn register(w: &Workspace, parent: &str) -> String {
     started["run_id"].as_str().unwrap().to_owned()
 }
 
-fn transfer(row: &Value, child: &str, basis: &str) -> Value {
+pub(super) fn transfer(row: &Value, child: &str, basis: &str) -> Value {
     let mut fact = change(
         basis,
         "correct",

@@ -42,7 +42,14 @@ impl Snapshot {
                 ended_at_ms,
                 ..
             } => (*started_at_ms, *ended_at_ms),
-            _ => (None, None),
+            _ => match crate::outcomes::fact(e) {
+                Some(crate::outcomes::Fact::ToolResult {
+                    started_at_ms,
+                    ended_at_ms,
+                    ..
+                }) => (*started_at_ms, *ended_at_ms),
+                _ => (None, None),
+            },
         };
         self.late |= [e.recorded_at_ms, start, end]
             .into_iter()
