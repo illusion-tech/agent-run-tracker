@@ -657,3 +657,39 @@ fn acp_server_receipts_bind_the_anchored_prompt_only() {
     ));
     assert!(!snapshot(&w, &runs).join("").contains("private-first"));
 }
+
+#[test]
+fn a_restart_on_the_same_codex_instance_requires_a_distinct_run() {
+    let (w, runs, mut p) = fixture("timeline-restart");
+    p["recentRuns"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|r| r["providerInstanceId"] == "codex");
+    p["items"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|r| r["runId"] == host(1) || r["runId"] == host(4));
+    p["recentRuns"][1]["ordinal"] = json!(2);
+    p["recentRuns"][1]["runId"] = json!(host(2));
+    p["items"][1]["runId"] = json!(host(2));
+    p["toOrdinal"] = json!(2);
+    let targets = [runs[0].clone(), runs[3].clone()];
+    reject(
+        ingest(&w, &targets[..1], &p, &FILES, None),
+        "t3_segment_mismatch",
+    );
+    let preview = success(ingest(&w, &targets, &p, &FILES, None));
+    for (i, target) in targets.iter().enumerate() {
+        assert_eq!(preview["turns"][i]["run_id"], *target);
+    }
+    success(ingest(
+        &w,
+        &targets,
+        &p,
+        &FILES,
+        preview["selection"].as_str(),
+    ));
+    success(command(&w, &["validate"]));
+    let report = success(command(&w, &["report", "task", &work_item("one")]));
+    assert_eq!(report["request_coverage"]["observed_request_count"], 2);
+}
