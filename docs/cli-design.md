@@ -1460,8 +1460,9 @@ ordinary preview and leave the measurements unassigned.
 
 Use `ingest capabilities --harness t3tools/t3code/desktop` and check
 `timeline.schema_version = 5`. Start or identify one ART Run for each
-consecutive stretch of the same engine and provider instance. A switch
-back to an earlier engine starts another Run. Keep the same verified
+consecutive stretch of the same engine, provider instance and native
+session. Restarting the session or switching back to an earlier engine
+starts another Run. Keep the same verified
 work items on all targets. A model change in a continuing native session
 can stay on the same Run. Handle delegations separately.
 
@@ -1509,12 +1510,16 @@ The T3 thread and launch identifiers are independent of ART Run IDs.
   corrected before importing the selection.
 - **Codex.** Select one supported completed item per measured launch using
   [the version 4 checks](#select-a-codex-turn-from-t3). The reader takes
-  the root turn or a fixed prefix of the current turn.
+  the root turn, a fixed prefix of the current turn or the observed
+  portion of a failed, interrupted or cancelled turn.
 - **Claude Code.** Supply a native main transcript. Match stream text or
   thinking blocks by message ID, non-streaming messages by block UUID,
   and tool items by the exact tool-use ID. Multiple blocks of the same
-  message count once. A child or an unsettled tail cannot supply the
-  parent's usage. A tool identifier links a request and proves no tool
+  message count once. A matching server search ID (`srvtoolu_`) can
+  identify a web search block. At end of file, a terminal message with
+  a nonempty `stop_reason` qualifies once the host launch has ended.
+  Check `pending_requests` for unsettled messages. No child contributes
+  to the parent's usage. A tool identifier links a request and proves no tool
   outcome. Only a digest of the message ID is stored.
 - **Antigravity.** Use the native
   `brain/<conversation>/.system_generated/logs/` transcript. The ACP
@@ -1531,7 +1536,10 @@ The T3 thread and launch identifiers are independent of ART Run IDs.
   identify a planner step.
 
 Review `turns` with the ART Run, ordinal, runtime, measured request
-count and observed token fields. A null amount is unknown. `turn` means
+count and observed token fields. Missing launch metadata leaves the
+turn's `run_id` null. For Codex, check `codex_turn`, `native_tools`,
+`sampling` and `gap_reasons` before writing. The preview checks existing
+Desktop usage claims as well. A null amount is unknown. `turn` means
 the native Codex turn closed. Compactions or missing fields can still
 prevent exact accounting. `partial` includes running prefixes and matched
 Claude or Antigravity requests. `missing` has no selected requests.
@@ -1545,7 +1553,11 @@ Use `report task` to see the task's observed lower bounds, `report runs
 "$task" --run "$run"` with `--json` to read `runs[].t3_turns`, and
 `report breakdown "$task" --by runtime` to compare engines. A missing
 ordinal or an unmeasured launch leaves `missing_t3_turn`. A later
-measurement can fill it. `partial_t3_turn` preserves uncertainty about
+measurement can fill it. Collect [long threads in overlapping intervals](../skills/agent-run-tracker/references/ingestion.md#long-t3-threads)
+while the host still knows each launch. A measured launch for a different
+task can explain a gap between separate intervals. It cannot satisfy a
+turn explicitly included in this task or contribute its usage.
+`partial_t3_turn` preserves uncertainty about
 unmatched requests. An isolated import has no knowledge of turns
 outside its declared interval. Record task boundaries explicitly, including
 any missing tail. See the [portable collection procedure](../skills/agent-run-tracker/references/ingestion.md#collect-a-t3-task-across-engines).
@@ -1553,7 +1565,11 @@ any missing tail. See the [portable collection procedure](../skills/agent-run-tr
 #### Select a Codex turn from T3
 
 Check `guarded_import.turn_evidence`. Version 4 supports a root turn
-from a numbered Codex 0.180.0 session. It uses the same preview and
+from a numbered Codex session. The reference runtime is 0.180.0.
+The reader also accepts stable three-part 0.x versions in
+`compatible_numbered_records` if the same native checks pass. This
+does not extend sampling, history or Code Mode support.
+It uses the same preview and
 write commands as other guarded imports. ART needs two inputs that
 are independent of each other.
 
@@ -1624,6 +1640,12 @@ and write with the new selection. The matching closed turn settles
 `uncollected_tail`. Each missing remote compaction response remains a
 separate usage gap until its response is measured. Replaying existing
 requests adds no tokens.
+
+For `failed`, `cancelled` or `interrupted`, the reader can retain usage
+through a matching `turn_aborted` or `task_complete`. Without either, it
+requires a contiguous prefix of the same root turn through the last
+record. A completed local item and a usage row are still required.
+The report leaves the tail open. A failure cannot certify completeness.
 
 A second host Run can contribute a different turn to the same task.
 Check the task boundary for each one. Never use this procedure to
@@ -1769,8 +1791,9 @@ Run is linked by these flags. The binding establishes execution and
 measured usage only. In particular, a Codex usage record and its adapter
 status do not prove a successful response, delivery or acceptance.
 
-For a verified Codex 0.179.0 revert, first query `ingest capabilities`
-and require `3` in `guarded_import.launch_versions`. Set the private
+For a verified Codex revert, first query `ingest capabilities`. Require
+`3` in `guarded_import.launch_versions` and the native version in
+`guarded_import.history_versions` (0.179.0 or 0.180.0). Set the private
 launch `schema_version` to `3` and add the following `history` object
 alongside the existing native thread and response identifiers.
 
@@ -1933,7 +1956,8 @@ For bound requests, `model_evidence` in task, runs, breakdown, compare
 and doctor reports groups the same calls separately by `configured`,
 `requested` and `provider_reported`. Never add the three views together.
 The [Codex reader](sources/codex_desktop_jsonl.md) identifies the first
-two layers on version 0.179.0. `binding.sampling` in a guarded preview
+two layers on versions 0.179.0 and 0.180.0. Check
+`guarded_import.sampling_versions`. `binding.sampling` in a guarded preview
 shows registered names only. A difference between the requested and
 reported names after canonicalization counts toward `routing_differences`.
 The provider report cannot establish internal service routing. A missing

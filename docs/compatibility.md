@@ -110,7 +110,12 @@ ownership checks apply only to the new attempt records.
 
 Guarded Codex imports can append a `codex_tool_position` observation
 for each native initiation. Private versions 1 and 3 remain available.
-Version 4 binds a T3 activity item to a Codex 0.180.0 root turn. Require
+Version 4 binds a T3 activity item to a numbered Codex root turn.
+Check `guarded_import.turn_evidence.compatible_numbered_records` for
+the usage reader. Only 0.179.0 and 0.180.0 support sampling and
+revert evidence. Code Mode result decoding still requires 0.180.0.
+Existing observations retain their meaning. Re-preview the source
+before adding newly supported evidence. Require
 `guarded_import.native_tools = "scoped_attempts"` on the Codex source. The member projection stores verified thread and position
 references. Layout 38 tracks prefix closure, compaction gaps and
 cross-Run ordinal coverage. Rebuild even if you used development layout 37. Direct
@@ -120,13 +125,19 @@ unverified copies with changed positions. Legacy rows alone cannot
 establish a stable native call ID.
 
 Version 5 takes an explicit T3 task interval, one ART Run per consecutive
-provider segment and authorized native files. Check `timeline.schema_version`.
+segment and authorized native files. A native restart splits a segment
+even when the engine and provider instance stay the same. Check
+`timeline.schema_version`.
 New versions 4 and 5 both write `t3_run` observations. Readers of earlier
 drafts must upgrade first. Existing events have no new requirements.
 Older imported turns cannot reveal an omitted stage from their IDs
 alone. Re-preview the authorized sources and append evidence to the
 same targets. When the resulting interval has a hole, an earlier exact
-task total can become an observed lower bound. New hosted Claude message
+task total can become an observed lower bound. Member and comparison
+views propagate the same usage gaps. Rebuilding can clear a gap between
+two imports if a measured launch on another task explains it. An
+explicitly selected missing turn remains a gap. Neither operation
+changes the recorded requests. New hosted Claude message
 records use opaque IDs. Catalog 14 also reserves the corresponding
 digest when indexing direct transcript imports.
 

@@ -34,7 +34,7 @@ price reaches a consumer through the next ART release that the consumer adopts.
 | `t3_run` | A launch in an explicit T3 task interval | Each measured launch must agree with its Run's root engine and provider instance. Leave missing measurements unknown. |
 | `hosted_member` | An independent launch or T3 activity item matched to a native request | The declared engine must match the selected reader and the native key. Only root work is constrained by the root declaration. |
 | `codex_meter` | A verified direct `openai/codex/cli` process running `openai/codex` 0.179.0 | Both native formats can describe one process. Its primary source establishes neither a different entry surface nor a provider model. |
-| `codex_sampling` | Configuration and client selection on a bound Codex 0.179.0 request | Resolve each layer independently. A missing selection stays unknown even if the adapter found a turn model. |
+| `codex_sampling` | Configuration and client selection on a bound Codex 0.179.0 or 0.180.0 request | Resolve each layer independently. A missing selection stays unknown even if the adapter found a turn model. |
 | `member_change` | Independent evidence for a fixed request or tool attempt | Check the original owner, target Run and declared dataset. Reassignment never substitutes an engine, provider model or commit identity. |
 | `work_result` | Independent observation of an output or handoff | Resolve the original members and any other endpoint in the declared dataset. A verdict cannot change the executing agent or establish a provider model. |
 | `gemini_response` | A GenerateContent response matched to one Antigravity planner step | Resolve `modelVersion` through the embedded registry. Retain disagreements and withhold the disputed estimate. |
@@ -188,7 +188,10 @@ schema versions. For mixed Codex ranges check for
 launch version. For version 4 check `guarded_import.turn_evidence`
 before [selecting a Codex turn](cli-design.md#select-a-codex-turn-from-t3).
 The reader needs a projection of the host activity and an explicit
-native file. Session discovery stays disabled.
+native file. Check `sampling_versions`, `history_versions` and
+`code_mode.runtime_version` independently under `guarded_import`. For
+Antigravity with ACP receipts check `timeline.acp_log_index`. Session
+discovery stays disabled.
 
 ## 3. Model Registry
 

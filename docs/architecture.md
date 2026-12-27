@@ -1218,7 +1218,8 @@ thread, launch and provider references. The ordinal belongs to the
 thread. `first` and `last` bound the expected work interval, including
 other ART Runs. The sorted subject set may be empty until a source
 becomes available. All measured subjects bind to the same root context.
-A different root provider requires a new ART Run. An observation must
+A change of root engine, provider instance or native session requires
+a new ART Run. An observation must
 agree with the root declaration and cannot reassign a measured subject.
 Both the launch and the thread/ordinal pair are exclusive across ART Runs.
 
@@ -1226,7 +1227,12 @@ A task groups these observations by work item and T3 thread. Repeated
 observations can fill a missing launch or extend a prefix. A hole between
 the earliest and latest bounds, including a tail left by an interrupted
 multi-file import, prevents an exact token total. This also covers
-independent version 4 imports on either side of a missing turn. No scope
+independent version 4 imports on either side of a missing turn. Between
+disjoint intervals, a measured launch assigned to another work item
+accounts for its ordinal alone. It cannot fill an explicitly selected
+interval or supply any of its usage. Apply the same usage gaps to task,
+member and comparison totals. Timing-only gaps leave token sums intact.
+No scope
 can prove what happened before the first bound or after the last one.
 The per-Run detail joins unique member subjects to the same reconciled
 measurements as the task report. No token count comes from a host summary.
@@ -1307,7 +1313,7 @@ shared, indivisible or disagrees with a member amount or subtotal. See
 Four kinds of `execution_evidence` refine coverage and models. A
 `run_inventory` stores the upstream reference, root, closed interval and
 sorted set of expected subjects. A `codex_sampling` fact records available
-turn and sampling fields from a bound Codex 0.179.0 request. An
+turn and sampling fields from a bound Codex 0.179.0 or 0.180.0 request. An
 `openai_response` fact supplies the model or individual counters of an
 existing response. A `gemini_response` supplies a model for a bound
 Antigravity step after checking a separate response join. Only the
