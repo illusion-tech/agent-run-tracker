@@ -180,7 +180,10 @@ impl Activity {
                 .visibility
                 .as_deref()
                 .is_some_and(|v| v != "local")
-            || !matches!(run.status.as_str(), "completed" | "running")
+            || !matches!(
+                run.status.as_str(),
+                "completed" | "running" | "cancelled" | "failed" | "interrupted"
+            )
             || (run.status == "running")
                 != (self.thread.active_run_id.as_ref() == Some(&run.run_id))
         {
@@ -208,13 +211,17 @@ impl Activity {
         Ok((id, kind))
     }
 
+    pub(super) fn complete(&self) -> bool {
+        self.run.status == "completed"
+    }
+
     pub(super) fn running(&self) -> bool {
         self.run.status == "running"
     }
 
     pub(super) fn resolve(&self, raw: &str, finalize: bool) -> Result<Launch, Reason> {
         let (id, kind) = self.anchor()?;
-        if self.running() && finalize {
+        if !self.complete() && finalize {
             return Err(Reason::Turn);
         }
         let mut header = None;
@@ -343,6 +350,15 @@ impl Activity {
                             end = Some(n);
                             active = false;
                         }
+                        "turn_aborted"
+                            if active
+                                && !self.complete()
+                                && !self.running()
+                                && e.root_turn_id.as_ref() == Some(&turn) =>
+                        {
+                            end = Some(n);
+                            active = false;
+                        }
                         "item_completed" if active && e.thread_id.as_ref() == Some(&thread) => {}
                         _ => return Err(Reason::Turn),
                     }
@@ -387,6 +403,9 @@ impl Activity {
         let from = start.ok_or(Reason::Turn)?;
         let to = match (self.running(), end) {
             (true, None) => point,
+            // A disconnected host may leave no native terminal record.
+            // Keep only the contiguous observed prefix of this root turn.
+            (false, None) if !self.complete() && active => last.ok_or(Reason::Turn)?,
             (false, Some(n)) => n,
             _ => return Err(Reason::Turn),
         };
