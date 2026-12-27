@@ -230,7 +230,10 @@ fn concurrent_replay_and_moved_native_position_keep_one_attempt() {
         [run(), other.join().unwrap()]
     });
     writes.sort();
-    assert_eq!(writes, [0, 5]);
+    // The client selection is a distinct fact on 0.180.0, never an extra request.
+    assert_eq!(writes, [0, 6]);
+    let held = fs::read_to_string(w.runs().join(format!("{id}.jsonl"))).unwrap();
+    assert_eq!(held.matches(r#""kind":"codex_sampling""#).count(), 1);
     proof(&w, &id, 1, 4, &[(1, "private-response")]);
     source(
         &w,
