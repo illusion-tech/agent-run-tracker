@@ -183,6 +183,13 @@ remain disputed. A tool outcome is independent of the planner
 outcome. The first start across all paired
 tools can bound planner latency. Replaying a result adds no time.
 
+For T3, resolve each assistant or reasoning `message:step-N` against
+the supplied transcript. A matching `PLANNER_RESPONSE` must share a
+user-input interval with every selected step. A `USER_INPUT` between
+them blocks preview and write, in either order. An anchor by itself
+adds no usage. A missing mapping leaves a unique tool match or verified
+explicit step usable. ACP still needs its full message window.
+
 A T3 match by ACP binds the blinded planner response to its session and
 step. Each selected launch requires a distinct send. Check every matching
 native tool against the selected response interval. A contradictory tool

@@ -229,7 +229,11 @@ a lower bound without proving complete coverage.
   no shared tool IDs. Using the server log without manual step selection
   reproduced the independent native usage sums on two previews. Writes,
   duplicate IDs, wrong sessions and changed logs use synthetic fixtures.
-  This confirms the observed responses only.
+  This confirms the observed responses only. The two
+  `respects_message_intervals` tests check that tool and explicit
+  selections count only the witnessed request. Inserting a user input
+  between it and a mapped message blocks preview and write and leaves
+  all Run files byte-identical.
 - **Coverage.** The [T3 Run view](https://github.com/pingdotgg/t3code/blob/v0.1.18/packages/contracts/src/orchestratorMcp.ts#L629-L672)
   lists at most 50 recent Runs. Older activity pages cannot recover all
   missing Run metadata. Neither model/day totals nor context occupancy
@@ -333,8 +337,11 @@ earlier snapshot independently.
   independent when its reviewer repairs afterwards. The later recheck,
   a tie and a verdict citing a record after the repair count as
   self-checks. A repair record without a native time leaves the earlier
-  verdict unknown. These tests exercise recorded handoffs, not automatic
-  migration of an active worktree pointer.
+  verdict unknown. `withdrawing_a_repair_label` checks the same ordering
+  after label withdrawal and a cold rebuild. Withdrawing a reviewer or
+  contributor label cannot produce an independent pass. These tests
+  exercise recorded handoffs. They leave the active worktree pointer
+  unchanged during a handoff.
 
 ## Upgrade and privacy
 

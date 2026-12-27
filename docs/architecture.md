@@ -1170,10 +1170,11 @@ Inspect repairs on the same item across all storing Runs, including
 delegated work and bound repair links. A shared repair still identifies
 the contributor when the amount cannot be assigned. Compare both the
 current agent and a verified native identity scoped to its provider
-instance, so relabeling a child cannot establish independence.
-A verdict reached once its
-reviewer had begun such a repair is that reviewer's own recheck and
-counts as a self-check. An earlier verdict keeps its standing.
+instance. A label correction or withdrawal leaves the native identity
+intact. It can still prove a self-check. Independence requires known
+labels for the reviewer and all contributors to the output.
+A verdict reached once its reviewer had begun such a repair counts as
+a self-check. An earlier verdict keeps its standing.
 
 Order the two by native times alone: the start, end and record time
 that a source states for a request, and the start and end of a tool

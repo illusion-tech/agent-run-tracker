@@ -612,12 +612,8 @@ impl Reader<'_> {
                     acp_send = Some(send);
                     checked.bindings.push(crate::content_digest(log));
                     (session, steps)
-                } else if r.steps.is_empty() {
-                    antigravity::select(raw, items, provider).map_err(err)?
                 } else {
-                    // The v2 independent launch witness is also usable for
-                    // ACP sessions whose tool IDs never reach the transcript.
-                    antigravity::explicit(raw, items, provider, &r.steps).map_err(err)?
+                    antigravity::select(raw, items, provider, &r.steps).map_err(err)?
                 };
                 let anchor =
                     agent_run_tracker::adapters::antigravity::resolve_source_anchor(file, None)

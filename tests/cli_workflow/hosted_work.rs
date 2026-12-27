@@ -53,11 +53,7 @@ fn pair_with_reviewer(label: &str, reviewer: &str) -> (Workspace, String, String
     pair_with_links(label, reviewer, false)
 }
 
-fn pair_with_links(
-    label: &str,
-    reviewer: &str,
-    shared: bool,
-) -> (Workspace, String, String, Value, Value) {
+fn start_review(label: &str) -> (Workspace, String, String) {
     let w = Workspace::new(label);
     w.declare(&w.tree);
     let a = start(&w, AG, "implementation");
@@ -68,6 +64,15 @@ fn pair_with_links(
     ingest_child(&w, &a, "root", launch);
     close(&w);
     let b = start(&w, CX, "review");
+    (w, a, b)
+}
+
+fn pair_with_links(
+    label: &str,
+    reviewer: &str,
+    shared: bool,
+) -> (Workspace, String, String, Value, Value) {
+    let (w, a, b) = start_review(label);
     fs::write(w.tree.join("cx.json"), cx(&b).to_string()).unwrap();
     fs::write(w.tree.join("cx.jsonl"), reviewer).unwrap();
     ingest(&w, &b, CX);
@@ -863,16 +868,7 @@ fn self_verification_and_unconfirmed_independence_do_not_supply_an_independent_p
 
 #[test]
 fn a_verdict_reached_before_the_reviewers_repair_stays_independent_and_a_recheck_does_not() {
-    let w = Workspace::new("work-recheck");
-    w.declare(&w.tree);
-    let a = start(&w, AG, "implementation");
-    let mut launch = ag(&a);
-    launch.as_object_mut().unwrap().remove("delegation");
-    launch["agent_ref"] = json!("root");
-    fs::write(w.tree.join("ag.jsonl"), ANTI.replace("500", "100")).unwrap();
-    ingest_child(&w, &a, "root", launch);
-    close(&w);
-    let b = start(&w, CX, "review");
+    let (w, a, b) = start_review("work-recheck");
     fs::write(w.tree.join("cx.json"), cx(&b).to_string()).unwrap();
     configured(&w, true, true);
     // The review states 1796351970000. The last record states no time.
@@ -1184,35 +1180,45 @@ fn a_whole_run_repair_precludes_independent_review_even_without_usage() {
     }
 }
 
-#[test]
-fn a_native_child_keeps_its_identity_across_partial_and_split_registration() {
-    let (w, parent) = started("native-review-alias");
+fn native_review_records(w: &Workspace, parent: &str, times: &[i64]) -> Value {
     let thread = "private-native";
     let mut meta: Value = serde_json::from_str(CODEX.lines().next().unwrap()).unwrap();
     meta["payload"]["id"] = json!(thread);
     meta["payload"]["parent_thread_id"] = json!(SESSION);
-    let mut a: Value = serde_json::from_str(CODEX.lines().nth(1).unwrap()).unwrap();
-    a["payload"]["thread_id"] = json!(thread);
-    let mut b = a.clone();
-    b["ordinal"] = json!(2);
-    b["payload"]["response_id"] = json!("private-review");
-    let mut launch = cx(&parent);
+    let mut log = format!("{meta}\n");
     let transfer = json!({"parent_thread_id":SESSION,"child_thread_id":thread,"delegation_id":"private-delegate"});
+    let mut launch = cx(parent);
     launch["native_delegation"] = transfer.clone();
     launch["thread_id"] = json!(thread);
     launch["agent_ref"] = json!("child-1");
-    launch["to"] = json!(2);
-    launch["requests"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!({"position":2,"response_id":"private-review"}));
+    launch["to"] = json!(times.len());
+    let mut requests = Vec::new();
+    for (i, time) in times.iter().enumerate() {
+        let position = i + 1;
+        let response = format!("private-response-{position}");
+        let mut row: Value = serde_json::from_str(CODEX.lines().nth(1).unwrap()).unwrap();
+        row["ordinal"] = json!(position);
+        row["timestamp_ms"] = json!(time);
+        row["payload"]["thread_id"] = json!(thread);
+        row["payload"]["response_id"] = json!(response);
+        log.push_str(&format!("{row}\n"));
+        requests.push(json!({"position":position,"response_id":response}));
+    }
+    launch["requests"] = json!(requests);
     fs::write(w.tree.join("cx.json"), launch.to_string()).unwrap();
-    fs::write(w.tree.join("cx.jsonl"), format!("{meta}\n{a}\n{b}\n")).unwrap();
-    let take =
-        |sel: Option<&str>| super::super::collect_range(&w, &parent, CX, sel, Some("child-1"), "2");
+    fs::write(w.tree.join("cx.jsonl"), log).unwrap();
+    let end = times.len().to_string();
+    let take = |sel| super::super::collect_range(w, parent, CX, sel, Some("child-1"), &end);
     let dry = success(take(None));
     success(take(dry["selection"].as_str()));
-    close(&w);
+    close(w);
+    transfer
+}
+
+#[test]
+fn a_native_child_keeps_its_identity_across_partial_and_split_registration() {
+    let (w, parent) = started("native-review-alias");
+    let transfer = native_review_records(&w, &parent, &[1_796_351_970_000, 1_796_351_971_000]);
     let mut records = rows(&w);
     records.sort_by_key(|m| m["record_id"].to_string());
     write(
@@ -1276,4 +1282,105 @@ fn a_native_child_keeps_its_identity_across_partial_and_split_registration() {
         assert_eq!(verdict["independent_acceptance"], "unknown", "{verdict}");
         assert_eq!(verdict["self_checks"], 1);
     }
+}
+
+#[test]
+fn withdrawing_a_repair_label_preserves_native_identity_and_verdict_order() {
+    const REPAIR: i64 = 1_796_351_971_000;
+    let (w, a, b) = start_review("native-withdrawal");
+    native_review_records(&w, &b, &[REPAIR - 1000, REPAIR, REPAIR + 1000]);
+    let mut data = rows(&w);
+    let patch = data.remove(data.iter().position(|m| m["storing_run"] == a).unwrap());
+    data.sort_by_key(|m| m["record_id"].to_string());
+    let [early, repair, later] = data.as_slice() else {
+        panic!("expected three native requests")
+    };
+    write(
+        &w,
+        &b,
+        &change(
+            "roles",
+            "bind",
+            vec![
+                phase(early, "review"),
+                phase(repair, "repair"),
+                phase(later, "verification"),
+            ],
+        ),
+    );
+    let verdict = |label: &str, reviewer: &Value, at: i64, decision: &str| {
+        let mut claim = proof(&patch, label, accept(reviewer));
+        claim["claim"]["verdict"] = json!(decision);
+        claim["occurred_at_ms"] = json!(at);
+        write(&w, &a, &claim);
+    };
+    let check = |decision: &str, count: usize| {
+        let report = task(&w);
+        let output = &report["member_work"]["analysis"]["outputs"][0];
+        assert_eq!(output["independent_acceptance"], decision, "{output}");
+        assert_eq!(output["self_checks"], count, "{output}");
+    };
+    verdict("after", later, REPAIR + 1000, "pass");
+    check("unknown", 1);
+    let withdraw = |id: &str, owner: &str, row: &Value| {
+        write(
+            &w,
+            owner,
+            &change(
+                id,
+                "withdraw",
+                vec![edit(row, "agent", json!({"axis":"agent","agent":null}))],
+            ),
+        );
+    };
+    withdraw("repair-label", &b, repair);
+    check("unknown", 1);
+    rebuild(&w);
+    let current = rows(&w)
+        .into_iter()
+        .find(|m| m["record_id"] == repair["record_id"])
+        .unwrap();
+    assert_eq!(
+        current["agent"]["value"],
+        json!({"axis":"agent","agent":null})
+    );
+    assert_eq!(current["phase"]["value"]["phase"], "repair");
+    check("unknown", 1);
+
+    // A tie is a self-check. A genuine earlier review remains independent.
+    verdict("tie", early, REPAIR, "pass");
+    check("unknown", 2);
+    verdict("before", early, REPAIR - 1, "changes");
+    rebuild(&w);
+    check("changes", 2);
+    withdraw("reviewer-label", &b, early);
+    rebuild(&w);
+    check("unknown", 2);
+}
+
+#[test]
+fn withdrawing_the_output_agent_withholds_independent_acceptance() {
+    let (w, a, b, patch, review) = handoff_pair("output-withdrawal");
+    write(
+        &w,
+        &b,
+        &change("role", "bind", vec![phase(&review, "review")]),
+    );
+    write(&w, &a, &proof(&patch, "before", accept(&review)));
+    let view = || task(&w)["member_work"]["analysis"]["outputs"][0].clone();
+    assert_eq!(view()["independent_acceptance"], "pass");
+    write(
+        &w,
+        &a,
+        &change(
+            "output-label",
+            "withdraw",
+            vec![edit(&patch, "agent", json!({"axis":"agent","agent":null}))],
+        ),
+    );
+    rebuild(&w);
+    let output = view();
+    assert_eq!(output["acceptance"], "pass");
+    assert_eq!(output["independent_acceptance"], "unknown");
+    assert_eq!(output["self_checks"], 0);
 }
