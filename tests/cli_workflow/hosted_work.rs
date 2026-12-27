@@ -76,6 +76,40 @@ fn pair_with_links(
     fs::write(w.tree.join("cx.json"), cx(&b).to_string()).unwrap();
     fs::write(w.tree.join("cx.jsonl"), reviewer).unwrap();
     ingest(&w, &b, CX);
+    finish_pair(w, a, b, shared)
+}
+
+fn delegated_pair(shared: bool) -> (Workspace, String, String, Value, Value) {
+    let w = Workspace::new("delegated-ag");
+    w.declare(&w.tree);
+    let a = start(&w, CX, "implementation");
+    fs::write(w.tree.join("cx.json"), cx(&a).to_string()).unwrap();
+    fs::write(w.tree.join("cx.jsonl"), CODEX.replace("300", "100")).unwrap();
+    ingest(&w, &a, CX);
+    close(&w);
+    let b = start(&w, AG, "review");
+    let mut launch = ag(&b);
+    launch["to"] = json!(4);
+    launch["requests"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"position":4,"created_at_ms":1796351971000_i64}));
+    let repair = ANTI.replace("500", "200");
+    let review = ANTI
+        .replace("500", "300")
+        .replace("\"step_index\":3", "\"step_index\":4")
+        .replace("02:39:30", "02:39:31");
+    fs::write(w.tree.join("ag.jsonl"), format!("{repair}{review}")).unwrap();
+    ingest_child(&w, &b, "child-1", launch);
+    finish_pair(w, a, b, shared)
+}
+
+fn finish_pair(
+    w: Workspace,
+    a: String,
+    b: String,
+    shared: bool,
+) -> (Workspace, String, String, Value, Value) {
     if shared {
         success(w.run(
             &w.tree,
@@ -92,20 +126,27 @@ fn pair_with_links(
     }
     close(&w);
     if shared {
-        let pooled = rows(&w)
+        let fixed = rows(&w)
             .into_iter()
-            .find(|r| r["storing_run"] == b)
-            .unwrap();
-        let fixed = edit(
-            &pooled,
-            "tasks",
-            json!({"axis":"tasks","tasks":[work_item("one")],"shared":false}),
-        );
-        write(&w, &b, &change("fixed", "correct", vec![fixed]));
+            .filter(|r| r["storing_run"] == b)
+            .map(|r| {
+                edit(
+                    &r,
+                    "tasks",
+                    json!({"axis":"tasks","tasks":[work_item("one")],"shared":false}),
+                )
+            })
+            .collect();
+        write(&w, &b, &change("fixed", "correct", fixed));
     }
-    let data = rows(&w);
-    let find = |r: &str| data.iter().find(|m| m["storing_run"] == r).unwrap().clone();
-    let (first, second) = (find(&a), find(&b));
+    let mut data = rows(&w);
+    data.sort_by_key(|m| m["record_id"].to_string());
+    let first = data.iter().find(|m| m["storing_run"] == a).unwrap().clone();
+    let second = data
+        .into_iter()
+        .rev()
+        .find(|m| m["storing_run"] == b)
+        .unwrap();
     (w, a, b, first, second)
 }
 
@@ -1148,14 +1189,24 @@ fn a_late_repair_time_invalidates_the_original_acceptance_preview() {
 }
 
 #[test]
-fn a_whole_run_repair_precludes_independent_review_even_without_usage() {
-    for (partial, shared) in [(false, false), (true, false), (false, true)] {
+fn a_repair_link_precludes_independent_review_even_without_allocatable_usage() {
+    for (partial, shared, requests) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (false, true, true),
+        (false, false, true),
+    ] {
         let log = if partial {
             CODEX.replace(r#","output_tokens":100"#, "")
         } else {
             CODEX.to_string()
         };
-        let (w, a, b, patch, reviewer) = pair_with_links("repair-identity", &log, shared);
+        let (w, a, b, patch, reviewer) = if requests {
+            delegated_pair(shared)
+        } else {
+            pair_with_links("repair-identity", &log, shared)
+        };
         let dir = w.data.join("data/v1/repos/demo/prs/0000-0999");
         fs::create_dir_all(&dir).unwrap();
         let pr = json!({"schema_version":1,"repo":"demo","pr_number":7,"task_id":work_item("one"),
@@ -1166,8 +1217,26 @@ fn a_whole_run_repair_precludes_independent_review_even_without_usage() {
             &b,
             &change("phase", "bind", vec![phase(&reviewer, "review")]),
         );
+        let scope = if requests {
+            let candidates = success(command(
+                &w,
+                &["report", "links", &work_item("one"), "--run", &b],
+            ));
+            // Select the earlier repair, never the 400-token reviewer.
+            let reference = candidates["candidates"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["tokens"] == 300)
+                .unwrap()["reference"]
+                .as_str()
+                .unwrap();
+            json!({"kind":"requests","refs":[reference]})
+        } else {
+            json!({"kind":"run"})
+        };
         let links = json!({"schema_version":1,"repo":"demo","task_id":work_item("one"),"links":[
-            {"id":"101","run":b,"kind":"repair","scope":{"kind":"run"},
+            {"id":"101","run":b,"kind":"repair","scope":scope,
              "source":{"kind":"github_review","pr":7,"round":1,"id":"7001"}}]});
         fs::write(w.tree.join("links.json"), links.to_string()).unwrap();
         success(command(&w, &["sync", "links", "--file", "links.json"]));
@@ -1175,22 +1244,56 @@ fn a_whole_run_repair_precludes_independent_review_even_without_usage() {
         rebuild(&w);
         let r = task(&w);
         let row = &r["member_work"]["analysis"]["outputs"][0];
-        assert_eq!(row["independent_acceptance"], "unknown", "{r}");
-        assert_eq!(row["self_checks"], 1, "{r}");
+        assert_eq!(row["independent_acceptance"], "unknown", "{scope} {row}");
+        assert_eq!(row["self_checks"], 1, "{scope} {row}");
+        if requests {
+            assert_eq!(r["member_work"]["assigned"]["tokens"], 900);
+            assert_eq!(
+                r["member_work"]["analysis"]["unallocated_links"],
+                usize::from(shared)
+            );
+            let link = success(command(&w, &["report", "links", &work_item("one")]));
+            assert_eq!(link["links"][0]["status"], "active");
+        }
     }
 }
 
+#[derive(Clone, Copy)]
+enum Reviewer {
+    Native,
+    Delegated,
+    Root,
+}
+
 fn native_review_records(w: &Workspace, parent: &str, times: &[i64]) -> Value {
-    let thread = "private-native";
+    review_records(w, parent, times, Reviewer::Native)
+}
+
+fn review_records(w: &Workspace, parent: &str, times: &[i64], actor: Reviewer) -> Value {
+    let thread = match actor {
+        Reviewer::Native => "private-native",
+        _ => SESSION,
+    };
     let mut meta: Value = serde_json::from_str(CODEX.lines().next().unwrap()).unwrap();
     meta["payload"]["id"] = json!(thread);
-    meta["payload"]["parent_thread_id"] = json!(SESSION);
-    let mut log = format!("{meta}\n");
-    let transfer = json!({"parent_thread_id":SESSION,"child_thread_id":thread,"delegation_id":"private-delegate"});
     let mut launch = cx(parent);
-    launch["native_delegation"] = transfer.clone();
-    launch["thread_id"] = json!(thread);
-    launch["agent_ref"] = json!("child-1");
+    let transfer = json!({"parent_thread_id":SESSION,"child_thread_id":thread,"delegation_id":"private-delegate"});
+    match actor {
+        Reviewer::Native => {
+            meta["payload"]["parent_thread_id"] = json!(SESSION);
+            launch["native_delegation"] = transfer.clone();
+            launch["thread_id"] = json!(thread);
+            launch["agent_ref"] = json!("child-1");
+        }
+        Reviewer::Delegated => {
+            let child = ag(parent);
+            for field in ["agent_ref", "host_thread_id", "delegation"] {
+                launch[field] = child[field].clone();
+            }
+        }
+        Reviewer::Root => {}
+    }
+    let mut log = format!("{meta}\n");
     launch["to"] = json!(times.len());
     let mut requests = Vec::new();
     for (i, time) in times.iter().enumerate() {
@@ -1208,7 +1311,8 @@ fn native_review_records(w: &Workspace, parent: &str, times: &[i64]) -> Value {
     fs::write(w.tree.join("cx.json"), launch.to_string()).unwrap();
     fs::write(w.tree.join("cx.jsonl"), log).unwrap();
     let end = times.len().to_string();
-    let take = |sel| super::super::collect_range(w, parent, CX, sel, Some("child-1"), &end);
+    let child = (!matches!(actor, Reviewer::Root)).then_some("child-1");
+    let take = |sel| super::super::collect_range(w, parent, CX, sel, child, &end);
     let dry = success(take(None));
     success(take(dry["selection"].as_str()));
     close(w);
@@ -1239,28 +1343,7 @@ fn a_native_child_keeps_its_identity_across_partial_and_split_registration() {
         &proof(&records[0], "review", accept(&records[1])),
     );
     for (n, record) in records.iter().enumerate() {
-        let child = success(w.run(
-            &w.tree,
-            &[
-                "start",
-                "--harness",
-                T3,
-                "--runtime",
-                CX,
-                "--parent",
-                &parent,
-                "--role",
-                "review",
-                "--year-month",
-                MONTH,
-                "--task",
-                &work_item("one"),
-            ],
-        ))["run_id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        close(&w);
+        let child = super::members::register_for(&w, &parent, CX);
         let mut correction = change(
             &format!("split-{n}"),
             "correct",
@@ -1286,9 +1369,19 @@ fn a_native_child_keeps_its_identity_across_partial_and_split_registration() {
 
 #[test]
 fn withdrawing_a_repair_label_preserves_native_identity_and_verdict_order() {
+    check_repair_withdrawal(Reviewer::Native);
+}
+
+#[test]
+fn withdrawing_a_repair_label_preserves_host_identity_and_verdict_order() {
+    check_repair_withdrawal(Reviewer::Delegated);
+    check_repair_withdrawal(Reviewer::Root);
+}
+
+fn check_repair_withdrawal(actor: Reviewer) {
     const REPAIR: i64 = 1_796_351_971_000;
     let (w, a, b) = start_review("native-withdrawal");
-    native_review_records(&w, &b, &[REPAIR - 1000, REPAIR, REPAIR + 1000]);
+    review_records(&w, &b, &[REPAIR - 1000, REPAIR, REPAIR + 1000], actor);
     let mut data = rows(&w);
     let patch = data.remove(data.iter().position(|m| m["storing_run"] == a).unwrap());
     data.sort_by_key(|m| m["record_id"].to_string());
@@ -1333,7 +1426,20 @@ fn withdrawing_a_repair_label_preserves_native_identity_and_verdict_order() {
             ),
         );
     };
-    withdraw("repair-label", &b, repair);
+    if matches!(actor, Reviewer::Delegated) {
+        let child = super::members::register_for(&w, &b, CX);
+        let mut correction = super::members::transfer(repair, &child, "register");
+        correction["delegation"]["first"] = json!(2);
+        correction["delegation"]["last"] = json!(2);
+        write(&w, &b, &correction);
+        rebuild(&w);
+        check("unknown", 1);
+    }
+    let active = rows(&w)
+        .into_iter()
+        .find(|m| m["record_id"] == repair["record_id"])
+        .unwrap();
+    withdraw("repair-label", &b, &active);
     check("unknown", 1);
     rebuild(&w);
     let current = rows(&w)
@@ -1383,4 +1489,99 @@ fn withdrawing_the_output_agent_withholds_independent_acceptance() {
     assert_eq!(output["acceptance"], "pass");
     assert_eq!(output["independent_acceptance"], "unknown");
     assert_eq!(output["self_checks"], 0);
+}
+
+#[test]
+fn moving_the_last_output_member_keeps_detached_evidence_in_every_report() {
+    let (w, a, b, patch, reviewer) = handoff_pair("moved-output");
+    write(
+        &w,
+        &b,
+        &change("role", "bind", vec![phase(&reviewer, "review")]),
+    );
+    write(&w, &a, &proof(&patch, "approval", accept(&reviewer)));
+    assert_eq!(
+        task(&w)["member_work"]["analysis"]["outputs"][0]["independent_acceptance"],
+        "pass"
+    );
+    let move_patch = edit(
+        &patch,
+        "tasks",
+        json!({"axis":"tasks","tasks":[work_item("two")],"shared":false}),
+    );
+    write(&w, &a, &change("move-patch", "correct", vec![move_patch]));
+    rebuild(&w);
+    let check = |r: &Value| {
+        let work = &r["member_work"];
+        assert_eq!(work["assigned"]["tokens"], 400);
+        let analysis = &work["analysis"];
+        assert_eq!(analysis["gaps"]["detached_evidence"], 1, "{analysis}");
+        assert_eq!(analysis["outputs"], json!([]));
+    };
+    check(&report(&w, "one"));
+    check(&task(&w));
+    for axis in ["agent", "runtime"] {
+        let breakdown = success(command(
+            &w,
+            &["report", "breakdown", &work_item("one"), "--by", axis],
+        ));
+        check(&breakdown);
+    }
+    let doctor = success(command(&w, &["report", "doctor"]));
+    assert_eq!(doctor["member_gaps"]["results"]["detached_evidence"], 1);
+    let compare = declared(&w, json!([{"role":"review","runtime_id":CX}]));
+    check(&compare["all"]);
+    check(&compare["groups"][0]);
+    assert_eq!(report(&w, "two")["member_work"]["assigned"]["tokens"], 200);
+}
+
+#[test]
+fn a_delegated_planner_still_owns_its_repair_after_partial_registration_and_withdrawal() {
+    let (w, a, b, patch, reviewer) = delegated_pair(false);
+    let repair = || {
+        rows(&w)
+            .into_iter()
+            .find(|m| m["storing_run"] == b && m["record_id"] != reviewer["record_id"])
+            .unwrap()
+    };
+    write(
+        &w,
+        &b,
+        &change(
+            "roles",
+            "bind",
+            vec![phase(&repair(), "repair"), phase(&reviewer, "verification")],
+        ),
+    );
+    write(&w, &a, &proof(&patch, "review", accept(&reviewer)));
+    let check = || {
+        rebuild(&w);
+        let result = task(&w);
+        let verdict = &result["member_work"]["analysis"]["outputs"][0];
+        assert_eq!(verdict["independent_acceptance"], "unknown", "{verdict}");
+        assert_eq!(verdict["self_checks"], 1);
+        assert_eq!(result["member_work"]["assigned"]["tokens"], 900);
+    };
+    check();
+    let child = super::members::register_for(&w, &b, AG);
+    write(
+        &w,
+        &b,
+        &super::members::transfer(&repair(), &child, "register"),
+    );
+    check();
+    write(
+        &w,
+        &b,
+        &change(
+            "withdraw-label",
+            "withdraw",
+            vec![edit(
+                &repair(),
+                "agent",
+                json!({"axis":"agent","agent":null}),
+            )],
+        ),
+    );
+    check();
 }

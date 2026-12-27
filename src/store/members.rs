@@ -442,6 +442,9 @@ impl TelemetryDb {
             // Moving the final member away is still a revision. Falling
             // back to the historical Run totals would undo the correction.
             out.revised |= run.changed() || run.has_execution_context();
+            // Receipts are scoped to their original task. They can become
+            // detached precisely when no member of this Run remains.
+            activity.owner(&id, &run);
             if !relevant && !details {
                 continue;
             }
@@ -453,7 +456,6 @@ impl TelemetryDb {
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .map_err(sql)?;
-            activity.owner(&id, &run);
             let mut states = Accumulator::default();
             states.load(self, &id)?;
             if relevant {

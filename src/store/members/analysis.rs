@@ -400,17 +400,25 @@ fn actor(run: &Run, owner: &str, key: &str) -> Option<String> {
     }
 }
 
-/// A registration change may rename an executor, but cannot establish
-/// independence from another member of the same verified native child.
+/// A label may change or be withdrawn. The verified executor can still
+/// disprove independence, even across registrations in different Runs.
 fn identities(run: &Run, owner: &str, key: &str) -> BTreeSet<String> {
-    // Withdrawing a label leaves the original native binding intact.
     let mut names = BTreeSet::from_iter(actor(run, owner, key));
-    if let Some(host) = run.host(key)
-        && host.native_parent.is_some()
-        && let Ok(crate::identity::RecordKey::CodexDesktop { anchor, .. }) =
+    let Some(host) = run.host(key) else {
+        return names;
+    };
+    if host.native_parent.is_some() {
+        // A native child shares its parent's host thread and session.
+        if let Ok(crate::identity::RecordKey::CodexDesktop { anchor, .. }) =
             crate::identity::RecordKey::decode(&host.record_id)
-    {
-        names.insert(format!("native:{}:{anchor}", host.instance));
+        {
+            names.insert(format!("native:{}:{anchor}", host.instance));
+        }
+    } else if host.agent_ref == "root" || host.delegation.is_some() {
+        names.insert(format!(
+            "host:{}:{}:{}",
+            host.instance, host.host_thread, host.session
+        ));
     }
     names
 }
@@ -461,8 +469,8 @@ impl Analysis {
                     if (phase(&run, &owner, key) == Some(Phase::Repair)
                         || links[task].repair_runs.contains(&owner)
                         || links[task]
-                            .repairs
-                            .contains_key(&links::request_ref(&owner, &format!("{owner}:{key}"))))
+                            .repair_requests
+                            .contains(&links::request_ref(&owner, &format!("{owner}:{key}"))))
                         && run.assigned(&owner, key, task)
                     {
                         let at = times.of(&owner, key, seed.tool)?;
