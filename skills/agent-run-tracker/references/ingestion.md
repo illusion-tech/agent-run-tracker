@@ -103,7 +103,9 @@ its own launch evidence.
    the receipt, stop and verify the selection. A changed diagnostic
    requires a fresh preview. Alternatively, supply
    independently verified `steps` with native `position` and `created_at_ms` pairs.
-   A session ID alone proves no planner step. Withhold `fileIndex` if a
+   Check that every mapped message step belongs to the same user input
+   as the tool matches, explicit steps or ACP responses. A session ID or
+   message alone selects no requests. Withhold `fileIndex` if a
    source cannot be verified. Never copy amounts from T3 usage totals.
    Omit the file for queued, starting, preparing and rolled-back launches.
    Preserve the interval if every launch is missing on a previously
@@ -438,7 +440,10 @@ original record set fixed. Use a separate receipt for each fact.
   and any explicit independence attestation. Set `occurred_at_ms` to
   the time the verdict was reached. A reviewer's recheck after starting
   a repair of the item is a self-check. It cannot prove an independent
-  pass. A merge cannot supply a verdict.
+  pass. Withdrawing a label does not erase a verified native child
+  identity. Check that the reviewer and all contributors have known
+  labels before counting an independent pass. A merge cannot supply a
+  verdict.
 
 Review `before`, `after` and `publication` under `projected_run` before
 confirming. Compare agents and gaps under `member_work.analysis` afterwards.

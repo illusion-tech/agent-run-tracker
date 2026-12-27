@@ -403,10 +403,8 @@ fn actor(run: &Run, owner: &str, key: &str) -> Option<String> {
 /// A registration change may rename an executor, but cannot establish
 /// independence from another member of the same verified native child.
 fn identities(run: &Run, owner: &str, key: &str) -> BTreeSet<String> {
-    let Some(label) = actor(run, owner, key) else {
-        return BTreeSet::new();
-    };
-    let mut names = BTreeSet::from([label]);
+    // Withdrawing a label leaves the original native binding intact.
+    let mut names = BTreeSet::from_iter(actor(run, owner, key));
     if let Some(host) = run.host(key)
         && host.native_parent.is_some()
         && let Ok(crate::identity::RecordKey::CodexDesktop { anchor, .. }) =
@@ -550,10 +548,7 @@ impl Analysis {
                     let r = &reviewer.run_id;
                     let review = &scopes[r];
                     let k = &reviewer.member.record_id;
-                    let Some(subject) = actor(review, r, k) else {
-                        continue;
-                    };
-                    result.reviewers.insert(subject.clone());
+                    let label = actor(review, r, k);
                     // The role on RunStarted cannot prove a review. A verdict
                     // reached once its reviewer had begun a repair of the
                     // work item is that reviewer's own recheck, even when
@@ -581,25 +576,27 @@ impl Analysis {
                             Order::Before => (),
                         }
                     }
-                    if !own && order == Order::Before {
+                    // A native match can prove a self-check even after a
+                    // withdrawal. Independence still needs known participants.
+                    if own || order == Order::After {
+                        result.self_checks += 1;
+                    } else if order == Order::Before && label.is_some() {
                         result
                             .attestations
                             .entry((r.clone(), k.clone()))
                             .or_default()
                             .extend(*independent);
+                        if *independent == Some(true)
+                            && !result.agents.contains("unknown")
+                            && matches!(
+                                phase(review, r, k),
+                                Some(Phase::Review | Phase::Verification)
+                            )
+                        {
+                            result.independent.insert(decision);
+                        }
                     }
-                    if own || order == Order::After {
-                        result.self_checks += 1;
-                    } else if order == Order::Before
-                        && *independent == Some(true)
-                        && !result.agents.contains("unknown")
-                        && matches!(
-                            phase(review, r, k),
-                            Some(Phase::Review | Phase::Verification)
-                        )
-                    {
-                        result.independent.insert(decision);
-                    }
+                    result.reviewers.extend(label);
                 }
                 Claim::Handoff { .. } => unreachable!(),
             }

@@ -62,6 +62,10 @@ missing delegated endpoints. For files with corrections use the
 The new v3 `work_result` and `gemini_response` facts require updated
 readers even for ended Runs. They do not replace native measurements.
 The member phase `repair` leaves the role on the original Run intact.
+Reports can now count a later verification by the same native child
+as a self-check even when the earlier repair label was withdrawn.
+This can remove an independent pass without changing the verdict or
+rewriting any member records.
 Keep legacy `observed`, `plan_deviation` and Run totals for reproducibility.
 Use the member analysis and its coverage when comparing hosted work.
 A provider gap can reduce pricing coverage even when an old model label
@@ -150,8 +154,11 @@ these trial imports from authorized sources in a fresh data root.
 An Antigravity `planner_binding` ties a blinded response and, where
 available, its ACP send to the native step. The binding supplies no
 provider model. A separate `planner_origin` carries opaque references to
-the native user-input interval and tool calls when available. Rebuilds
-cannot infer these references. If a trial import merged disconnected
+the native user-input interval and tool calls when available. T3 checks
+message steps against these intervals during import. A rebuild cannot
+recover omitted message steps or recheck the original selection.
+To check an existing import, preview the authorized inputs again.
+If a trial import merged disconnected
 segments or lacks the original identities, reimport authorized sources
 in a fresh trial root with a separate Run for each segment.
 

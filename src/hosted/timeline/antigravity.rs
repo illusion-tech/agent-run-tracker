@@ -41,13 +41,13 @@ pub(super) fn decode_uri(value: &str) -> Option<String> {
 struct Evidence {
     session: String,
     calls: HashSet<String>,
-    anchors: Vec<u64>,
+    anchors: HashSet<u64>,
 }
 
 fn identify(items: &[&Item], instance: &str) -> Result<Evidence, Reason> {
     let mut session = None;
     let mut calls = HashSet::new();
-    let mut anchors = Vec::new();
+    let mut anchors = HashSet::new();
     for item in items {
         let Some(encoded) = item.item_id.strip_prefix(PREFIX) else {
             continue;
@@ -93,7 +93,7 @@ fn identify(items: &[&Item], instance: &str) -> Result<Evidence, Reason> {
                 && let Ok(index) = s.parse::<u64>()
                 && index.to_string() == s
             {
-                anchors.push(index);
+                anchors.insert(index);
             }
         } else {
             // T3 also emits synthetic events with unrelated ID formats.
@@ -144,20 +144,28 @@ struct Call {
 
 type Steps = Vec<(u64, i64)>;
 
-/// Check the entire file, including steps after the last match. An ID at
-/// multiple native slots is ambiguous even if both belong to one planner.
+/// Check the entire transcript for both tool selection and independent
+/// step witnesses. A message can constrain the user interval without
+/// selecting a request. Unmapped item IDs supply no such constraint.
 pub(super) fn select(
     raw: &str,
     items: &[&Item],
     instance: &str,
+    steps: &[super::Step],
 ) -> Result<(String, Steps), Reason> {
-    let Evidence { session, calls, .. } = identify(items, instance)?;
-    if calls.is_empty() {
+    let Evidence {
+        session,
+        calls,
+        anchors,
+    } = identify(items, instance)?;
+    if calls.is_empty() && steps.is_empty() {
         return Err(Reason::Activity);
     }
     let mut seen = HashSet::new();
     let mut selected = Vec::new();
     let mut last = None;
+    let mut interval = 0_u64;
+    let mut witnessed = None;
     for line in raw.lines() {
         let text = line.trim_start_matches('\u{feff}').trim();
         if text.is_empty() {
@@ -169,6 +177,10 @@ pub(super) fn select(
             .is_some_and(|n| n >= step.step_index)
         {
             return Err(Reason::Position);
+        }
+        if step.kind == "USER_INPUT" {
+            interval += 1;
+            continue;
         }
         if step.kind != "PLANNER_RESPONSE" {
             continue;
@@ -184,6 +196,20 @@ pub(super) fn select(
                 matched = true;
             }
         }
+        // Explicit positions are strictly increasing (Plan::validate).
+        let explicit = steps
+            .binary_search_by_key(&step.step_index, |s| s.position)
+            .is_ok();
+        if matched && !steps.is_empty() && !explicit {
+            return Err(Reason::Planner);
+        }
+        if (matched || explicit || anchors.contains(&step.step_index))
+            && witnessed
+                .replace(interval)
+                .is_some_and(|prior| prior != interval)
+        {
+            return Err(Reason::Planner);
+        }
         if matched {
             if step.source.as_deref().is_some_and(|s| s != "MODEL") {
                 return Err(Reason::Planner);
@@ -194,42 +220,19 @@ pub(super) fn select(
                 .filter(|s| s.is_ascii())
                 .and_then(parse_rfc3339_to_epoch_ms)
                 .ok_or(Reason::Planner)?;
-            selected.push((step.step_index, created));
+            if steps.is_empty() {
+                selected.push((step.step_index, created));
+            }
         }
+    }
+    // The native reader verifies the entire explicit position/time list.
+    if !steps.is_empty() {
+        selected.extend(steps.iter().map(|s| (s.position, s.created_at_ms)));
     }
     if selected.is_empty() {
         return Err(Reason::Activity);
     }
     Ok((session, selected))
-}
-
-/// A separately witnessed range need not have any known tools. When
-/// a tool is visible in both sources, however, its slot must agree.
-pub(super) fn explicit(
-    raw: &str,
-    items: &[&Item],
-    instance: &str,
-    steps: &[super::Step],
-) -> Result<(String, Steps), Reason> {
-    let session = session(items, instance)?;
-    match select(raw, items, instance) {
-        Ok((_, matched))
-            if matched
-                .iter()
-                .any(|(n, _)| !steps.iter().any(|s| s.position == *n)) =>
-        {
-            return Err(Reason::Planner);
-        }
-        Ok(_) | Err(Reason::Activity) => (),
-        Err(err) => return Err(err),
-    }
-    Ok((
-        session,
-        steps
-            .iter()
-            .map(|s| (s.position, s.created_at_ms))
-            .collect(),
-    ))
 }
 
 /// Use the message step only to locate a user interval. The independent
@@ -455,10 +458,10 @@ mod tests {
         let raw = format!("{STEP}\n{next}");
         let items = [&tool("call_1"), &tool("call_2"), &tool("unknown")];
         assert_eq!(
-            select(&raw, &items, "antigravity").unwrap(),
+            select(&raw, &items, "antigravity", &[]).unwrap(),
             ("ag-session".into(), vec![(3, 1_796_351_970_000)])
         );
-        assert!(select(&raw, &[&tool("ag-session%3A3")], "antigravity").is_err());
+        assert!(select(&raw, &[&tool("ag-session%3A3")], "antigravity", &[]).is_err());
     }
 
     #[test]
@@ -470,10 +473,37 @@ mod tests {
             STEP.replace("2026", "none"),
         ] {
             assert!(matches!(
-                select(&raw, &[&tool("call_1")], "antigravity"),
+                select(&raw, &[&tool("call_1")], "antigravity", &[]),
                 Err(Reason::Planner)
             ));
         }
+    }
+
+    #[test]
+    fn only_mapped_message_steps_constrain_a_tool_selection() {
+        let call = tool("call_1");
+        let message = |index: u64| {
+            item(
+                "reasoning",
+                &format!("ag-session%3Aturn%3A1%3Areasoning%3Amessage%3Astep-{index}"),
+            )
+        };
+        let later = STEP
+            .replace("index\":3", "index\":5")
+            .replace("call_", "other_");
+        let raw = format!("{STEP}\n{{\"type\":\"USER_INPUT\",\"step_index\":4}}\n{later}");
+        // A missing message step does not override a unique tool match.
+        assert_eq!(
+            select(&raw, &[&call, &message(99)], "antigravity", &[])
+                .unwrap()
+                .1,
+            vec![(3, 1_796_351_970_000)]
+        );
+        // An agreeing anchor must not hide a conflicting one after the tool.
+        assert!(matches!(
+            select(&raw, &[&call, &message(3), &message(5)], "antigravity", &[]),
+            Err(Reason::Planner)
+        ));
     }
 
     #[test]
@@ -488,7 +518,7 @@ mod tests {
             "ag-session"
         );
         assert!(matches!(
-            select(STEP, &[&answer, &thought], "antigravity"),
+            select(STEP, &[&answer, &thought], "antigravity", &[]),
             Err(Reason::Activity)
         ));
         assert!(matches!(
@@ -506,7 +536,7 @@ mod tests {
     fn nested_instance_encoding_and_item_kinds_are_checked() {
         let id = "provider-instance%3Atest%253Aabc%3Aag-session%3Atool%3Acall_1";
         let call = item("command_execution", id);
-        assert!(select(STEP, &[&call], "test:abc").is_ok());
+        assert!(select(STEP, &[&call], "test:abc", &[]).is_ok());
         assert!(matches!(session(&[&call], "wrong"), Err(Reason::Instance)));
         assert!(session(&[&item("assistant_message", id)], "test:abc").is_err());
         assert!(

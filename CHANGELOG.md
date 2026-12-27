@@ -129,7 +129,14 @@ are described on their GitHub Release pages.
   Corrections can transfer a missing turn to its current task or clear
   it from a previous task. An empty assignment alone no longer proves
   zero usage. A verified repair or the same native child under a new
-  label can change an independent acceptance to a self-check.
+  label can change an independent acceptance to a self-check. This also
+  applies when the repairer's label was withdrawn. The original verdict
+  stays visible, but an independent pass can become unknown.
+- **Antigravity imports.** T3 preview and write now reject a mapped
+  message step separated from the selected planner by another user
+  input. This applies to tool matches, explicit steps and ACP receipts.
+  Existing usage records stay unchanged. To check an earlier selection,
+  preview the original authorized inputs again.
 - **Conflicting imports.** Validation and rebuild now reject conflicting
   CLI thread aliases, contradictory revert histories and Desktop
   reconnect revisions owned by different Runs. Check the source copies

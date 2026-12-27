@@ -1544,8 +1544,11 @@ The T3 thread and launch identifiers are independent of ART Run IDs.
   Alternatively, a separately observed launch may supply an increasing
   `steps` list such as `[{"position":3,"created_at_ms":1796351970000}]`
   on the T3 Run. Verify every pair independently and supply a local
-  session item. An assistant segment or an ACP turn number alone cannot
-  identify a planner step.
+  session item. A message step that resolves to a planner must belong
+  to the same user input as the selection on all three paths. It cannot
+  select an extra request. A missing message mapping leaves a verified
+  tool or explicit step usable. An ACP turn number alone cannot identify
+  a planner step.
 
 Review `turns` with the ART Run, ordinal, runtime, measured request
 count and observed token fields. Missing launch metadata leaves the
@@ -2253,7 +2256,9 @@ cannot prove adoption or independent approval. Positive independence
 evidence requires a distinct reviewer working in review or verification.
 A contributor to the output cannot provide that independent check. Nor
 can a reviewer who had begun a repair on the same item when the verdict
-was reached. That verdict counts as a self-check. A verdict reached
+was reached. That verdict counts as a self-check. Withdrawing a label
+leaves the verified native child identity intact. Unknown reviewer or
+contributor labels cannot establish independence. A verdict reached
 before the reviewer's first repair record stays independent. Set
 `occurred_at_ms` to the time the verdict was reached, read on the clock
 of the native records. Do not use the time you register it. ART never

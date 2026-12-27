@@ -223,10 +223,15 @@ fn acp_requires_distinct_sends_for_two_host_launches_and_agreement_with_known_to
         "provider-instance%3Aantigravity%3Aprivate-ag%3Atool%3Aprivate-other",
     ));
     fs::write(&log, format!("{SEND}{}{SEND}{}", receipt(a), receipt(b))).unwrap();
-    reject(
-        ingest(&w, one, &mixed, &LOGS, None),
-        "invalid_planner_evidence",
-    );
+    let before = snapshot(&w, &runs);
+    let preview = success(ingest(&w, one, &p, &LOGS, None));
+    for token in [None, Some(preview["selection"].as_str().unwrap())] {
+        reject(
+            ingest(&w, one, &mixed, &LOGS, token),
+            "invalid_planner_evidence",
+        );
+        assert_eq!(before, snapshot(&w, &runs));
+    }
     first["tool_calls"] = json!([{"id":"private-same","name":"read_file"}]);
     save(&first);
     mixed["items"][1]["itemId"] = json!(
@@ -390,4 +395,63 @@ fn combined_preflight_rejects_the_return_to_a_used_run_before_either_write() {
         }
         commit(&w, &[runs[1].clone(), runs[3].clone()], &p, &FILES[..2]);
     }
+}
+
+fn check_message_interval(explicit: bool, with_tool: bool) {
+    let (w, runs, full) = fixture("ag-message-interval");
+    let targets = &runs[2..3];
+    let mut p = acp(&runs[2], 3, 2);
+    let launch = &mut p["recentRuns"][0];
+    launch.as_object_mut().unwrap().remove("acpLogIndex");
+    if explicit {
+        launch["steps"] = json!([{"position":4,"created_at_ms":1796351970000_i64}]);
+    }
+    if with_tool {
+        p["items"]
+            .as_array_mut()
+            .unwrap()
+            .push(full["items"][3].clone());
+    }
+    let mut anchor = planner(2, "private-anchor");
+    anchor["input_tokens"] = json!(7000);
+    let mut chosen = planner(4, "private-selected");
+    chosen["tool_calls"] = json!([{"id":"private-ag-tool","name":"read_file"}]);
+    let pad = json!({"type":"GENERIC","step_index":3,"status":"DONE"});
+    let mut transcript = [prompt(1), anchor, pad.clone(), chosen];
+    // The message locates the user input. Only step 4 has a request witness.
+    write(&w, 2, &transcript);
+    let files = &LOGS[..1];
+    let before = snapshot(&w, &runs);
+    let preview = success(ingest(&w, targets, &p, files, None));
+    assert_eq!(preview["turns"][0]["requests"], 1);
+    assert_eq!(preview["turns"][0]["observed_usage"]["input_tokens"], 500);
+
+    // Same evidence, but a new prompt now separates the two planner steps.
+    transcript[2] = prompt(3);
+    write(&w, 2, &transcript);
+    for token in [None, Some(preview["selection"].as_str().unwrap())] {
+        reject(
+            ingest(&w, targets, &p, files, token),
+            "invalid_planner_evidence",
+        );
+        assert_eq!(before, snapshot(&w, &runs));
+    }
+
+    transcript[2] = pad;
+    write(&w, 2, &transcript);
+    let saved = commit(&w, targets, &p, files);
+    assert_eq!(saved["turns"][0]["requests"], 1);
+    success(command(&w, &["validate"]));
+    success(command(&w, &["sync", "rebuild"]));
+}
+
+#[test]
+fn native_tool_selection_respects_message_intervals() {
+    check_message_interval(false, true);
+}
+
+#[test]
+fn explicit_planner_selection_respects_message_intervals() {
+    check_message_interval(true, true);
+    check_message_interval(true, false);
 }
