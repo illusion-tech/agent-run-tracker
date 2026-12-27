@@ -94,7 +94,9 @@ pub(crate) fn host_fact(event: &EventEnvelope) -> Option<&ExecutionFact> {
         EventPayload::ExecutionEvidence { fact }
             if !matches!(
                 fact,
-                ExecutionFact::RootRuntimeDeclared(_) | ExecutionFact::CodexMeter(_)
+                ExecutionFact::RootRuntimeDeclared(_)
+                    | ExecutionFact::CodexMeter(_)
+                    | ExecutionFact::Outcome(_)
             ) =>
         {
             Some(fact)
@@ -107,6 +109,7 @@ pub(crate) fn valid(fact: &ExecutionFact) -> bool {
     let label = |value: &String| codex::model_label(value).is_ok();
     match fact {
         ExecutionFact::CodexMeter(f) => f.valid(),
+        ExecutionFact::Outcome(f) => f.valid(),
         ExecutionFact::CodexSampling(s) => {
             (s.configured.is_some() || s.requested.is_some())
                 && s.configured.as_ref().is_none_or(label)

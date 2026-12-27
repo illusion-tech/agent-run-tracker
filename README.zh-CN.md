@@ -202,10 +202,12 @@ art registry lookup --harness "Codex"
 
 提供 `registry check --runtime` 的开发版可以记录根主体的引擎声明，并预览 T3 Code 桌面会话。
 读取文件前先[核对入口、引擎与来源](docs/cli-design.md#log-ingestion-art-ingest)。
-若所选区间只含原生请求，且有独立的启动和归属依据，可按[预览复核流程](docs/cli-design.md#guarded-t3-imports)导入，
+若有独立的启动和归属依据，可按[预览复核流程](docs/cli-design.md#guarded-t3-imports)导入，
 再用 `report breakdown --by runtime` 或 `--by agent` 查看各引擎或执行主体的投入。
 已有上游独立清单或 OpenAI 响应回执时，可[预览补证结果](docs/cli-design.md#independent-request-evidence)，
 核对请求是否收齐，以及提供方实报的执行模型。回执可以补齐用量，同一请求仍只计一次。
+Antigravity 启动证据 v2 还可保留等待结果的工具尝试。用 `report task` 查看[请求结果和重试](docs/cli-design.md#request-outcomes-and-retries)。
+成功率只统计已确认终态的请求。证据不全时报告会标明样本范围，并单列未决尝试。
 0.11.0 尚未登记该入口。
 
 ## 数据与隐私

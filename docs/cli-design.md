@@ -1066,8 +1066,9 @@ engines exit with code 2. A registered pair without a reader succeeds with
 empty `sources`. A source's `runtime_id` describes a supported combination.
 `version_target` names the field that receives the native version when
 available. Both fields can be null. When present, `guarded_import` lists
-the extra flags, scope and native range unit for a write. The general
-preview may understand more records than this scope admits.
+the extra flags, scope and native range unit for a write. Check
+`guarded_import.launch_versions` before using launch schema version 2.
+The general preview may understand more records than this scope admits.
 
 Each entry of `sources` describes one source:
 
@@ -1478,8 +1479,10 @@ rejected. The launch record grants no permission to read a log.
 - For Antigravity set `runtime_id` to `google/antigravity`, omit
   `thread_id`, and use the verified conversation ID for `session_id`.
   Identify each planner response by `position` (step) and `created_at_ms`
-  (Unix milliseconds), omitting `response_id`. It must have an explicit
-  terminal status and, if present, `source` must be `MODEL`. A transcript
+  (Unix milliseconds), omitting `response_id`. Version 1 requires an
+  explicit terminal status. Version 2 supports [pending tools and
+  outcomes](#request-outcomes-and-retries). In either version, a supplied
+  `source` must be `MODEL`. A transcript
   copy needs the same verified `--source-anchor` in both commands.
 - For a T3 delegation to either engine set `agent_ref` to `child-1`
   or another positive decimal child number, use the child's host thread
@@ -1545,7 +1548,7 @@ ingest lock. A changed selection or a conflict exits 2 without appending
 any member. An unreadable input exits 1. A compatible tail after the upper
 bound can grow. Replaying a committed batch adds zero rows.
 
-This path admits ordered, request-only selections. A mixed tool batch,
+Version 1 admits ordered, request-only selections. A mixed tool batch,
 usage summary, marked rollback, fork, missing baseline, missing member,
 ambiguous revision or unverified delegation must stay in preview. The
 private request list does not prove completeness. No independent child
@@ -1556,9 +1559,11 @@ status do not prove a successful response, delivery or acceptance.
 #### Independent request evidence
 
 On builds with `ingest evidence --help`, supply one authorized local export
-for an existing T3 Run. Keep the export outside the data repository. Use an
-explicit dataset, data repository and Run. For a different UTC month add
-the same `--year-month YYYY-MM` to both commands.
+for an existing T3 Run. A verified Codex CLI process meter also supports
+outcomes on its bound thread and native requests. Keep the export outside
+the data repository. Specify the dataset, data repository and Run.
+For a different UTC month add the same `--year-month YYYY-MM` to both
+commands.
 
 ```sh
 art --json --repo "$repo" --data-repo "$data" ingest evidence \
@@ -1569,7 +1574,7 @@ art --json --repo "$repo" --data-repo "$data" ingest evidence \
 ```
 
 The first command is read-only. `projected_run` predicts the Run's
-membership, routing differences, provider conflicts and disputed usage
+membership, outcomes, routing differences, provider conflicts and disputed usage
 fields after the proposed observation. It excludes other Runs and any
 allocation across work items. The writer checks the export, destination
 and held records again under the ingest lock. A changed selection needs a
@@ -1644,7 +1649,7 @@ must be imported first. There is no equivalent Antigravity receipt reader.
 }
 ```
 
-Include a model or at least one usage field. Omit unavailable fields.
+Include a status, a model or at least one usage field. Omit unavailable fields.
 An optional total requires both input and output and must equal their
 sum. A repeated value counts once. Explicit zero is evidence. Conflicts
 withdraw only affected exact values and their dependents. A receipt
@@ -1662,6 +1667,92 @@ or conflicting report keeps the model cost group unassigned and blocks
 reference pricing for that call. Check `usage_conflicts` by field.
 The original request labels remain available in `effort_distribution`,
 `observed` and `plan_deviation`. Compare older cutoffs with frozen files.
+
+#### Request outcomes and retries
+
+For a guarded Antigravity launch with tools or missing status, use the
+same launch fields as above with `schema_version` set to `2`. The version
+belongs to the private launch file. Select the planner's step even if the
+matching results arrive after the upper bound. Review
+`binding.outcome_observations`. Set `ordered_tool_results` to `true` only
+when the source guarantees that consecutive anonymous results form an
+ordered prefix of the calls. See [the pairing rules](sources/antigravity_transcript.md#guarded-planner-outcomes).
+Repeat preview and import with `--finalize` after checking the source
+has stopped. Later terminal evidence still belongs to the original Run.
+
+For a Codex receipt add `status` inside `response`. For a metered direct
+CLI Run supply only `object`, `id` and `status` against a verified native
+response. The model and usage supplements above require a hosted
+request. The values `completed`, `failed`, `cancelled` and `incomplete`
+supply a terminal. `in_progress` and
+`queued` remain pending. Other values supply no known terminal. A receipt
+with only `object`, `id` and `status` can update the result without changing
+usage or the provider model.
+
+For a separate tool observation, use the same `ingest evidence` envelope
+and replace its `observation` with a minimal projection such as this one.
+
+```json
+{
+  "source": "codex_tool",
+  "instance_id": "provider-A",
+  "session_id": "session-A",
+  "thread_id": "session-A",
+  "tool": {
+    "call_id": "call-A",
+    "attempt_id": "attempt-B",
+    "previous_attempt_id": "attempt-A",
+    "response_id": "response-A",
+    "result": {"status": "failed", "exit_code": 1, "started_at_ms": 100, "ended_at_ms": 110}
+  }
+}
+```
+
+Omit `previous_attempt_id` for the first attempt or when the previous
+attempt is unknown. A later submission can supply this relation on the
+same attempt. An optional `retry_reason` uses the reasons listed below.
+The optional native `ordinal` is a private locator only. Omit `response_id`
+when there is no proven request association. Keep the association
+consistent across attempts. Use the original thread and stable
+native keys on every replay. Omit `result` while waiting and repeat the
+same attempt with the result when available. Export no command, arguments,
+output, path or message. A time interval alone cannot prove success.
+These projections require a verified thread in the Run. An ordinal or
+a matching label cannot establish that identity.
+
+For a request retry, replace `observation` with a record like the one
+below. Both endpoints must already exist in the same Run. Use only an
+explicitly verified relation. A failure followed by a success is insufficient.
+
+```json
+{
+  "source": "request_retry",
+  "previous": {"runtime_id": "openai/codex", "instance_id": "provider-A", "session_id": "session-A", "thread_id": "session-A", "response_id": "response-A"},
+  "next": {"runtime_id": "google/antigravity", "instance_id": "provider-B", "session_id": "transcript-B", "step_index": 3},
+  "reason": "provider_error"
+}
+```
+
+Allowed reasons are `provider_error`, `timeout`, `cancelled`, `incomplete`
+and `explicit_retry`. Keep Run redos in `sync links`. In `report task`
+inspect `outcomes.retries` for distinct request retries, verified tool
+retry edges and linked Run redos. The intersection and
+union count tokens once per comparable request. Missing links or
+indivisible amounts leave those fields null. `report runs` and
+`projected_run` show only within-Run evidence.
+
+Read `outcomes.requests` for the count and token amounts in each status
+group. `outcomes.success_rate.denominator` counts confirmed terminals. Unresolved
+or conflicting requests and incomplete request coverage limit the result
+to a sample. A zero denominator gives a null rate. Neither request success
+nor a tool result establishes delivery or acceptance.
+
+`outcomes.tools` covers the new scoped observations. Check
+`unresolved_results`, `timed_attempts` and `timing_conflicts` before
+interpreting elapsed time. Only consistent intervals contribute to the
+observed sum. A measured zero remains zero. With no verified interval,
+`cumulative_ms` is null. Top-level task tool totals also include historical
+tool records. Historical defaults supply no terminal evidence.
 
 #### Preview identity and selection
 
@@ -2228,6 +2319,8 @@ Run.
   identified members. `exact_request_count` stays null without independent
   coverage evidence and its nested `request_count_known` is true only for a
   non-null exact count. See [membership gaps](architecture.md#37-request-membership).
+- Review [outcomes and retries](#request-outcomes-and-retries) separately from
+  Run status and token coverage. Later evidence regroups existing work.
 - The API time of a Run is an aggregate in milliseconds. Tool attempts, logical
   calls, cumulative time and active union time have distinct fields.
 

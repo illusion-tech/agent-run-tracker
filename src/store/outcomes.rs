@@ -1,0 +1,339 @@
+//! Resolve outcomes once per observed request or attempt. Never turn a
+//! legacy default, a usage record or a successful Run into a terminal.
+use super::{RecordKind, TelemetryDb, breakdown::Amount, links, measurements::Measurement};
+use crate::{
+    codex_meter::Reading,
+    identity::PublicAnchor,
+    observations,
+    outcomes::{Exit, Fact, Outcome, State, States},
+    schema::ExecutionFact,
+};
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize)]
+pub struct Bucket {
+    pub requests: usize,
+    pub tokens: Option<u64>,
+    pub observed_tokens: Option<u64>,
+}
+
+impl Bucket {
+    fn add(&mut self, amount: Amount) {
+        self.tokens = if self.requests == 0 {
+            amount.tokens
+        } else {
+            self.tokens
+                .zip(amount.tokens)
+                .and_then(|(a, b)| a.checked_add(b))
+        };
+        if let Some(value) = amount.tokens.or(amount.observed_tokens) {
+            self.observed_tokens = Some(
+                self.observed_tokens
+                    .unwrap_or_default()
+                    .saturating_add(value),
+            );
+        }
+        self.requests += 1;
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize)]
+pub struct Rate {
+    pub numerator: usize,
+    pub denominator: usize,
+    pub unknown: usize,
+    pub pending: usize,
+    pub conflicts: usize,
+    pub sample_only: bool,
+    pub rate: Option<f64>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize)]
+pub struct Tools {
+    pub logical_calls: usize,
+    pub attempts: usize,
+    pub results: BTreeMap<Outcome, usize>,
+    pub unlinked_attempts: usize,
+    pub timed_attempts: usize,
+    pub cumulative_ms: Option<u64>,
+    pub timing_conflicts: usize,
+    pub unresolved_results: usize,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize)]
+pub struct Retries {
+    pub request_retries: Option<usize>,
+    pub request_tokens: Option<u64>,
+    pub tool_retries: Option<usize>,
+    pub run_redos: Option<usize>,
+    pub redo_tokens: Option<u64>,
+    pub intersection_tokens: Option<u64>,
+    pub union_tokens: Option<u64>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize)]
+pub struct Report {
+    pub requests: BTreeMap<Outcome, Bucket>,
+    pub success_rate: Rate,
+    pub tools: Tools,
+    pub retries: Retries,
+    pub planner_latency_ms: Option<u64>,
+}
+
+#[derive(Default)]
+struct Request {
+    states: States,
+    retry: bool,
+    earliest_start: Option<i64>,
+    missing_start: bool,
+    latency: Option<u64>,
+}
+#[derive(Default)]
+struct Attempt {
+    request: Option<PublicAnchor>,
+    states: States,
+    starts: BTreeSet<i64>,
+    ends: BTreeSet<i64>,
+}
+
+#[derive(Default)]
+pub(super) struct Accumulator {
+    report: Report,
+    requests: HashMap<String, Request>,
+    intervals: HashMap<String, Vec<(i64, i64)>>,
+    retries: BTreeSet<String>,
+    tokens: HashMap<String, u64>,
+}
+
+fn single(values: &BTreeSet<i64>) -> Option<i64> {
+    if values.len() == 1 {
+        values.first().copied()
+    } else {
+        None
+    }
+}
+
+impl Accumulator {
+    pub fn load(&mut self, db: &TelemetryDb, run: &str) -> Result<(), String> {
+        let mut requests = HashMap::<PublicAnchor, Request>::new();
+        let mut attempts = HashMap::<PublicAnchor, Attempt>::new();
+        let mut calls = BTreeSet::new();
+        for fact in db.observations(run, false)? {
+            let ExecutionFact::Outcome(f) = fact else {
+                continue;
+            };
+            match *f {
+                Fact::RequestResult { subject, state, .. } => {
+                    requests.entry(subject).or_default().states.observe(state)
+                }
+                Fact::RequestRetry { next, .. } => requests.entry(next).or_default().retry = true,
+                Fact::ToolAttempt {
+                    attempt,
+                    call,
+                    request,
+                    ..
+                } => {
+                    attempts.entry(attempt).or_default().request = request.clone();
+                    self.report.tools.logical_calls += usize::from(calls.insert(call));
+                    self.report.tools.unlinked_attempts += usize::from(request.is_none());
+                }
+                Fact::ToolRetry { .. } => *self.report.retries.tool_retries.get_or_insert(0) += 1,
+                Fact::ToolResult {
+                    exit,
+                    attempt,
+                    state,
+                    started_at_ms,
+                    ended_at_ms,
+                } => {
+                    let a = attempts.entry(attempt).or_default();
+                    a.states.observe(state);
+                    if let Some(code) = exit {
+                        // A killed process can exit nonzero after a timeout or
+                        // cancellation. Its specific cause remains authoritative.
+                        match (state, code) {
+                            (State::TimedOut | State::Cancelled, Exit::Nonzero) => (),
+                            (_, Exit::Zero) => a.states.observe(State::Succeeded),
+                            (_, Exit::Nonzero) => a.states.observe(State::Failed),
+                        }
+                    }
+                    a.starts.extend(started_at_ms);
+                    a.ends.extend(ended_at_ms);
+                }
+            }
+        }
+        for a in attempts.into_values() {
+            if let Some(subject) = a.request {
+                let r = requests.entry(subject).or_default();
+                if let Some(start) = single(&a.starts) {
+                    r.earliest_start = Some(r.earliest_start.map_or(start, |s| s.min(start)));
+                } else {
+                    r.missing_start = true;
+                }
+            }
+            let tools = &mut self.report.tools;
+            tools.attempts += 1;
+            let state = a.states.resolve(Outcome::Pending);
+            tools.unresolved_results += usize::from(!state.confirmed());
+            *tools.results.entry(state).or_default() += 1;
+            if let (Some(s), Some(e)) = (single(&a.starts), single(&a.ends))
+                && e >= s
+            {
+                self.intervals
+                    .entry(run.to_owned())
+                    .or_default()
+                    .push((s, e));
+                tools.timed_attempts += 1;
+                tools.cumulative_ms = Some(
+                    tools
+                        .cumulative_ms
+                        .unwrap_or_default()
+                        .saturating_add(e.abs_diff(s)),
+                );
+            } else if a.starts.len() > 1
+                || a.ends.len() > 1
+                || !(a.starts.is_empty() || a.ends.is_empty())
+            {
+                tools.timing_conflicts += 1;
+            }
+        }
+        if requests.is_empty() {
+            return Ok(());
+        }
+        let read = || -> rusqlite::Result<_> {
+            let mut stmt = db.conn.prepare_cached(
+                "SELECT m.subject,m.entity,m.runtime_id,r.started_at_ms
+                FROM hosted_members m JOIN requests r ON r.request_id=m.entity WHERE m.owner=?1",
+            )?;
+            stmt.query_map([run], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()
+        };
+        for (subject, entity, runtime, start) in read().map_err(|e| e.to_string())? {
+            if let Some(mut r) =
+                requests.remove(&PublicAnchor::parse(&subject).map_err(|_| "invalid_subject")?)
+            {
+                // Every slot needs an unambiguous start. The first
+                // paired tool then bounds the original planner latency.
+                if runtime == crate::execution::ANTIGRAVITY_RUNTIME
+                    && !r.missing_start
+                    && let Some((s, e)) = start.zip(r.earliest_start)
+                    && e >= s
+                {
+                    r.latency = Some(e.abs_diff(s));
+                }
+                self.requests.insert(entity, r);
+            }
+        }
+        if !requests.is_empty() {
+            for (_, f) in db.meter_facts(Some(run))? {
+                if let Reading::Rollout { requests: members } = f.reading {
+                    for m in members {
+                        let id = observations::subject(
+                            &f.scope.instance,
+                            &f.scope.native_thread,
+                            m.response.as_str(),
+                        );
+                        if let Some(r) = requests.remove(&id) {
+                            self.requests.insert(m.key(&f.scope).entity(run), r);
+                        }
+                    }
+                }
+            }
+        }
+        if !requests.is_empty() {
+            return Err("unbound_outcome".into());
+        }
+        Ok(())
+    }
+
+    pub fn intervals(&mut self, run: &str) -> Vec<(i64, i64)> {
+        self.intervals.remove(run).unwrap_or_default()
+    }
+
+    /// Returns true only for a newly proven planner latency.
+    pub fn observe(&mut self, run: &str, m: &Measurement) -> bool {
+        if m.kind != RecordKind::Request {
+            return false;
+        }
+        let r = self.requests.remove(&m.request_id).unwrap_or_default();
+        let state = r.states.resolve(Outcome::Unknown);
+        let amount = Amount::from_bounds(m.row.usage.unwrap_or_default());
+        self.report.requests.entry(state).or_default().add(amount);
+        let rate = &mut self.report.success_rate;
+        rate.numerator += usize::from(state == Outcome::Succeeded);
+        rate.denominator += usize::from(state.confirmed());
+        rate.unknown += usize::from(state == Outcome::Unknown);
+        rate.pending += usize::from(state == Outcome::Pending);
+        rate.conflicts += usize::from(state == Outcome::Conflict);
+        let key = links::request_ref(run, &m.request_id);
+        // Bound Codex deltas use request scope, outside the v1
+        // run_self selection. Never change existing #103 digests.
+        if (m.splittable
+            || (m.hosted_models.is_some() && !m.missing_baseline && !m.row.scope.is_tree()))
+            && let Some(n) = amount.tokens
+        {
+            self.tokens.insert(key.clone(), n);
+        }
+        if r.retry {
+            self.retries.insert(key);
+        }
+        if let Some(ms) = r.latency
+            && !m.has_latency
+        {
+            let sum = self.report.planner_latency_ms.get_or_insert(0);
+            *sum = sum.saturating_add(ms);
+            return true;
+        }
+        false
+    }
+
+    pub fn finish(mut self, known: bool, redo: links::Redo) -> Report {
+        let rate = &mut self.report.success_rate;
+        rate.sample_only = !known || rate.pending + rate.unknown + rate.conflicts > 0;
+        if rate.denominator != 0 {
+            rate.rate = Some(rate.numerator as f64 / rate.denominator as f64);
+        }
+        let sum = |mut keys: std::collections::btree_set::Iter<'_, String>| {
+            keys.try_fold(0u64, |total, key| total.checked_add(*self.tokens.get(key)?))
+        };
+        let retries = &mut self.report.retries;
+        retries.run_redos = (redo.count > 0).then_some(redo.count);
+        retries.redo_tokens = redo.tokens;
+        if !self.retries.is_empty() {
+            retries.request_retries = Some(self.retries.len());
+            retries.request_tokens = sum(self.retries.iter());
+            if let Some(members) = redo.members
+                && retries.request_tokens.is_some()
+                && redo.tokens.is_some()
+                && members
+                    .iter()
+                    .all(|(key, value)| self.tokens.get(key) == Some(value))
+            {
+                let keys = members.into_keys().collect::<BTreeSet<_>>();
+                if sum(keys.iter()) == redo.tokens {
+                    retries.intersection_tokens = sum((&keys & &self.retries).iter());
+                    retries.union_tokens = sum((&keys | &self.retries).iter());
+                }
+            }
+        }
+        self.report
+    }
+}
+
+impl TelemetryDb {
+    pub fn run_outcomes(&self, run: &str, known: bool) -> Result<Report, String> {
+        let mut acc = Accumulator::default();
+        acc.load(self, run)?;
+        for item in self.measurements(run)? {
+            acc.observe(run, &item);
+        }
+        Ok(acc.finish(known, links::Redo::default()))
+    }
+}

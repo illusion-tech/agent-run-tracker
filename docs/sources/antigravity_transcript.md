@@ -35,11 +35,11 @@ other sessions or authorize a write.
 
 For [guarded T3 imports](../cli-design.md#guarded-t3-imports), use inclusive
 step bounds and independently observed planner positions and creation
-times. Require an explicit terminal status and check that a supplied
-`source` says `MODEL`. Count a failed request's observed usage too. A
-complete request-only selection can be bound to the root or a separately
-launched T3 child. If any selected group includes tools or pending work,
-keep the group intact and use ordinary preview only.
+times. Check that a supplied `source` says `MODEL`. Count a failed
+request's observed usage too. Version 1 supports request-only selections
+with explicit terminal status. For pending work and tool groups,
+use [launch version 2](#guarded-planner-outcomes) when available.
+Keep the group intact during preview and import.
 
 ## Identity
 
@@ -136,6 +136,33 @@ code, and discards the content and the arguments.
 
 A call that is published without a result has the status `cancelled`, no times
 and the gap `missing_tool_result`.
+
+### Guarded planner outcomes
+
+The direct reader above retains its historical wire format. In a
+[guarded T3 launch](../cli-design.md#request-outcomes-and-retries) with
+private schema version 2, the planner step owns a request and one
+initiation per tool slot. Import these even if the tail is incomplete.
+The immutable measurement carries a neutral incomplete status. Read the
+separate outcome evidence for the actual result. Missing or unrecognized
+planner status never implies success.
+
+Match a consecutive `GENERIC` result by a unique `tool_call_id` against
+the call's `id`. Multiple updates to one identified call can arrive
+as separate steps. Keep distinct states and count each interval once.
+A single anonymous result can match a single call.
+For multiple anonymous results require an independently verified order
+guarantee. Without a unique match retain the original attempts. Missing
+results, `IN_PROGRESS`, `PENDING` and `RUNNING` stay pending until
+`--finalize`, when unresolved attempts become unknown. A terminal can
+arrive later. For `run_command` or `command_status`, a command exit
+immediately after the completed header can supply an exit code.
+The projected result retains only zero or nonzero. A wrapper marked
+`DONE` can still contain a failed command. A specific timeout or
+cancellation survives a nonzero exit. Conflicting explicit terminals
+remain disputed. A tool outcome is independent of the planner
+outcome. The first start across all paired
+tools can bound planner latency. Replaying a result adds no time.
 
 ## Ranges
 

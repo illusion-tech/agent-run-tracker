@@ -96,6 +96,7 @@ pub struct RunUsageDetail {
 /// The original Run fields plus the available measurements for that Run.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RunDetail {
+    pub outcomes: super::outcomes::Report,
     #[serde(skip_serializing_if = "super::evidence::ModelEvidence::is_empty")]
     pub model_evidence: super::evidence::ModelEvidence,
     #[serde(flatten)]
@@ -308,7 +309,10 @@ impl TelemetryDb {
                 let mut tree = Accumulator::default();
                 let mut members = crate::request_coverage::RequestCoverage::default();
                 let mut model_evidence = super::evidence::ModelEvidence::default();
+                let mut outcomes = super::outcomes::Accumulator::default();
+                outcomes.load(self, &info.row.run_id)?;
                 for record in self.measurements(&info.row.run_id)? {
+                    outcomes.observe(&info.row.run_id, &record);
                     model_evidence.observe(&record);
                     record.observe_request(&mut members);
                     if record.row.scope.is_tree() {
@@ -317,10 +321,15 @@ impl TelemetryDb {
                         direct.push(record);
                     }
                 }
+                let request_coverage = members.for_runs([&info.proof]);
                 Ok(RunDetail {
+                    outcomes: outcomes.finish(
+                        request_coverage.request_count_known,
+                        super::links::Redo::default(),
+                    ),
                     run: info.row,
                     model_evidence,
-                    request_coverage: members.for_runs([&info.proof]),
+                    request_coverage,
                     harness_id: info.harness_id,
                     started_at_ms: info.started_at_ms,
                     ended_at_ms: info.ended_at_ms,

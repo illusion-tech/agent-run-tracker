@@ -6,6 +6,7 @@ use agent_run_tracker::{
     execution::{ANTIGRAVITY_RUNTIME, CODEX},
     identity::{ANTIGRAVITY, AntigravityPart, CODEX_DESKTOP, PublicAnchor, RecordKey, T3_DESKTOP},
     observations::{Inventory, Response, codex_response, instance, subject},
+    outcomes::{self, Basis, Fact, Reason, State},
     rules::{RunChecker, record_violations},
     schema::{EventEnvelope, EventPayload, ExecutionFact},
     store::TelemetryDb,
@@ -40,6 +41,17 @@ struct Input {
 #[derive(Deserialize)]
 #[serde(tag = "source", rename_all = "snake_case", deny_unknown_fields)]
 enum Observation {
+    RequestRetry {
+        previous: Entry,
+        next: Entry,
+        reason: Reason,
+    },
+    CodexTool {
+        instance_id: String,
+        session_id: String,
+        thread_id: String,
+        tool: NativeTool,
+    },
     OpenaiResponses {
         instance_id: String,
         session_id: String,
@@ -132,6 +144,7 @@ impl Entry {
 struct Receipt {
     object: String,
     id: String,
+    status: Option<String>,
     model: Option<String>,
     usage: Option<Usage>,
 }
@@ -158,9 +171,127 @@ struct OutputDetails {
     reasoning_tokens: Option<u64>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeTool {
+    call_id: String,
+    attempt_id: String,
+    // A locator can change on replay or be reused after a rollback.
+    // Only the scoped call and attempt identify what happened.
+    #[serde(rename = "ordinal")]
+    _ordinal: Option<u64>,
+    previous_attempt_id: Option<String>,
+    retry_reason: Option<Reason>,
+    response_id: Option<String>,
+    result: Option<NativeResult>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeResult {
+    status: Option<String>,
+    exit_code: Option<i32>,
+    started_at_ms: Option<i64>,
+    ended_at_ms: Option<i64>,
+}
+
+fn outcome(f: Fact) -> ExecutionFact {
+    ExecutionFact::Outcome(Box::new(f))
+}
+
+fn response_state(s: &str) -> State {
+    match s {
+        "completed" => State::Succeeded,
+        "failed" => State::Failed,
+        "incomplete" => State::Incomplete,
+        "cancelled" | "canceled" => State::Cancelled,
+        "queued" | "in_progress" => State::Pending,
+        _ => State::Unknown,
+    }
+}
+
+impl NativeTool {
+    fn facts(self, provider: &str, session: &str, thread: &str) -> Option<Vec<ExecutionFact>> {
+        if ![provider, session, thread, &self.call_id, &self.attempt_id]
+            .into_iter()
+            .all(usable)
+            || self
+                .previous_attempt_id
+                .as_deref()
+                .is_some_and(|id| !usable(id))
+        {
+            return None;
+        }
+        let scope = outcomes::scope(
+            &instance(CODEX, provider),
+            &PublicAnchor::derive(CODEX_DESKTOP, session),
+            &PublicAnchor::derive(CODEX_DESKTOP, thread),
+        );
+        let call = outcomes::call(&scope, &self.call_id);
+        let attempt = outcomes::attempt(&call, &self.attempt_id);
+        let previous = self
+            .previous_attempt_id
+            .as_ref()
+            .map(|id| outcomes::attempt(&call, id));
+        let request = match self.response_id {
+            Some(id) => Some(codex_subject(provider, session, thread, &id)?),
+            None => None,
+        };
+        let mut facts = vec![outcome(Fact::ToolAttempt {
+            scope,
+            call,
+            attempt: attempt.clone(),
+            request,
+        })];
+        if let Some(previous) = previous {
+            facts.push(outcome(Fact::ToolRetry {
+                previous,
+                next: attempt.clone(),
+                reason: self.retry_reason.unwrap_or(Reason::ExplicitRetry),
+            }));
+        } else if self.retry_reason.is_some() {
+            return None;
+        }
+        if let Some(r) = self.result {
+            let explicit = match r.status.as_deref() {
+                Some("succeeded" | "success" | "completed") => State::Succeeded,
+                Some("failed" | "error") => State::Failed,
+                Some("incomplete") => State::Incomplete,
+                Some("timed_out" | "timeout") => State::TimedOut,
+                Some("cancelled" | "canceled") => State::Cancelled,
+                Some("pending" | "running" | "in_progress") => State::Pending,
+                _ => State::Unknown,
+            };
+            facts.push(outcome(Fact::ToolResult {
+                attempt,
+                state: explicit,
+                exit: r.exit_code.map(Into::into),
+                started_at_ms: r.started_at_ms,
+                ended_at_ms: r.ended_at_ms,
+            }));
+        }
+        Some(facts)
+    }
+}
+
 impl Observation {
-    fn fact(self) -> Option<ExecutionFact> {
+    fn facts(self) -> Option<Vec<ExecutionFact>> {
         match self {
+            Self::RequestRetry {
+                previous,
+                next,
+                reason,
+            } => Some(vec![outcome(Fact::RequestRetry {
+                previous: previous.reference()?,
+                next: next.reference()?,
+                reason,
+            })]),
+            Self::CodexTool {
+                instance_id,
+                session_id,
+                thread_id,
+                tool,
+            } => tool.facts(&instance_id, &session_id, &thread_id),
             Self::OpenaiResponses {
                 instance_id,
                 session_id,
@@ -179,14 +310,30 @@ impl Observation {
                 {
                     return None;
                 }
-                Some(ExecutionFact::OpenaiResponse(Response {
-                    subject: target,
-                    model: response.model,
-                    input_tokens: u.input_tokens,
-                    output_tokens: u.output_tokens,
-                    cached_tokens: u.input_tokens_details.and_then(|d| d.cached_tokens),
-                    reasoning_tokens: u.output_tokens_details.and_then(|d| d.reasoning_tokens),
-                }))
+                let mut facts = vec![];
+                if let Some(status) = response.status {
+                    facts.push(outcome(Fact::RequestResult {
+                        subject: target.clone(),
+                        basis: Basis::OpenaiResponse,
+                        state: response_state(&status),
+                    }));
+                }
+                if response.model.is_some()
+                    || u.input_tokens.is_some()
+                    || u.output_tokens.is_some()
+                    || u.input_tokens_details.is_some()
+                    || u.output_tokens_details.is_some()
+                {
+                    facts.push(ExecutionFact::OpenaiResponse(Response {
+                        subject: target,
+                        model: response.model,
+                        input_tokens: u.input_tokens,
+                        output_tokens: u.output_tokens,
+                        cached_tokens: u.input_tokens_details.and_then(|d| d.cached_tokens),
+                        reasoning_tokens: u.output_tokens_details.and_then(|d| d.reasoning_tokens),
+                    }));
+                }
+                (!facts.is_empty()).then_some(facts)
             }
             Self::UpstreamRunInventory {
                 inventory_id,
@@ -210,20 +357,20 @@ impl Observation {
                     .map(Entry::reference)
                     .collect::<Option<Vec<_>>>()?;
                 members.sort_unstable();
-                Some(ExecutionFact::RunInventory(Box::new(Inventory {
+                Some(vec![ExecutionFact::RunInventory(Box::new(Inventory {
                     inventory: PublicAnchor::derive("art-upstream-inventory-v1", &inventory_id),
                     root_thread: PublicAnchor::derive("art-t3-thread-v1", &root_host_thread_id),
                     started_at_ms,
                     ended_at_ms,
                     members,
-                })))
+                }))])
             }
         }
     }
 }
 
 struct Checked {
-    event: EventEnvelope,
+    batch: Vec<EventEnvelope>,
     selection: String,
     summary: serde_json::Value,
     events: Vec<EventEnvelope>,
@@ -238,6 +385,7 @@ impl Checked {
         let report = db.doctor_report().ok()?;
         let models = report.model_evidence;
         Some(json!({
+            "outcomes": db.run_outcomes(&self.batch.first()?.run_id,report.request_coverage.request_count_known).ok()?,
             "request_coverage": report.request_coverage,
             "bound_requests": models.bound_requests,
             "routing_differences": models.routing_differences,
@@ -252,63 +400,89 @@ fn check(target: &RunTarget, held: &str, raw: &str) -> Option<Checked> {
     if input.schema_version != 1 || input.run_id != target.id {
         return None;
     }
-    let fact = input.observation.fact()?;
-    let summary = match &fact {
-        ExecutionFact::RunInventory(i) => {
-            json!({"source":"upstream_run_inventory","expected_requests":i.members.len()})
+    let facts = input.observation.facts()?;
+    let mut batch = vec![];
+    let mut summaries = vec![];
+    let now = crate::now_ms();
+    for fact in facts {
+        let summary = match &fact {
+            ExecutionFact::RunInventory(i) => {
+                json!({"source":"upstream_run_inventory","expected_requests":i.members.len()})
+            }
+            ExecutionFact::OpenaiResponse(r) => {
+                let model = super::preview_model(r.model.as_deref());
+                json!({"source":"openai_responses","provider_reported":model,"usage":r.usage()})
+            }
+            ExecutionFact::Outcome(f) => json!(f),
+            _ => return None,
+        };
+        summaries.push(summary);
+        let event = fact.event(&target.id, now);
+        if !record_violations(&event).is_empty() {
+            return None;
         }
-        ExecutionFact::OpenaiResponse(r) => {
-            let model = super::preview_model(r.model.as_deref());
-            json!({"source":"openai_responses", "provider_reported":model, "usage":r.usage()})
-        }
-        _ => return None,
-    };
-    let mut event = fact.event(&target.id, crate::now_ms());
-    if !record_violations(&event).is_empty() {
-        return None;
+        batch.push(event);
     }
+    let summary = if summaries.len() == 1 {
+        summaries.pop()?
+    } else {
+        json!(summaries)
+    };
     let mut checker = RunChecker::new(&target.id);
     let mut started = false;
-    let mut replay = false;
     let mut state = Vec::new();
     let mut events = Vec::new();
+    let mut replay = std::collections::HashSet::new();
     for (i, line) in held.lines().filter(|s| !s.trim().is_empty()).enumerate() {
         let old: EventEnvelope = serde_json::from_str(line).ok()?;
         if !record_violations(&old).is_empty() {
             return None;
         }
         checker.push(i + 1, &old);
-        started |= matches!(&old.payload, EventPayload::RunStarted{harness_id,..} if harness_id == T3_DESKTOP);
-        if old.ingest_event_id == event.ingest_event_id {
+        started |= matches!(&old.payload, EventPayload::RunStarted{harness_id,..} if matches!(harness_id.as_str(),T3_DESKTOP|agent_run_tracker::codex_meter::HARNESS));
+        if let Some(event) = batch
+            .iter_mut()
+            .find(|e| e.ingest_event_id == old.ingest_event_id)
+        {
             event.recorded_at_ms = old.recorded_at_ms;
             if !event.same_record(&old) {
                 return None;
             }
-            replay = true;
+            replay.insert(event.ingest_event_id.clone());
         } else {
             state.push(line);
         }
         events.push(old);
     }
-    if !replay {
-        checker.push(0, &event);
-        events.push(event.clone());
+    for event in &batch {
+        if !replay.contains(&event.ingest_event_id) {
+            checker.push(0, event);
+            events.push(event.clone());
+        }
     }
     if !started || !checker.finish().is_empty() {
         return None;
     }
+    if batch
+        .iter()
+        .any(|e| matches!(outcomes::fact(e), Some(Fact::ToolAttempt { .. })))
+    {
+        agent_run_tracker::execution::check_other_claims(&target.root, &target.id, batch.iter())
+            .ok()?;
+    }
+    let payloads: Vec<_> = batch.iter().map(|e| &e.payload).collect();
     let bound = serde_json::to_vec(&(
-        "art-supplement-v1",
+        "art-supplement-v2",
         &target.repo,
         &target.month,
         &target.id,
         crate::content_digest(raw),
-        &event.payload,
+        payloads,
         state,
     ))
     .ok()?;
     Some(Checked {
-        event,
+        batch,
         events,
         selection: format!("sel_{}", crate::bytes_digest(&bound)),
         summary,
@@ -326,9 +500,6 @@ impl Evidence {
             return Err(invalid(cli));
         }
         let target = resolve_run_target(cwd, cfg, cli, Some(self.run), self.year_month)?;
-        if !target.is_hosted()? {
-            return Err(invalid(cli));
-        }
         let raw = read(&self.evidence_file, cli)?;
         let checked = check(&target, &target.contents()?, &raw).ok_or_else(|| invalid(cli))?;
         let impact = checked.impact().ok_or_else(|| invalid(cli))?;
@@ -346,7 +517,7 @@ impl Evidence {
                     if locked.selection != expected {
                         return Err(stale(cli));
                     }
-                    Ok(Cow::Owned(vec![locked.event]))
+                    Ok(Cow::Owned(locked.batch))
                 },
                 || Ok(()),
                 || {},

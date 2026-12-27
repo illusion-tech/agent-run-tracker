@@ -2,6 +2,7 @@
 //! access, host-provided usage, automatic trust or inferred delegation.
 pub(super) mod meter;
 mod supplement;
+use agent_run_tracker::adapters::antigravity::results as planner;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
@@ -79,6 +80,8 @@ struct Launch {
     from: u64,
     to: u64,
     requests: Vec<Witness>,
+    #[serde(default)]
+    ordered_tool_results: bool,
 }
 
 #[derive(Deserialize)]
@@ -119,6 +122,8 @@ pub(super) struct Guard {
     launch: Launch,
     proof_digest: String,
     pub snapshot: String,
+    planners: BTreeMap<u64, planner::Planner>,
+    planner_digest: Option<String>,
 }
 
 impl Guard {
@@ -152,7 +157,9 @@ impl Guard {
             CliAdapterKind::Antigravity => s.from_step.zip(s.to_step),
             _ => None,
         };
-        if launch.schema_version != 1
+        let outcomes =
+            launch.schema_version == 2 && matches!(log.adapter, CliAdapterKind::Antigravity);
+        if (!outcomes && (launch.schema_version != 1 || launch.ordered_tool_results))
             || launch.run_id != target.id
             || launch.harness_id != T3_DESKTOP
             || launch.runtime_id != runtime
@@ -188,11 +195,29 @@ impl Guard {
                     && d.parent_host_thread_id != launch.host_thread_id => {}
             _ => return Err(invalid(cli)),
         }
-        Ok(Self {
+        let mut guard = Self {
             launch,
             proof_digest: crate::content_digest(&proof),
-            snapshot: read(log.file, cli)?,
-        })
+            snapshot: String::new(),
+            planners: BTreeMap::new(),
+            planner_digest: None,
+        };
+        guard.refresh(read(log.file, cli)?, log.selection.finalize, cli)?;
+        Ok(guard)
+    }
+
+    fn refresh(&mut self, raw: String, finalize: bool, cli: &GlobalOpts) -> Result<(), CliError> {
+        let l = &self.launch;
+        if l.schema_version == 2 {
+            let selection = planner::guarded(&raw, l.from, l.to, l.ordered_tool_results, finalize)
+                .ok_or_else(|| invalid(cli))?;
+            self.snapshot = selection.measurements;
+            self.planners = selection.planners;
+            self.planner_digest = Some(selection.digest);
+        } else {
+            self.snapshot = raw;
+        }
+        Ok(())
     }
 
     /// Hash the authorized prefix locally. No log digest, private ID or path
@@ -398,7 +423,7 @@ impl Guard {
             }
             RecordKey::Antigravity { anchor, step, .. } => {
                 if step != witness.position
-                    || *status == RunStatus::Incomplete
+                    || (l.schema_version == 1 && *status == RunStatus::Incomplete)
                     || witness.response_id.is_some()
                     || started_at_ms.is_none()
                     || *started_at_ms != witness.created_at_ms
@@ -502,9 +527,22 @@ impl Guard {
                         requested: s.requested.clone(),
                     })
                 });
+            let outcomes = if l.schema_version == 2 {
+                self.planners
+                    .get(&witness.position)
+                    .ok_or_else(|| invalid(cli))?
+                    .facts(&member, witness.position, log.selection.finalize)
+            } else {
+                vec![]
+            };
             let start = facts.len();
-            for observation in
-                std::iter::once(ExecutionFact::HostedMember(Box::new(member))).chain(sampling)
+            for observation in std::iter::once(ExecutionFact::HostedMember(Box::new(member)))
+                .chain(sampling)
+                .chain(
+                    outcomes
+                        .into_iter()
+                        .map(|outcome| ExecutionFact::Outcome(Box::new(outcome))),
+                )
             {
                 let mut fact = observation.event(&target.id, now);
                 // The time of first recording is immutable and is not an input
@@ -539,7 +577,7 @@ impl Guard {
             lifecycle,
             log.selection,
             &self.proof_digest,
-            selection.prefix,
+            self.planner_digest.as_ref().unwrap_or(&selection.prefix),
             &payloads,
         ))
         .expect("serializable selection");
@@ -578,7 +616,13 @@ impl Batch {
             (_, Some(_)) => Some("host"),
             _ => None,
         };
+        let results: Vec<_> = self
+            .facts
+            .iter()
+            .filter_map(agent_run_tracker::outcomes::fact)
+            .collect();
         json!({
+            "outcome_observations":results,
             "agent_ref": m.agent_ref,
             "runtime_id": m.runtime_id,
             "runtime_version": m.runtime_version,
@@ -693,10 +737,10 @@ impl Import {
                 // A file may grow while waiting for the catalog. Reread the
                 // projection on change, including late joins beyond the end.
                 let current = read(log.file, cli)?;
-                let output = if current == guard.snapshot {
+                let output = if guard.launch.schema_version == 1 && current == guard.snapshot {
                     initial
                 } else {
-                    guard.snapshot = current;
+                    guard.refresh(current, log.selection.finalize, cli)?;
                     project(&guard.snapshot)?
                 };
                 let batch = guard.bind(

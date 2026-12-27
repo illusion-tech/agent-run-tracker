@@ -200,7 +200,9 @@ declarations. Report observed requests separately and leave the total unknown wh
 pin before using any new event kind.
 
 If `ingest evidence --help` is available, [check independent evidence](references/ingestion.md#independent-evidence)
-only for an authorized T3 Run. Never manufacture an inventory from the
+for an authorized T3 Run. Where supported, outcome evidence can also
+refer to a verified direct Codex process. Keep pending, unknown and
+conflicting results separate. Never manufacture an inventory from the
 selected file. Keep the configured, requested and provider-reported
 models separate. Report a missing provider model as unknown.
 

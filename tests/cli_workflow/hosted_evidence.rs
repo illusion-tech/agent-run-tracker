@@ -6,7 +6,15 @@ use super::{
 use serde_json::{Value, json};
 use std::{fs, process::Output};
 
-fn evidence(w: &Workspace, run: &str, observation: &Value, selection: Option<&str>) -> Output {
+#[path = "hosted_outcomes.rs"]
+mod outcomes;
+
+pub(super) fn evidence(
+    w: &Workspace,
+    run: &str,
+    observation: &Value,
+    selection: Option<&str>,
+) -> Output {
     let document = json!({"schema_version":1,"run_id":run,"observation":observation});
     fs::write(w.tree.join("proof.json"), document.to_string()).unwrap();
     let mut args = vec![
@@ -25,7 +33,7 @@ fn evidence(w: &Workspace, run: &str, observation: &Value, selection: Option<&st
     command(w, &args)
 }
 
-fn append(w: &Workspace, run: &str, observation: &Value) {
+pub(super) fn append(w: &Workspace, run: &str, observation: &Value) {
     let path = w.runs().join(format!("{run}.jsonl"));
     let before = fs::read(&path).unwrap();
     let dry = success(evidence(w, run, observation, None));
@@ -38,7 +46,10 @@ fn append(w: &Workspace, run: &str, observation: &Value) {
     let replay = success(evidence(w, run, observation, Some(token)));
     assert_eq!(dry["projected_run"], replay["projected_run"]);
     assert_eq!(replay["events_written"], 0);
-    assert_eq!(replay["events_skipped_duplicate"], 1);
+    assert_eq!(
+        replay["events_skipped_duplicate"],
+        first["events_skipped_duplicate"].as_u64().unwrap() + 1
+    );
     let published = fs::read_to_string(path).unwrap();
     assert!(!published.contains("private-") && !published.contains("sel_"));
 }
@@ -463,11 +474,18 @@ fn readers_can_distinguish_the_three_model_layers_in_both_languages() {
                 "Requested",
                 "Provider report",
                 "Routing differences",
+                "Request results",
             ],
         ),
         (
             "zh-CN",
-            ["配置模型", "请求选择", "提供方实报", "路由差异笔数"],
+            [
+                "配置模型",
+                "请求选择",
+                "提供方实报",
+                "路由差异笔数",
+                "请求结果",
+            ],
         ),
     ] {
         let out = std::process::Command::new(super::super::art_bin())
@@ -492,6 +510,7 @@ fn readers_can_distinguish_the_three_model_layers_in_both_languages() {
         );
         assert!(text.contains("openai/gpt-6.2-sol") && text.contains("openai/gpt-6.2-astra"));
         assert!(!text.contains("private-"));
+        assert!(!text.contains("0/0"), "{text}");
     }
 }
 

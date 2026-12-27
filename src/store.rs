@@ -39,6 +39,7 @@ pub mod evidence;
 pub mod links;
 mod measurements;
 mod meter;
+pub mod outcomes;
 mod rewrites;
 pub use details::{
     ModelEvidence, RunDetail, RunDetails, RunFilter, RunUsageDetail, TokenCounts, TokenEvidence,
@@ -150,6 +151,7 @@ pub struct PrReworkSummary {
 /// 按 Task 汇总的可信统计视图。
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct TaskSummary {
+    pub outcomes: outcomes::Report,
     #[serde(skip_serializing_if = "evidence::ModelEvidence::is_empty")]
     pub model_evidence: evidence::ModelEvidence,
     pub task_id: String,
@@ -3106,6 +3108,7 @@ impl TelemetryDb {
     ) -> Result<usize, String> {
         let mut total = 0;
         let mut meters = crate::rules::AnchorRegistry::default();
+        let mut tools = crate::rules::ClaimRegistry::default();
         for file in files {
             let text = fs::read_to_string(file)
                 .map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
@@ -3130,11 +3133,17 @@ impl TelemetryDb {
                         }
                     }
                 }
+                if let Some(fact) = crate::outcomes::fact(&ev)
+                    && let Some(problem) = tools.insert(&fact.claims(), file).first()
+                {
+                    return Err(problem.to_string());
+                }
                 inspect(&ev, true);
                 events.push(ev);
             }
             if events.iter().any(|e| {
                 crate::observations::host_fact(e).is_some()
+                    || crate::outcomes::fact(e).is_some()
                     || crate::codex_meter::fact(e).is_some()
                     || matches!(&e.payload, EventPayload::RunStarted { harness_id, .. }
                         if harness_id == crate::identity::T3_DESKTOP)
@@ -3441,7 +3450,10 @@ impl TelemetryDb {
         let total_tool_calls: i64 = self
             .conn
             .query_row(
-                "SELECT COUNT(1) FROM tool_calls WHERE parent_tool_call_id IS NULL",
+                "SELECT (SELECT COUNT(1) FROM tool_calls WHERE parent_tool_call_id IS NULL)
+                      + (SELECT COUNT(DISTINCT json_extract(fact,'$.call'))
+                         FROM execution_observations
+                         WHERE inventory=0 AND json_extract(fact,'$.observation')='tool_attempt')",
                 [],
                 |r| r.get(0),
             )
@@ -3810,6 +3822,10 @@ impl TelemetryDb {
         let mut cumulative_turn_snapshots = 0usize;
         let mut turn_usage_records = 0usize;
         let mut observed_request_latency_count = 0usize;
+        let mut outcomes = outcomes::Accumulator::default();
+        for run in &runs {
+            outcomes.load(self, &run.row.run_id)?;
+        }
         let mut run_has_missing_baseline: HashSet<&str> = HashSet::new();
         let mut inferred_initial_output = false;
         let mut pricing_gaps: BTreeSet<String> = BTreeSet::new();
@@ -3834,7 +3850,8 @@ impl TelemetryDb {
                 RecordKind::Request => {
                     single_model_requests += 1;
                     item.observe_request(&mut members);
-                    observed_request_latency_count += usize::from(item.has_latency);
+                    observed_request_latency_count +=
+                        usize::from(outcomes.observe(&run.row.run_id, item) || item.has_latency);
                 }
             }
             if item.missing_baseline {
@@ -3910,7 +3927,7 @@ impl TelemetryDb {
                      WHERE run_id = ?1 AND parent_tool_call_id IS NULL",
                 )
                 .map_err(|err| format!("准备 tool_calls 查询失败: {err}"))?;
-            let mut intervals = Vec::new();
+            let mut intervals = outcomes.intervals(&r.run_id);
             let trows = tstmt
                 .query_map(params![r.run_id], |row| {
                     Ok((
@@ -3992,7 +4009,11 @@ impl TelemetryDb {
         }
 
         let run_list: Vec<_> = runs.into_iter().map(|info| info.row).collect();
+        let outcomes = outcomes.finish(request_coverage.request_count_known, self.redo(task_id)?);
+        tool_logical_calls += outcomes.tools.logical_calls;
+        tool_total_attempts += outcomes.tools.attempts as u64;
         Ok(TaskSummary {
+            outcomes,
             task_id: task_id.to_string(),
             pr_rework: self.pr_rework_summary(Some(task_id))?,
             total_runs: run_list.len(),

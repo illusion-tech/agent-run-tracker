@@ -1065,9 +1065,35 @@ index. Reports group the existing measurements by these bindings, never
 their evidence rows. See [guarded T3 imports](cli-design.md#guarded-t3-imports)
 for the private evidence boundary and limitations.
 
+#### Outcomes and retry membership
+
+A v3 `execution_evidence` record of kind `outcome` observes an existing
+request, a retry edge, a tool attempt or a result for that attempt.
+Validate all references over the complete Run
+before projecting it, regardless of arrival order. An attempt belongs
+to one scoped call and at most one request. A call and its attempts
+have one Run owner. A separate tool retry edge can arrive later. Until
+then the attempt counts without an inferred predecessor. Require
+matching predecessors and an acyclic graph. Request retry edges connect
+separate requests. They cannot supply a missing request or a tool result.
+
+Resolve distinct confirmed states before computing rates. Identical
+evidence is idempotent. A terminal supersedes pending and unknown
+observations. Different terminals conflict. Keep one interval per
+attempt with consistent endpoints and leave disputed timing out of
+the sum. Derive Antigravity planner latency from the first verified
+start once every slot has one unambiguous start. This leaves the original
+measurement unchanged. Outcome evidence never contributes token measurements.
+
+For task reports, intersect request retry successors with active #103
+Run redo members using the existing request references. Keep the v1
+binding unchanged. Withhold an exact overlap if the selection is stale,
+shared, indivisible or disagrees with a member amount or subtotal. See
+[the evidence formats](cli-design.md#request-outcomes-and-retries).
+
 #### Additional observations
 
-The same Run can hold three more kinds of `execution_evidence`. A
+Three kinds of `execution_evidence` refine coverage and models. A
 `run_inventory` stores the upstream reference, root, closed interval and
 sorted set of expected subjects. A `codex_sampling` fact records available
 turn and sampling fields from a bound Codex 0.179.0 request. An

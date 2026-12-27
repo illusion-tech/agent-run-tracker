@@ -56,13 +56,15 @@ prefix and any later records used to correlate results. T3 enables no
 automatic directory search.
 
 If the advertised scope is `bounded_requests`, use an independent, private
-v1 launch observation supplied by the operator. Verify the host thread,
-provider instance and native session separately. For a child require the
-observed delegation and both endpoints. Never construct a launch record
+launch observation supplied by the operator. For Antigravity tools or
+pending requests, require version 2 in `guarded_import.launch_versions`.
+Verify the host thread, provider instance and native session separately.
+For a child require the observed delegation and both endpoints.
+Never construct a launch record
 by guessing from a log, chosen model or filename. Keep the evidence file
 and the selection out of Git and public receipts.
 
-Check that the file gives `schema_version: 1`, the selected `run_id`,
+Check the private launch schema version and selected `run_id`,
 `harness_id`, `runtime_id`, `instance_id`, `agent_ref`, `host_thread_id`,
 `session_id`, inclusive `from` and `to`, and the ordered `requests` array.
 For Codex check `thread_id` and each request's `position` and `response_id`.
@@ -78,19 +80,27 @@ The root has neither. Do not add usage or free text.
    redaction, requested range and any pending records.
 2. Only for an authorized write, repeat the same Run, engine, evidence,
    subject and range with `ingest codex` or `ingest antigravity`. For a
-   planner response require an explicit terminal status. Omit
+   version 1 planner response require an explicit terminal status and
+   no tools. For verified version 2 Antigravity launches, review the
+   observed tool slots and unresolved results. Require independent proof
+   before enabling `ordered_tool_results`. Omit
    `--harness` and supply the local `--expect-selection` from that preview.
 3. If the selection changed, review a fresh preview. If evidence is
-   missing, a tool group is involved or another meter overlaps, stop the
+   missing, a group is unsupported or another meter overlaps, stop the
    import and retain the gap. Never shorten a group to make it pass.
 
 ### Independent evidence
 
 Check `ingest evidence --help` on the installed build. Confirm the target
 and permission to read each separate export. Keep it outside the data
-repository. Accept only a verified complete upstream inventory for a closed
-T3 Run, or a minimal OpenAI response receipt matched by instance, session,
-thread and response. No full response, message text or account details.
+repository. Verify a complete inventory against the closed T3 Run, or
+match an OpenAI response receipt by instance, session, thread and response.
+For builds supporting outcomes, use `codex_tool` with the original
+thread, call ID and attempt ID. Omit an unverified request link. Reuse
+the attempt ID for late results. An ordinal alone is insufficient.
+Use `request_retry` or a tool's `previous_attempt_id` only with evidence
+of the predecessor. Keep Run redos in `sync links`. Omit full responses,
+message text and account details.
 Never derive a list from the selected rows or type in a missing counter.
 
 ```sh
@@ -99,8 +109,9 @@ art --json --repo "$repo" --data-repo "$data" ingest evidence \
 ```
 
 Check `dry_run`, `observation`, `projected_run.request_coverage`,
-`provider_conflicts` and `usage_conflicts` before writing. An inventory
-can arrive before the requests. A receipt must wait for its bound request.
+`projected_run.outcomes` when supported, `provider_conflicts` and
+`usage_conflicts` before writing. An inventory can arrive before the
+requests. A receipt must wait for its bound request.
 For an authorized write repeat the command with the exact
 `--expect-selection "$selection"` from this preview. A stale selection
 needs a fresh preview. Validate and re-read the reports. Do not publish

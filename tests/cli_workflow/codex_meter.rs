@@ -607,3 +607,77 @@ fn a04_private_fields_history_and_mutated_public_facts_fail_closed() {
     reject(command(&w, &["validate"]));
     assert!(!command(&w, &["sync", "rebuild"]).status.success());
 }
+
+#[test]
+fn only_a_native_bound_response_can_receive_a_direct_outcome() {
+    let w = Workspace::new("meter-outcomes");
+    let run = closed(&w, "one");
+    let receipt = json!({"source":"openai_responses","instance_id":"private-engine","session_id":SESSION,
+        "thread_id":SESSION,"response":{"object":"response","id":"private-response-0","status":"failed"}});
+    exec(&run, "private-A", fresh(), &[(300, 100)]).append(&w);
+    reject(super::evidence::evidence(&w, &run, &receipt, None));
+    rollout(&w, &run, &[(300, 100, false)]).append(&w);
+    super::evidence::append(&w, &run, &receipt);
+    success(command(&w, &["validate"]));
+    success(command(&w, &["sync", "rebuild"]));
+    let report = amount(&w, "one", 400);
+    assert_eq!(
+        report["outcomes"]["requests"]["failed"]["requests"], 1,
+        "{report}"
+    );
+    assert_eq!(report["outcomes"]["success_rate"]["denominator"], 1);
+    assert_eq!(report["outcomes"]["success_rate"]["rate"], 0.0);
+}
+
+#[test]
+fn late_tool_result_stays_with_the_original_run_across_resume_and_offline_rebuild() {
+    let w = Workspace::new("meter-tool-ownership");
+    let a = closed(&w, "one");
+    let b = closed(&w, "two");
+    exec(&a, "private-A", fresh(), &[(300, 100)]).append(&w);
+    exec(&b, "private-B", resume(), &[(525, 175)]).append(&w);
+    let mut call = json!({"source":"codex_tool","instance_id":"private-engine","session_id":SESSION,
+        "thread_id":SESSION,"tool":{"call_id":"private-call","attempt_id":"first"}});
+    let path = |run: &str| w.runs().join(format!("{run}.jsonl"));
+    let untouched = fs::read(path(&a)).unwrap();
+    // A second preview can be valid before the first writer commits.
+    let preview = success(super::evidence::evidence(&w, &b, &call, None));
+    super::evidence::append(&w, &a, &call);
+    reject(super::evidence::evidence(
+        &w,
+        &b,
+        &call,
+        preview["selection"].as_str(),
+    ));
+    super::super::run_git(&w.data, &["init", "-q", "--initial-branch=main"]);
+    let base = super::super::super::validate_base::commit(&w.data, "tool started");
+    call["tool"]["result"] = json!({"status":"cancelled","started_at_ms":400,"ended_at_ms":410});
+    super::evidence::append(&w, &a, &call);
+    success(command(&w, &["validate", "--base", &base]));
+    success(command(&w, &["sync", "rebuild"]));
+    let first = amount(&w, "one", 400);
+    assert_eq!(
+        first["outcomes"]["tools"]["results"],
+        json!({"cancelled":1})
+    );
+    assert_eq!(first["tool_cumulative_time_ms"], 10);
+    assert_eq!(first["request_coverage"]["observed_request_count"], 0);
+    assert_eq!(amount(&w, "two", 300)["tool_total_attempts"], 0);
+
+    // Reunite offline copies with *different* attempts on the same
+    // logical call. No individual record key collides.
+    let saved = fs::read(path(&a)).unwrap();
+    fs::write(path(&a), untouched).unwrap();
+    call["tool"]["attempt_id"] = json!("different");
+    let dry = success(super::evidence::evidence(&w, &b, &call, None));
+    success(super::evidence::evidence(
+        &w,
+        &b,
+        &call,
+        dry["selection"].as_str(),
+    ));
+    fs::write(path(&a), saved).unwrap();
+    reject(command(&w, &["validate"]));
+    reject(command(&w, &["validate", "--base", &base]));
+    assert!(!command(&w, &["sync", "rebuild"]).status.success());
+}
