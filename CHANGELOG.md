@@ -10,12 +10,18 @@ are described on their GitHub Release pages.
 ### Highlights
 
 - **Hosted engines and request coverage** (#188). Look up T3 Code Desktop
-  separately from Codex and Antigravity, declare the root agent's engine at
+  separately from Codex, Claude Code and Antigravity. Declare the engine at
   Run start, and preview an authorized native file against that combination.
   Import bounded native requests with independent launch and
   delegation evidence. Compare the work by runtime or executing agent.
   Reports distinguish observed requests from an independently established
   total. Leave unresolved overlap and unsupported history in preview.
+- **Follow one task across engine switches** (#188). Preview and import
+  a T3 interval with `art ingest t3`. Each change of root engine or
+  provider instance uses a separate ART Run linked to the same task.
+  Review per-turn observed usage in `report runs --json`. A skipped
+  launch can change an apparent total to a lower bound. Matched Claude
+  messages and Antigravity steps keep partial coverage visible.
 - **Collect one Codex turn in T3** (#188). On Codex 0.180.0, match a
   completed T3 activity item to the authorized native file. Pass the
   minimal T3 record on stdin or in a private file. Preview observed
@@ -78,11 +84,11 @@ are described on their GitHub Release pages.
   projection with `art sync rebuild`. Existing Run files and links stay as
   written. Older Runs have no declared root runtime. Historical default
   statuses do not count as confirmation in the new outcome report.
-  Refresh the projection to layout 37. For member changes and work results,
+  Refresh the projection to layout 38. For member changes and work results,
   review the files and dependencies with `publish --dry-run` and confirm
   with `--expect-scope`. Keep the original cohort and acceptance snapshot.
   Compare the new member totals separately from historical Run labels.
-  The claim catalog refreshes to version 13. Validation and rebuild
+  The claim catalog refreshes to version 14. Validation and rebuild
   reject attempts assigned to another Run's logical tool call. Before
   sharing Codex tool positions, verify that all readers support the new
   `codex_tool_position` observation. The writer advertises
@@ -90,6 +96,13 @@ are described on their GitHub Release pages.
   check `guarded_import.turn_evidence` and support for `codex_turn` and
   `nonterminal_poll`. Rebuilding alone cannot recover the execution
   status of older calls. Re-preview the authorized source to add evidence.
+- **T3 timeline compatibility.** Require support for the `t3_run`
+  observation and check `timeline.schema_version = 5`. New Codex turn
+  imports also record the T3 ordinal. Old files lack these boundaries.
+  A rebuild alone cannot detect switches missing from those records.
+  Re-preview authorized native inputs to add them. Direct Claude
+  message keys stay unchanged. Rebuilding the catalog protects their
+  hosted equivalents from duplicate import.
 - **Historical reports change too.** Without an independent inventory,
   the default `report task` display can change from a total of 37 requests
   to 37 observed and an unknown total. The original records and token

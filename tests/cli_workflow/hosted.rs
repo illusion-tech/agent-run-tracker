@@ -7,6 +7,8 @@ use std::{fs, process::Output};
 mod evidence;
 #[path = "codex_meter.rs"]
 mod meter;
+#[path = "hosted_timeline.rs"]
+mod timeline;
 
 const T3: &str = "t3tools/t3code/desktop";
 const CX: &str = "openai/codex";

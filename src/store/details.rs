@@ -96,6 +96,8 @@ pub struct RunUsageDetail {
 /// The original Run fields plus the available measurements for that Run.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RunDetail {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub t3_turns: Vec<super::t3::Turn>,
     pub outcomes: super::outcomes::Report,
     #[serde(skip_serializing_if = "super::evidence::ModelEvidence::is_empty")]
     pub model_evidence: super::evidence::ModelEvidence,
@@ -313,8 +315,14 @@ impl TelemetryDb {
                 let mut model_evidence = super::evidence::ModelEvidence::default();
                 let mut outcomes = super::outcomes::Accumulator::default();
                 outcomes.load(self, &info.row.run_id)?;
+                let mut timeline = if info.harness_id == crate::identity::T3_DESKTOP {
+                    super::t3::Timeline::read(self, &info.row.run_id)?
+                } else {
+                    super::t3::Timeline::default()
+                };
                 for record in self.measurements(&info.row.run_id)? {
                     outcomes.observe(&info.row.run_id, &record);
+                    timeline.observe(&record);
                     model_evidence.observe(&record);
                     record.observe_request(&mut members);
                     if record.row.scope.is_tree() {
@@ -325,6 +333,7 @@ impl TelemetryDb {
                 }
                 let request_coverage = members.for_runs([&info.proof]);
                 Ok(RunDetail {
+                    t3_turns: timeline.finish(),
                     outcomes: outcomes.finish(
                         request_coverage.request_count_known,
                         super::links::Redo::default(),
@@ -411,9 +420,14 @@ impl TelemetryDb {
                                     gap_reason.as_deref(),
                                     crate::pending_state::UNCOLLECTED_TAIL,
                                 ))
-                            || ["codex_compaction_unverified", "missing_compaction_response"]
-                                .iter()
-                                .any(|reason| super::declares_gap(gap_reason.as_deref(), reason)),
+                            || [
+                                "codex_compaction_unverified",
+                                "missing_compaction_response",
+                                "missing_t3_turn",
+                                "partial_t3_turn",
+                            ]
+                            .iter()
+                            .any(|reason| super::declares_gap(gap_reason.as_deref(), reason)),
                         row: RunListRow {
                             run_id: row.get(0)?,
                             declared_root_runtime: match row.get(13)? {

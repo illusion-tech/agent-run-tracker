@@ -14,7 +14,11 @@ fn surfaces_and_runtimes_have_independent_catalogs() {
     assert!(!hosts.contains("t3tools/t3code/web"));
     assert_eq!(
         engines.ids().collect::<Vec<_>>(),
-        ["google/antigravity", "openai/codex"]
+        [
+            "anthropic/claude-code",
+            "google/antigravity",
+            "openai/codex"
+        ]
     );
     assert_eq!(candidates(engines.check("Codex")), ["openai/codex"]);
     assert_eq!(engines.lookup("OPENAI/CODEX").kind, MatchKind::CaseVariant);

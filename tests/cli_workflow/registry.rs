@@ -166,8 +166,9 @@ fn runtime_discovery_and_host_capabilities_are_separate_offline_checks() {
     );
     let all = query(&["ingest", "capabilities", "--harness", t3], 0);
     let sources = all["sources"].as_array().unwrap();
-    assert_eq!(sources.len(), 2);
+    assert_eq!(sources.len(), 3);
     for source in sources {
+        assert_eq!(source["timeline"]["schema_version"], 5);
         assert_eq!(source["locate"]["supported"], false);
         assert_eq!(source["inspect_only"], false);
         assert_eq!(source["guarded_import"]["scope"], "bounded_requests");
@@ -188,6 +189,8 @@ fn runtime_discovery_and_host_capabilities_are_separate_offline_checks() {
             source["guarded_import"]["launch_versions"],
             if source["source"] == "codex_desktop_jsonl" {
                 serde_json::json!([1, 3, 4])
+            } else if source["source"] == "claude_code_transcript" {
+                serde_json::json!([5])
             } else {
                 serde_json::json!([1, 2])
             }
@@ -215,13 +218,10 @@ fn runtime_discovery_and_host_capabilities_are_separate_offline_checks() {
     assert_eq!(unsupported["supported"], false);
     assert_eq!(unsupported["sources"], serde_json::json!([]));
     filter(t3, "openai/codex/cli", 2);
-    let claude = filter(t3, "anthropic/claude-code", 2);
-    assert!(
-        claude["error"]
-            .as_str()
-            .unwrap()
-            .contains("unregistered_runtime")
-    );
+    let claude = filter(t3, "anthropic/claude-code", 0);
+    assert_eq!(claude["sources"][0]["adapter"], "t3");
+    assert_eq!(claude["sources"][0]["source"], "claude_code_transcript");
+    assert_eq!(claude["sources"][0]["integration"], "agent_sdk");
 }
 
 #[test]

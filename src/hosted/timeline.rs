@@ -1,0 +1,815 @@
+//! A task interval on one T3 thread. Paths come only from explicit CLI
+//! arguments. No thread text, observed amount or log path is evidence.
+mod antigravity;
+mod claude;
+
+use super::{
+    Guard, Launch, Reason, Witness, check_record, check_run, diagnostic, read, stale, turn, usable,
+};
+use crate::{
+    CliAdapterKind, CliError, CopilotScope, GlobalOpts, RunTarget, Selection, SourceLog,
+    UserConfig, resolve_run_target,
+};
+use agent_run_tracker::{
+    execution::{self, ANTIGRAVITY_RUNTIME, CLAUDE, CODEX, HostedMember, T3Run},
+    identity::{PublicAnchor, RecordKey, T3_DESKTOP, TranscriptRecord},
+    observations,
+    outcomes::Fact,
+    rules::RunChecker,
+    schema::{EventEnvelope, EventPayload, ExecutionFact},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashMap, HashSet},
+    io::Read,
+    path::{Path, PathBuf},
+};
+
+#[derive(clap::Args)]
+pub(crate) struct Input {
+    #[arg(long, required = true)]
+    run: Vec<String>,
+    #[arg(long)]
+    year_month: Vec<String>,
+    #[arg(long)]
+    evidence_file: PathBuf,
+    #[arg(long)]
+    file: Vec<PathBuf>,
+    #[arg(long)]
+    expect_selection: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Plan {
+    #[serde(rename = "schema_version")]
+    schema_version: u32,
+    #[serde(rename = "run_id")]
+    run_id: String,
+    thread: Thread,
+    from_ordinal: u64,
+    to_ordinal: u64,
+    recent_runs: Vec<Run>,
+    items: Vec<Item>,
+    #[serde(skip)]
+    task_interval: [u64; 2],
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Thread {
+    thread_id: String,
+    active_run_id: Option<String>,
+    run_count: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Run {
+    run_id: String,
+    ordinal: u64,
+    provider_instance_id: String,
+    status: String,
+    driver_kind: Option<String>,
+    file_index: Option<usize>,
+    #[serde(default)]
+    steps: Vec<Step>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Step {
+    position: u64,
+    created_at_ms: i64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(super) struct Item {
+    pub run_id: String,
+    pub item_id: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub visibility: Option<String>,
+}
+
+fn runtime(driver: &str) -> Option<&'static str> {
+    match driver {
+        "codex" => Some(CODEX),
+        "claudeAgent" => Some(CLAUDE),
+        "antigravity" => Some(ANTIGRAVITY_RUNTIME),
+        _ => None,
+    }
+}
+
+impl Run {
+    fn engine(&self) -> Option<&'static str> {
+        runtime(
+            self.driver_kind
+                .as_deref()
+                .unwrap_or(&self.provider_instance_id),
+        )
+    }
+}
+
+fn launch_id(thread: &str, n: u64) -> String {
+    format!("run:thread:{thread}:ordinal:{n}")
+}
+
+pub(super) fn launch_event(
+    run: &str,
+    thread: &str,
+    ordinal: u64,
+    engine: Option<(&str, &str)>,
+    events: &[EventEnvelope],
+    now: i64,
+) -> EventEnvelope {
+    let mut subjects: Vec<_> = events
+        .iter()
+        .filter_map(|e| match &e.payload {
+            EventPayload::ExecutionEvidence {
+                fact: ExecutionFact::HostedMember(m),
+            } => Some(m.subject()),
+            _ => None,
+        })
+        .collect();
+    subjects.sort();
+    let row = T3Run {
+        root_thread: PublicAnchor::derive("art-t3-thread-v1", thread),
+        host_run: PublicAnchor::derive("art-t3-run-v1", &launch_id(thread, ordinal)),
+        ordinal,
+        first: ordinal,
+        last: ordinal,
+        runtime_id: engine.map(|(id, _)| id.to_owned()),
+        instance: engine.map(|(id, i)| observations::instance(id, i)),
+        subjects,
+    };
+    ExecutionFact::Outcome(Box::new(Fact::T3Run(row))).event(run, now)
+}
+
+impl Plan {
+    fn validate(&self, target: &RunTarget, files: usize) -> Result<BTreeMap<u64, &Run>, Reason> {
+        if self.schema_version != 5 {
+            return Err(Reason::Version);
+        }
+        if self.run_id != target.id {
+            return Err(Reason::Run);
+        }
+        let host = &self.thread.thread_id;
+        if !usable(host)
+            || self.from_ordinal == 0
+            || self.to_ordinal < self.from_ordinal
+            || self.to_ordinal > self.thread.run_count
+            || self.to_ordinal > i64::MAX as u64
+            || self.to_ordinal - self.from_ordinal >= 10_000
+        {
+            return Err(Reason::Range);
+        }
+        let mut runs = BTreeMap::new();
+        let mut ids = HashSet::new();
+        for r in &self.recent_runs {
+            let provider = &r.provider_instance_id;
+            if !(self.from_ordinal..=self.to_ordinal).contains(&r.ordinal)
+                || r.run_id != launch_id(host, r.ordinal)
+                || runs.insert(r.ordinal, r).is_some()
+                || !ids.insert(&r.run_id)
+                || !usable(provider)
+                || r.driver_kind
+                    .as_deref()
+                    .is_some_and(|d| !usable(d) || (runtime(provider).is_some() && d != provider))
+                || (r.status == "running")
+                    != (self.thread.active_run_id.as_ref() == Some(&r.run_id))
+                || !matches!(
+                    r.status.as_str(),
+                    "completed"
+                        | "running"
+                        | "failed"
+                        | "cancelled"
+                        | "interrupted"
+                        | "waiting"
+                        | "pending"
+                )
+            {
+                return Err(Reason::Activity);
+            }
+            if r.file_index
+                .is_some_and(|i| i >= files || r.engine().is_none())
+                || (!r.steps.is_empty()
+                    && (r.engine() != Some(ANTIGRAVITY_RUNTIME)
+                        || r.file_index.is_none()
+                        || r.steps.windows(2).any(|w| w[0].position >= w[1].position)))
+            {
+                return Err(Reason::Range);
+            }
+        }
+        let mut seen = HashSet::new();
+        for i in &self.items {
+            if !ids.contains(&i.run_id)
+                || !usable(&i.item_id)
+                || !seen.insert(&i.item_id)
+                || i.visibility.as_deref().is_some_and(|s| s != "local")
+            {
+                return Err(Reason::Activity);
+            }
+        }
+        Ok(runs)
+    }
+
+    /// Each change of engine or provider instance starts a separate
+    /// execution identity. Preserve the full expected task span on every
+    /// segment, including when a later write is interrupted.
+    fn partition(mut self, targets: &[RunTarget], files: usize) -> Result<Vec<Self>, Reason> {
+        self.validate(&targets[0], files)?;
+        self.recent_runs.sort_by_key(|r| r.ordinal);
+        let mut segments: Vec<Self> = Vec::new();
+        let mut items: HashMap<String, Vec<Item>> = HashMap::new();
+        for item in self.items {
+            items.entry(item.run_id.clone()).or_default().push(item);
+        }
+        for run in self.recent_runs {
+            if segments
+                .last()
+                .and_then(|p| p.recent_runs.last())
+                .is_none_or(|prev| {
+                    prev.provider_instance_id != run.provider_instance_id
+                        || prev.engine() != run.engine()
+                })
+            {
+                let target = targets.get(segments.len()).ok_or(Reason::Segment)?;
+                let from = if let Some(last) = segments.last_mut() {
+                    last.to_ordinal = run.ordinal - 1;
+                    run.ordinal
+                } else {
+                    self.from_ordinal
+                };
+                segments.push(Self {
+                    schema_version: 5,
+                    run_id: target.id.clone(),
+                    thread: self.thread.clone(),
+                    from_ordinal: from,
+                    to_ordinal: self.to_ordinal,
+                    recent_runs: vec![],
+                    items: vec![],
+                    task_interval: [self.from_ordinal, self.to_ordinal],
+                });
+            }
+            let segment = segments.last_mut().ok_or(Reason::Segment)?;
+            if let Some(rows) = items.remove(&run.run_id) {
+                segment.items.extend(rows);
+            }
+            segment.recent_runs.push(run);
+        }
+        if segments.len() != targets.len() {
+            return Err(Reason::Segment);
+        }
+        Ok(segments)
+    }
+
+    fn codex(&self, r: &Run, items: &[&Item], raw: &str) -> Result<Guard, Reason> {
+        let thread = &self.thread;
+        // One explicit anchor selects the whole native turn, including tool
+        // activity. No inference from neighboring items or their timestamps.
+        let [item] = items else {
+            return Err(Reason::Activity);
+        };
+        let activity:turn::Activity=serde_json::from_value(json!({
+            "schema_version":4,"run_id":self.run_id,
+            "thread":{"threadId":thread.thread_id,"activeRunId":thread.active_run_id},
+            "run":{"runId":r.run_id,"ordinal":r.ordinal,"providerInstanceId":r.provider_instance_id,"status":r.status},
+            "item":item
+        })).map_err(|_|Reason::Format)?;
+        let launch = activity.resolve(raw, false)?;
+        Ok(Guard {
+            launch,
+            activity: Some(activity),
+            proof_digest: String::new(),
+            snapshot: raw.to_owned(),
+            planners: BTreeMap::new(),
+            planner_digest: None,
+        })
+    }
+
+    fn claude(
+        &self,
+        r: &Run,
+        items: &[&Item],
+        raw: &str,
+        producer: &str,
+    ) -> Result<Vec<EventEnvelope>, Reason> {
+        let mut events = claude::select(&self.run_id, producer, raw, items)?;
+        let thread = PublicAnchor::derive("art-t3-thread-v1", &self.thread.thread_id);
+        let mut facts = Vec::new();
+        for event in &mut events {
+            let EventPayload::RequestCompleted {
+                native_message_id: Some(id),
+                request_id,
+                raw_usage,
+                ..
+            } = &mut event.payload
+            else {
+                return Err(Reason::Native);
+            };
+            *id = execution::claude_message(id).to_string();
+            let key = RecordKey::ClaudeTranscript(TranscriptRecord::Message(id.clone()));
+            *request_id = key.entity(&self.run_id);
+            *raw_usage = None;
+            event.ingest_event_id = key.encode();
+            let member = HostedMember {
+                record_id: event.ingest_event_id.clone(),
+                record_digest: execution::record_digest(event),
+                session: PublicAnchor::parse(event.source_anchor().ok_or(Reason::Session)?)
+                    .map_err(|_| Reason::Session)?,
+                runtime_id: CLAUDE.into(),
+                runtime_version: None,
+                instance: observations::instance(CLAUDE, &r.provider_instance_id),
+                host_thread: thread.clone(),
+                root_thread: thread.clone(),
+                agent_ref: "root".into(),
+                delegation: None,
+                native_parent: None,
+                cli_thread: None,
+                response: None,
+                history: None,
+            };
+            facts.push(
+                ExecutionFact::HostedMember(Box::new(member)).event(&self.run_id, crate::now_ms()),
+            );
+        }
+        events.extend(facts);
+        Ok(events)
+    }
+
+    fn planner(&self, r: &Run, session: &str, position: u64, created_at_ms: i64) -> Guard {
+        Guard {
+            launch: Launch {
+                schema_version: 2,
+                run_id: self.run_id.clone(),
+                harness_id: T3_DESKTOP.into(),
+                runtime_id: ANTIGRAVITY_RUNTIME.into(),
+                agent_ref: "root".into(),
+                instance_id: r.provider_instance_id.clone(),
+                host_thread_id: self.thread.thread_id.clone(),
+                session_id: session.to_owned(),
+                thread_id: None,
+                from: position,
+                to: position,
+                requests: vec![Witness {
+                    position,
+                    created_at_ms: Some(created_at_ms),
+                    response_id: None,
+                    usage_revision: None,
+                }],
+                turn: None,
+                history: None,
+                root_host_thread_id: None,
+                native_delegation: None,
+                delegation: None,
+                ordered_tool_results: false,
+            },
+            activity: None,
+            proof_digest: String::new(),
+            snapshot: String::new(),
+            planners: BTreeMap::new(),
+            planner_digest: None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Checked {
+    tasks: std::collections::BTreeSet<String>,
+    events: Vec<EventEnvelope>,
+    turns: Vec<Value>,
+    selection: String,
+    codex: Vec<(Selection, crate::codex::Diagnostics)>,
+    bindings: Vec<String>,
+}
+
+struct Reader<'a> {
+    cli: &'a GlobalOpts,
+    held: &'a str,
+    target: &'a RunTarget,
+    plan: &'a Plan,
+}
+
+impl Reader<'_> {
+    fn native(
+        &self,
+        file: &Path,
+        producer: &str,
+        guard: &Guard,
+        checked: &mut Checked,
+    ) -> Result<(), CliError> {
+        let l = &guard.launch;
+        let (adapter, selection) = if l.runtime_id == CODEX {
+            (
+                CliAdapterKind::Codex,
+                Selection {
+                    from_ordinal: Some(l.from),
+                    to_ordinal: Some(l.to),
+                    ..Default::default()
+                },
+            )
+        } else {
+            (
+                CliAdapterKind::Antigravity,
+                Selection {
+                    from_step: Some(l.from),
+                    to_step: Some(l.to),
+                    ..Default::default()
+                },
+            )
+        };
+        let log = SourceLog {
+            adapter,
+            selection,
+            file,
+            counter_start: "0",
+            execution_id: None,
+            source_anchor: None,
+        };
+        let mut output = crate::read_source(
+            &log,
+            &self.target.id,
+            producer,
+            guard.codex_usage(),
+            Some(&guard.snapshot),
+            None,
+            CopilotScope::default(),
+        )
+        .map_err(|_| Reason::Native.error(self.cli))?;
+        let (batch, _) = guard.collect(
+            self.target,
+            self.held,
+            &log,
+            &mut output.events,
+            output.codex.as_ref(),
+            self.cli,
+        )?;
+        if let Some(d) = output.codex {
+            checked.codex.push((selection, d));
+        }
+        checked.bindings.push(batch.selection);
+        checked.events.extend(output.events);
+        checked.events.extend(batch.facts);
+        Ok(())
+    }
+
+    fn measure(
+        &self,
+        r: &Run,
+        file: &Path,
+        raw: &str,
+        items: &[&Item],
+        checked: &mut Checked,
+    ) -> Result<(), CliError> {
+        let cli = self.cli;
+        let err = |reason: Reason| reason.error(cli);
+        // The provider instance identifies the producer independently of a
+        // path's spelling and of the order of --file options.
+        let instance = observations::instance(
+            r.engine().ok_or_else(|| err(Reason::Runtime))?,
+            &r.provider_instance_id,
+        );
+        let producer = instance.as_str();
+        match r.engine() {
+            Some(CODEX) => {
+                let guard = self.plan.codex(r, items, raw).map_err(err)?;
+                self.native(file, producer, &guard, checked)?;
+            }
+            Some(CLAUDE) => {
+                checked
+                    .events
+                    .extend(self.plan.claude(r, items, raw, producer).map_err(err)?);
+            }
+            Some(ANTIGRAVITY_RUNTIME) => {
+                let provider = &r.provider_instance_id;
+                let (session, steps) = if r.steps.is_empty() {
+                    antigravity::select(raw, items, provider).map_err(err)?
+                } else {
+                    // The v2 independent launch witness is also usable for
+                    // ACP sessions whose tool IDs never reach the transcript.
+                    (
+                        antigravity::session(items, provider).map_err(err)?,
+                        r.steps
+                            .iter()
+                            .map(|s| (s.position, s.created_at_ms))
+                            .collect(),
+                    )
+                };
+                let anchor =
+                    agent_run_tracker::adapters::antigravity::resolve_source_anchor(file, None)
+                        .map_err(|_| err(Reason::Session))?;
+                if anchor.as_ref() != Some(&session) {
+                    return Err(err(Reason::Session));
+                }
+                for (position, created) in steps {
+                    let mut g = self.plan.planner(r, &session, position, created);
+                    g.refresh(raw.to_owned(), false, cli)?;
+                    self.native(file, producer, &g, checked)?;
+                }
+            }
+            _ => return Err(err(Reason::Runtime)),
+        }
+        Ok(())
+    }
+
+    fn collect(&self, files: &[PathBuf], proof: &str) -> Result<Checked, CliError> {
+        let p = self.plan;
+        let runs = p
+            .validate(self.target, files.len())
+            .map_err(|r| r.error(self.cli))?;
+        let mut by_run: HashMap<&str, Vec<&Item>> = HashMap::new();
+        for item in &p.items {
+            by_run.entry(&item.run_id).or_default().push(item);
+        }
+        let mut logs = HashMap::new();
+        let mut checked = Checked::default();
+        for ordinal in p.from_ordinal..=p.to_ordinal {
+            let start = checked.events.len();
+            let r = runs.get(&ordinal).copied();
+            let engine = r.and_then(|r| Some((r.engine()?, r.provider_instance_id.as_str())));
+            if let Some(r) = r
+                && let Some(index) = r.file_index
+            {
+                let path = &files[index];
+                if let std::collections::hash_map::Entry::Vacant(entry) = logs.entry(index) {
+                    entry.insert(read(path, self.cli)?);
+                }
+                let items = by_run.get(r.run_id.as_str()).map_or(&[][..], Vec::as_slice);
+                self.measure(r, path, &logs[&index], items, &mut checked)?;
+            }
+            let rows = &checked.events[start..];
+            let requests = rows
+                .iter()
+                .filter(|e| matches!(e.payload, EventPayload::RequestCompleted { .. }))
+                .count();
+            let coverage = if requests == 0 {
+                "missing"
+            } else if r.is_some_and(|s| s.engine() == Some(CODEX) && s.status == "completed") {
+                "turn"
+            } else {
+                "partial"
+            };
+            let observed = (requests > 0)
+                .then(|| turn::observed(rows))
+                .transpose()
+                .map_err(|r| r.error(self.cli))?;
+            checked.turns.push(json!({
+                "ordinal":ordinal, "runtime_id":engine.map(|(id,_)|id), "requests":requests,
+                "coverage":coverage, "observed_usage":observed
+            }));
+            // Codex v4 and the timeline share the exact same launch receipt.
+            if r.is_some() && (requests == 0 || engine.map(|e| e.0) != Some(CODEX)) {
+                let row = launch_event(
+                    &self.target.id,
+                    &p.thread.thread_id,
+                    ordinal,
+                    engine,
+                    rows,
+                    crate::now_ms(),
+                );
+                checked.events.push(row);
+            }
+        }
+        for e in &mut checked.events {
+            if let Some(Fact::T3Run(row)) = agent_run_tracker::outcomes::fact(e) {
+                let mut scoped = row.clone();
+                [scoped.first, scoped.last] = p.task_interval;
+                *e = ExecutionFact::Outcome(Box::new(Fact::T3Run(scoped)))
+                    .event(&self.target.id, crate::now_ms());
+            }
+        }
+        checked
+            .verify(self.target, self.held, proof)
+            .map_err(|r| r.error(self.cli))?;
+        Ok(checked)
+    }
+}
+
+impl Checked {
+    fn verify(&mut self, target: &RunTarget, held: &str, proof: &str) -> Result<(), Reason> {
+        let mut checker = RunChecker::new(&target.id);
+        let mut known = HashMap::new();
+        let mut started = false;
+        let mut lifecycle = Vec::new();
+        for (i, line) in held.lines().filter(|s| !s.trim().is_empty()).enumerate() {
+            let e: EventEnvelope = serde_json::from_str(line).map_err(|_| Reason::Held)?;
+            checker.push(i + 1, &e);
+            if let EventPayload::TaskLinked { task_id } = &e.payload {
+                self.tasks.insert(task_id.clone());
+            }
+            match &e.payload {
+                EventPayload::RunStarted { harness_id, .. } if harness_id == T3_DESKTOP => {
+                    started = true;
+                    lifecycle.push(line);
+                }
+                EventPayload::ExecutionEvidence {
+                    fact: ExecutionFact::RootRuntimeDeclared(_),
+                }
+                | EventPayload::TaskLinked { .. }
+                | EventPayload::RunEnded { .. } => lifecycle.push(line),
+                _ => (),
+            }
+            known.insert(e.ingest_event_id.clone(), e);
+        }
+        if !started {
+            return Err(Reason::Harness);
+        }
+        let mut proposed = HashMap::new();
+        for e in &mut self.events {
+            if let Some(old) = known.get(&e.ingest_event_id) {
+                e.recorded_at_ms = old.recorded_at_ms;
+                if !e.same_record(old) {
+                    return Err(Reason::Changed);
+                }
+            } else if let Some(old) = proposed.insert(&e.ingest_event_id, &*e) {
+                if !matches!(e.payload, EventPayload::ExecutionEvidence { .. })
+                    || e.payload != old.payload
+                {
+                    return Err(Reason::Changed);
+                }
+            } else {
+                checker.push(0, e);
+            }
+            check_record(e)?;
+            crate::check_public_redaction(e).map_err(|_| Reason::Redaction)?;
+        }
+        check_run(checker)?;
+        let payloads: Vec<_> = self.events.iter().map(|e| &e.payload).collect();
+        let key = serde_json::to_vec(&(
+            "art-t3-timeline-v1",
+            &target.repo,
+            &target.month,
+            &target.id,
+            lifecycle,
+            crate::content_digest(proof),
+            &self.bindings,
+            payloads,
+        ))
+        .map_err(|_| Reason::Projection)?;
+        self.selection = format!("sel_{}", crate::bytes_digest(&key));
+        Ok(())
+    }
+}
+
+impl Input {
+    pub(crate) fn execute(
+        self,
+        cli: &GlobalOpts,
+        cwd: &Path,
+        cfg: &UserConfig,
+    ) -> Result<(), CliError> {
+        if cli.repo.is_none() || cli.data_repo.is_none() {
+            return Err(Reason::Context.error(cli));
+        }
+        let mut seen = HashSet::new();
+        if self.run.is_empty()
+            || (self.year_month.len() > 1 && self.year_month.len() != self.run.len())
+            || self.run.iter().any(|r| !seen.insert(r))
+        {
+            return Err(Reason::Segment.error(cli));
+        }
+        let targets: Vec<_> = self
+            .run
+            .iter()
+            .enumerate()
+            .map(|(i, id)| {
+                let month = self
+                    .year_month
+                    .get(i)
+                    .or_else(|| self.year_month.first())
+                    .cloned();
+                resolve_run_target(cwd, cfg, cli, Some(id.clone()), month)
+            })
+            .collect::<Result<_, _>>()?;
+        let stdin = self.evidence_file == Path::new("-");
+        let proof = if stdin {
+            let mut s = String::new();
+            std::io::stdin()
+                .take(8_388_609)
+                .read_to_string(&mut s)
+                .map_err(|_| Reason::Format.error(cli))?;
+            if s.len() > 8_388_608 {
+                return Err(Reason::Format.error(cli));
+            }
+            s
+        } else {
+            read(&self.evidence_file, cli)?
+        };
+        let plan: Plan = serde_json::from_str(&proof).map_err(|_| Reason::Format.error(cli))?;
+        let segments = plan
+            .partition(&targets, self.file.len())
+            .map_err(|r| r.error(cli))?;
+        let collect = |i: usize, held: &str| {
+            Reader {
+                cli,
+                held,
+                target: &targets[i],
+                plan: &segments[i],
+            }
+            .collect(&self.file, &proof)
+        };
+        let mut choices = vec![];
+        let mut turns = vec![];
+        let mut tasks = None;
+        let mut claims = HashMap::new();
+        for (i, target) in targets.iter().enumerate() {
+            let checked = collect(i, &target.contents()?)?;
+            if checked.tasks.is_empty()
+                || tasks.get_or_insert_with(|| checked.tasks.clone()) != &checked.tasks
+            {
+                return Err(Reason::Task.error(cli));
+            }
+            execution::check_other_claims(&target.root, &target.id, checked.events.iter())
+                .map_err(|e| Reason::claim(e).error(cli))?;
+            for claim in checked
+                .events
+                .iter()
+                .flat_map(agent_run_tracker::identity::claims)
+            {
+                if claims.insert(claim.key(), i).is_some_and(|prev| prev != i) {
+                    return Err(Reason::Claim.error(cli));
+                }
+            }
+            choices.push(checked.selection);
+            for mut turn in checked.turns {
+                turn["run_id"] = json!(target.id);
+                turns.push(turn);
+            }
+        }
+        let selection = format!(
+            "sel_{}",
+            crate::bytes_digest(
+                &serde_json::to_vec(&choices).map_err(|_| Reason::Projection.error(cli))?
+            )
+        );
+        let mut result = json!({"ok":true,"run_id":targets[0].id,"turns":turns,
+            "dry_run":self.expect_selection.is_none(),"selection":selection});
+        if let Some(expected) = self.expect_selection {
+            if selection != expected {
+                return Err(stale(cli));
+            }
+            let common = agent_run_tracker::config::current_git_dir(cwd)
+                .ok()
+                .and_then(|d| crate::common_git_dir(&d).ok());
+            let mut written = 0;
+            let mut duplicates = 0;
+            // Every segment has passed read-only validation. Each file now
+            // gets its own normal transaction, rechecked against its preview.
+            for (i, target) in targets.iter().enumerate() {
+                let stats = target
+                    .append_with(
+                        |txn| {
+                            if !crate::run_has_ended(txn.contents())
+                                && let Some(dir) = &common
+                                && crate::deferred::exists(dir, &target.id)
+                                    .map_err(CliError::Validation)?
+                            {
+                                return Err(Reason::Deferred.error(cli));
+                            }
+                            if !stdin && read(&self.evidence_file, cli)? != proof {
+                                return Err(stale(cli));
+                            }
+                            let locked = collect(i, txn.contents())?;
+                            if locked.selection != choices[i] {
+                                return Err(stale(cli));
+                            }
+                            for (range, diag) in &locked.codex {
+                                if let Some(anchor) = &diag.source_anchor {
+                                    let others = txn.records_with_anchor(
+                                        agent_run_tracker::identity::CODEX_DESKTOP,
+                                        anchor,
+                                    )?;
+                                    for other in others {
+                                        diag.check_other_desktop_usage(&range.desktop(), &other)
+                                            .map_err(|_| Reason::Overlap.error(cli))?;
+                                    }
+                                }
+                            }
+                            Ok(Cow::Owned(locked.events))
+                        },
+                        || Ok(()),
+                        || {},
+                    )
+                    .map_err(|e| diagnostic::write_error(e, cli))?;
+                written += stats.written;
+                duplicates += stats.skipped_duplicates;
+            }
+            result["events_written"] = json!(written);
+            result["events_skipped_duplicate"] = json!(duplicates);
+        }
+        if cli.json {
+            println!("{result}");
+        } else if !cli.quiet {
+            cli.lang.field("host-observation", 18, &result["turns"]);
+            cli.lang.field("selection", 18, &result["selection"]);
+            if let Some(written) = result["events_written"].as_u64() {
+                cli.lang.field("host-written", 18, written);
+            }
+        }
+        Ok(())
+    }
+}

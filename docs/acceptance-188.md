@@ -34,8 +34,8 @@ assertions share a fixture. The 33 rows count scenarios, not test functions.
 
 ## Verification record
 
-The 2026-12-27 Windows workspace run passed 1,171 tests with no failures,
-including 543 CLI workflow tests. The 106 hosted cases are part of that
+The 2026-12-27 Windows workspace run passed 1,189 tests with no failures,
+including 552 CLI workflow tests. The 115 hosted cases are part of that
 total and also passed in release mode. Both opt-in timing comparisons
 passed separately in release mode. Formatting, Clippy and Rustdoc with
 warnings denied, the release note tests and generation of the Unreleased
@@ -163,13 +163,51 @@ one turn connects a later wait to an earlier yield. A wait returning
 a live cell is a separate observation. No nested command status or
 script output body was used to establish the outer result.
 
+### Engine switches on one task
+
+The `hosted::timeline` tests use explicit synthetic T3 launches and
+native files. Codex, Claude Code, Antigravity and a second Codex
+session use four ART Runs. Each session starts its own native positions.
+The task observes 1,200 input and 350 output tokens. Its three runtime
+groups and four root agents each conserve 1,550 tokens. A continuing
+Codex session can change model in one Run. Switching provider instances
+requires another target.
+
+The tests omit an intermediate launch, omit its file, truncate the
+metadata window and provide later observations. A missing turn blocks
+a total even between separate imports. Replay, opposite import orders,
+direct Claude overlap, stale selections and the privacy of the ledger
+are checked after rebuilding the projection. A whole-task preview checks
+all targets before writes. Interrupted writes recover per Run.
+
+A separate read-only preview followed a real switch from Codex to
+Claude Code and back. It assigned the three consecutive segments to
+distinct synthetic Run targets. Input and output amounts for each
+segment agreed with independent sums of native usage. The preview
+left the target files unchanged. The observed Claude messages establish
+a lower bound without proving complete coverage.
+
+- **Claude Code.** T3's [streaming block identity](https://github.com/pingdotgg/t3code/blob/v0.1.18/apps/server/src/orchestration-v2/Adapters/ClaudeAdapter.ts#L13885-L13904)
+  and [tool identifiers](https://github.com/pingdotgg/t3code/blob/v0.1.18/apps/server/src/orchestration-v2/Adapters/ClaudeAdapter.ts#L14873-L14908)
+  pass through the [item ID allocator](https://github.com/pingdotgg/t3code/blob/v0.1.18/packages/provider-core/src/server/IdAllocator.ts#L203-L206).
+  The reader folds repeated blocks by message ID, consistent with the
+  [SDK usage guidance](https://code.claude.com/docs/en/agent-sdk/cost-tracking).
+  An authorized read-only preview on Claude Code 2.1.358 matched the
+  independent native input and output sums both per turn and in one
+  batch. The isolated data directory stayed unchanged.
+- **Antigravity.** The [ACP adapter](https://github.com/pingdotgg/t3code/blob/v0.1.18/packages/provider-acp/src/server/adapter.ts#L6773-L6818)
+  scopes tool activity to a provider session. The tests accept only a
+  unique matching planner call or an independent position and timestamp
+  witness in the same session. A live ACP session reference was visible
+  but no corresponding authorized native transcript could be identified.
+  End-to-end Antigravity import was verified with synthetic files only.
+- **Coverage.** The [T3 Run view](https://github.com/pingdotgg/t3code/blob/v0.1.18/packages/contracts/src/orchestratorMcp.ts#L629-L672)
+  lists at most 50 recent Runs. Older activity pages cannot recover all
+  missing Run metadata. Neither model/day totals nor context occupancy
+  can assign usage to a skipped launch.
+
 ### Other reader limits
 
-- **Claude Code.** The [T3 Claude adapter](https://github.com/pingdotgg/t3code/blob/v0.1.18/apps/server/src/orchestration-v2/Adapters/ClaudeAdapter.ts#L17159-L17175)
-  handles model usage. ART's `runtime_discovery_and_host_capabilities`
-  checks that `anthropic/claude-code` is unregistered as a runtime here.
-  A host-only Run can start and end with a gap. Direct transcript import
-  into that Run returned `unverified_host_selection` before reading a file.
 - **Codex process metering.** `a23_known_codex_work` keeps all 400 tokens
   unassigned by model even after attaching a verified rollout and binding
   the root agent. Both estimates are null. A model receipt is rejected
@@ -269,7 +307,8 @@ earlier snapshot independently.
    `art --json ingest capabilities --harness t3tools/t3code/desktop`.
    The installed 0.11.0 returned an unknown lookup and exit 2 for
    capabilities. The checkout advertises guarded Codex versions 1, 3 and 4
-   and Antigravity versions 1 and 2. Neither offers automatic location.
+   and Antigravity versions 1 and 2. All three engines, including Claude
+   Code, advertise the version 5 timeline. None offers automatic location.
 2. In an isolated data repository, use the released CLI to record a
    synthetic Codex exec with 300 input and 100 output. Commit that data
    as the local baseline. Rebuild with the checkout and compare the old

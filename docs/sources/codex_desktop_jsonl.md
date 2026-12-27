@@ -85,7 +85,10 @@ can identify the root turn in a numbered 0.180.0 log with `source=vscode`,
 `thread_source=user` and identical header session and thread IDs.
 Match `assistant_message` to `AgentMessage`, `command_execution` to
 `CommandExecution` or `dynamic_tool` to `McpToolCall` by exact native ID.
-A host completion alone supplies no token amounts. Require a contiguous
+The [T3 timeline](../cli-design.md#collect-a-t3-task-across-engines)
+applies the same checks independently to each Codex launch. It can
+reuse the same native file across separate ART Runs on either side
+of an engine switch. A host completion alone supplies no token amounts. Require a contiguous
 window, a matching root turn and unique response identities. Import
 only native request deltas. A compaction's `latest_token_usage_record`
 can refer to an earlier request. Never count it as a new response.

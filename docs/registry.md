@@ -31,6 +31,7 @@ price reaches a consumer through the next ART release that the consumer adopts.
 | `art run start --harness`, `art run restore --harness` | Declared | Rejected before any write unless the harness registry holds the exact ID. |
 | `harness_id` of a Run's `run_started` record | Declared at `run start` | `art validate` fails a Run that names an unregistered harness (`unregistered_harness`). |
 | `art run start --runtime` and `root_runtime_declared` | Declared for the root agent | Both start and validation require an exact runtime ID. |
+| `t3_run` | A launch in an explicit T3 task interval | Each measured launch must agree with its Run's root engine and provider instance. Leave missing measurements unknown. |
 | `hosted_member` | An independent launch or T3 activity item matched to a native request | The declared engine must match the selected reader and the native key. Only root work is constrained by the root declaration. |
 | `codex_meter` | A verified direct `openai/codex/cli` process running `openai/codex` 0.179.0 | Both native formats can describe one process. Its primary source establishes neither a different entry surface nor a provider model. |
 | `codex_sampling` | Configuration and client selection on a bound Codex 0.179.0 request | Resolve each layer independently. A missing selection stays unknown even if the adapter found a turn model. |
@@ -167,8 +168,8 @@ prove which session, model or tool was actually used.
 An execution engine uses `publisher/product`, with the same slug, hint,
 display name and dated HTTPS source rules as a harness. Check its own
 registry. A model vendor, a file format or a harness ID alone gives no
-evidence of which runtime executed a request. The first entries are
-`openai/codex` and `google/antigravity`. Adding a source combination requires
+evidence of which runtime executed a request. The registered engines are
+`anthropic/claude-code`, `google/antigravity` and `openai/codex`. Adding a source combination requires
 a separate reader and capability check.
 
 For T3 Code Desktop use `t3tools/t3code/desktop` only after verifying the
@@ -178,7 +179,9 @@ existing meaning and spelling.
 
 Check the reader separately with `ingest capabilities`. For this surface
 `guarded_import.launch_versions` advertises versions 1, 3 and 4 for Codex
-and versions 1 and 2 for Antigravity. The numbers describe private
+and versions 1 and 2 for Antigravity. Check `timeline.schema_version`
+for version 5 across all three engines. Claude Code uses `ingest t3`
+exclusively on this host. The numbers describe private
 launch formats. They are independent of the registry and public event
 schema versions. For mixed Codex ranges check for
 `guarded_import.native_tools = "scoped_attempts"` in addition to the

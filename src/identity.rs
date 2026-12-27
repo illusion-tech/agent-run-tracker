@@ -1040,6 +1040,14 @@ pub fn claims(event: &EventEnvelope) -> Vec<Claim> {
         && provenance.metric_mode == MetricMode::Delta
         && let Some(message) = upstream_message(event)
     {
+        // T3 stores digest-only Claude message keys. Reserve the same key on a
+        // direct transcript import too, in either arrival order.
+        if provenance.source == CLAUDE_TRANSCRIPT && PublicAnchor::parse(&message).is_err() {
+            out.push(Claim::Message {
+                source: CLAUDE_TRANSCRIPT.into(),
+                message: crate::execution::claude_message(&message).to_string(),
+            });
+        }
         out.push(Claim::Message {
             source: provenance.source.clone(),
             message,

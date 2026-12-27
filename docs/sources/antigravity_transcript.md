@@ -41,6 +41,14 @@ with explicit terminal status. For pending work and tool groups,
 use [launch version 2](#guarded-planner-outcomes) when available.
 Keep the group intact during preview and import.
 
+For a [T3 timeline](../cli-design.md#collect-a-t3-task-across-engines),
+keep the original layout so the reader can verify the ACP session.
+A provider-scoped tool ID must occur in exactly one planner slot in the
+whole transcript. Distinct calls on the same step select it once.
+When IDs differ, use a separately witnessed list of planner steps with
+native creation times or leave the launch unmeasured. Do not derive a
+step from an ACP turn, tool name, neighboring result or time window.
+
 ## Identity
 
 The source anchor is the conversation ID, taken from the

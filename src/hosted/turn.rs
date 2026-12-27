@@ -17,10 +17,24 @@ use std::collections::HashSet;
 pub(super) fn observed(records: &[EventEnvelope]) -> Result<NormalizedUsage, Reason> {
     let mut sum: usage::Fields = [None; usage::FIELDS];
     for e in records {
-        let EventPayload::RequestCompleted { usage, .. } = &e.payload else {
+        if matches!(e.payload, EventPayload::ExecutionEvidence { .. }) {
+            continue;
+        }
+        let EventPayload::RequestCompleted {
+            usage,
+            observed_usage,
+            provenance,
+            ..
+        } = &e.payload
+        else {
             return Err(Reason::Native);
         };
-        let (amount, _) = Bounds::disclosed(usage).close(Semantics::ANY);
+        let semantics = Semantics::of(&provenance.source);
+        let mut amount = Bounds::disclosed(usage);
+        if let Some(lower) = observed_usage {
+            amount = amount.at_least(&Bounds::disclosed(lower));
+        }
+        let (amount, _) = amount.close(semantics);
         for (field, n) in sum.iter_mut().zip(amount.lower) {
             if let Some(v) = n {
                 *field = Some(
@@ -54,7 +68,7 @@ pub(super) struct Activity {
     run_id: String,
     thread: Thread,
     run: Run,
-    item: Item,
+    item: super::timeline::Item,
 }
 
 #[derive(Deserialize)]
@@ -71,16 +85,6 @@ struct Run {
     ordinal: u64,
     provider_instance_id: String,
     status: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Item {
-    run_id: String,
-    item_id: String,
-    #[serde(rename = "type")]
-    kind: String,
-    visibility: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -138,7 +142,11 @@ enum Record {
 }
 
 impl Activity {
-    fn anchor(&self) -> Result<(&str, &str), Reason> {
+    pub(super) fn ordinal(&self) -> u64 {
+        self.run.ordinal
+    }
+
+    pub(super) fn anchor(&self) -> Result<(&str, &str), Reason> {
         let host = &self.thread.thread_id;
         let run = &self.run;
         if self.schema_version != 4

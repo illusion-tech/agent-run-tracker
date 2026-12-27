@@ -5,6 +5,7 @@ pub(super) use diagnostic::Reason;
 use diagnostic::{check_record, check_run};
 pub(super) mod meter;
 mod supplement;
+pub(super) mod timeline;
 mod turn;
 use agent_run_tracker::adapters::antigravity::results as planner;
 
@@ -744,6 +745,21 @@ impl Guard {
         diagnostics: Option<&codex::Diagnostics>,
         cli: &GlobalOpts,
     ) -> Result<Batch, CliError> {
+        let (batch, checker) = self.collect(target, held, log, records, diagnostics, cli)?;
+        check_run(checker).map_err(|r| r.error(cli))?;
+        Ok(batch)
+    }
+
+    // A timeline validates all engines together once their launches are known.
+    fn collect(
+        &self,
+        target: &RunTarget,
+        held: &str,
+        log: &SourceLog<'_>,
+        records: &mut Vec<EventEnvelope>,
+        diagnostics: Option<&codex::Diagnostics>,
+        cli: &GlobalOpts,
+    ) -> Result<(Batch, RunChecker), CliError> {
         let l = &self.launch;
         if diagnostics.is_some_and(|d| d.source != Some(CODEX_DESKTOP)) {
             return Err(Reason::Native.error(cli));
@@ -879,6 +895,14 @@ impl Guard {
                 compactions: t.compactions.clone(),
             };
             facts.push(ExecutionFact::Outcome(Box::new(fact)).event(&target.id, now));
+            facts.push(timeline::launch_event(
+                &target.id,
+                &l.host_thread_id,
+                activity.ordinal(),
+                Some((execution::CODEX, &l.instance_id)),
+                &facts,
+                now,
+            ));
         }
         if let Some(tools) = tools {
             facts.extend(
@@ -905,7 +929,6 @@ impl Guard {
                 checker.push(0, event);
             }
         }
-        check_run(checker).map_err(|r| r.error(cli))?;
         let payloads: Vec<_> = facts.iter().map(|f| &f.payload).collect();
         let bytes = serde_json::to_vec(&(
             "art-t3-selection-v1",
@@ -919,7 +942,7 @@ impl Guard {
             &payloads,
         ))
         .expect("serializable selection");
-        Ok(Batch {
+        Ok((Batch {
             selection: format!("sel_{}", crate::bytes_digest(&bytes)),
             members: records.len(),
             observed_usage: self.activity.as_ref().map(|_|turn::observed(records)).transpose().map_err(|r| r.error(cli))?,
@@ -941,7 +964,7 @@ impl Guard {
             }),
             choices,
             facts,
-        })
+        }, checker))
     }
 }
 

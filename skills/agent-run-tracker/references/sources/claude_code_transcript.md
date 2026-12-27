@@ -4,6 +4,11 @@
 time. A session can have several files, each previewed and imported on its own.
 Files written by an engine older than 2.1.335 are refused.
 
+For T3 Code Desktop use [the T3 task procedure](../ingestion.md#collect-a-t3-task-across-engines)
+on the main file. Include tool and thinking items, even if a response
+has no visible text. Check the selected message counts and token fields.
+The direct commands below cannot assign a transcript to a T3 Run.
+
 ## Find the files
 
 The files are in a project directory under `$CLAUDE_CONFIG_DIR/projects`, or

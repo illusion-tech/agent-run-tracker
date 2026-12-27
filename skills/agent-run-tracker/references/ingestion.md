@@ -55,6 +55,105 @@ pass `--year-month`. Get permission to read the full file including the
 prefix and any later records used to correlate results. T3 enables no
 automatic directory search.
 
+### Collect a T3 task across engines
+
+Check for `timeline.schema_version = 5` in the T3 capabilities. Use the
+normal ART lifecycle on the same verified work item. Keep the Run when
+only the model changes in the same session. When the root engine or
+provider instance changes, end the preceding Run and use a new one.
+Returning to Codex after Claude Code is another segment. Preserve the
+earlier Run IDs and their months. Only use this procedure for one
+continuous task interval on the root thread. Handle delegated work with
+its own launch evidence.
+
+1. From a fresh `t3_thread_read` obtain `thread.threadId`, `thread.runCount`,
+   `thread.activeRunId` and `recentRuns`. Set `view: "activity"`,
+   `runLimit: 50`, `limit: 100` and `maxCharsPerItem: 1`. Read older
+   activity pages using `beforePosition: earlierPosition` as needed.
+   Keep only local IDs, types and associations in memory. Never write
+   the host response. Paging activity does not extend the recent Run
+   list. Collect incrementally before earlier metadata falls out of it.
+2. Confirm the first and last T3 ordinals for this work item. Include
+   unmeasured turns. Check actual engine switches in ascending ordinal
+   order. Do not assign a neighboring task to this one to fill a gap.
+   Obtain a separate ART Run ID for each consecutive provider segment.
+   Use a verified driver for named instances. Do not infer it from
+   `model` or from the current thread settings.
+3. Supply only authorized native files. Build a local `Map` named
+   `bindings`, keyed by T3 ordinal. Each value can contain `fileIndex`
+   (zero-based position among the repeated `--file` arguments) and the
+   verified `driverKind` if needed. For Codex also set `itemId` to one
+   matching completed item as described below. For Claude Code pass
+   the main transcript, including messages with only tool or thinking
+   blocks. For Antigravity use the native conversation's transcript
+   with matching planner tool IDs. If separately witnessed, supply
+   `steps` with exact native `position` and `created_at_ms` pairs.
+   A session ID alone proves no planner step. Withhold `fileIndex` if a
+   source cannot be verified. Never copy amounts from T3 usage totals.
+4. Use the latest header as `view` and include that page in `pages`.
+   This example returns only the private input for the CLI. Do not print
+   the returned string. Use it as stdin for both preview and write.
+
+```js
+function taskProof(view, pages, artRun, first, last, bindings) {
+  const { threadId, activeRunId, runCount } = view.thread
+  if (!threadId || !Number.isSafeInteger(runCount) || last > runCount ||
+      pages.some(p => p.thread.threadId !== threadId)) throw Error("Check thread")
+  const items = [], recentRuns = []
+  const all = new Map()
+  for (const page of pages) {
+    for (const row of page.items) {
+      if (!row.runId || (row.visibility && row.visibility !== "local")) continue
+      const { runId, type, itemId } = row
+      if (!itemId?.startsWith("turn-item:provider:")) continue
+      const old = all.get(itemId)
+      if (old && (old.type !== type || old.runId !== runId)) throw Error("Conflicting item")
+      all.set(itemId, { runId, type, itemId })
+    }
+  }
+  for (const r of view.recentRuns) {
+    const { runId, ordinal, status, providerInstanceId } = r
+    if (ordinal < first || ordinal > last) continue
+    const { driverKind, fileIndex, itemId, steps } = bindings.get(ordinal) ?? {}
+    const driver = driverKind ?? providerInstanceId
+    recentRuns.push({ runId, ordinal, status, providerInstanceId, driverKind, fileIndex, steps })
+    if (fileIndex === undefined) continue
+    const rows = [...all.values()].filter(i => i.runId === runId &&
+      i.itemId.startsWith("turn-item:provider:" + driver + ":native-item:"))
+    if (driver === "codex") {
+      const selected = rows.find(i => i.itemId === itemId)
+      if (!selected) throw Error("Check the completed Codex item")
+      items.push(selected)
+    } else {
+      items.push(...rows)
+    }
+  }
+  return JSON.stringify({
+    schema_version: 5, run_id: artRun, thread: { threadId, activeRunId, runCount },
+    fromOrdinal: first, toOrdinal: last, recentRuns, items
+  })
+}
+```
+
+For example, for Codex, Claude Code and a return to Codex, pass three
+ART Runs in order. If the Codex turns use one native file, both can
+reference its index. Check the requested scope and the ordered `turns`
+array before appending. With `--json`, handle the preview privately.
+
+```sh
+art --json --repo "$repo" --data-repo "$data" ingest t3 \
+  --run "$cx" --run "$cc" --run "$resumed" \
+  --file "$session" --file "$transcript" --evidence-file -
+```
+
+Repeat with identical input and `--expect-selection "$selection"`.
+Use `--year-month` once for a common month or once per Run, in order.
+All segments are checked before writing. A commit is atomic for one
+Run. Re-preview and replay the full interval after an interruption.
+Report `missing_t3_turn`, `partial_t3_turn`, any remaining tail and
+observed usage. A matched subset is a lower bound. If this capability
+is absent, preserve the gaps and report the installed version.
+
 ### Collect a T3 Codex turn
 
 For a T3 Code Desktop task with root runtime `openai/codex`, first

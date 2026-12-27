@@ -9,7 +9,16 @@ use crate::identity::{
 };
 use crate::schema::{EventEnvelope, EventPayload, ExecutionFact, MetricMode, MetricScope};
 
+mod timeline;
+pub use timeline::T3Run;
+
+pub const CLAUDE: &str = "anthropic/claude-code";
 pub const CODEX: &str = "openai/codex";
+
+/// Keep native Claude message identifiers off the public T3 ledger.
+pub fn claude_message(id: &str) -> PublicAnchor {
+    PublicAnchor::derive("art-claude-message-v1", id)
+}
 pub const ANTIGRAVITY_RUNTIME: &str = "google/antigravity";
 
 pub(crate) const MEMBER_KEYS: &[&str] = &[
@@ -129,6 +138,14 @@ impl HostedMember {
                         && self.cli_thread.is_some()
                         && self.response.is_some()
                 }
+                RecordKey::ClaudeTranscript(crate::identity::TranscriptRecord::Message(id)) => {
+                    self.runtime_id == CLAUDE
+                        && PublicAnchor::parse(&id).is_ok()
+                        && self.agent_ref == "root"
+                        && self.history.is_none()
+                        && self.cli_thread.is_none()
+                        && self.response.is_none()
+                }
                 RecordKey::Antigravity {
                     part: AntigravityPart::Request,
                     anchor,
@@ -151,6 +168,11 @@ impl HostedMember {
         };
         let native = match provenance.source.as_str() {
             CODEX_DESKTOP => provenance.scope == MetricScope::Request && self.runtime_id == CODEX,
+            crate::identity::CLAUDE_TRANSCRIPT => {
+                provenance.scope == MetricScope::RunSelf
+                    && self.runtime_id == CLAUDE
+                    && record.source_anchor() == Some(self.session.as_str())
+            }
             ANTIGRAVITY => {
                 provenance.scope == MetricScope::RunSelf && self.runtime_id == ANTIGRAVITY_RUNTIME
             }
@@ -249,7 +271,8 @@ pub(crate) fn check_run(
     if !t3 {
         return Err("host_mismatch");
     }
-    let mut root = None;
+    let timeline = timeline::validate(records)?;
+    let mut root = timeline.thread;
     let mut declaration = None;
     let mut targets = HashSet::new();
     let mut agents = HashMap::new();
@@ -279,6 +302,10 @@ pub(crate) fn check_run(
             return Err("invalid_hosted_member");
         }
         let anchor = target.source_anchor().ok_or("missing_hosted_anchor")?;
+        let observed = timeline.assigned.contains(&m.subject());
+        if m.runtime_id == CLAUDE && !observed {
+            return Err("invalid_t3_timeline");
+        }
         if let Some(h) = &m.history {
             let origin = (&h.predecessor, &h.boundary, h.first, anchor, &m.instance);
             if branches
@@ -335,6 +362,14 @@ pub(crate) fn check_run(
         {
             return Err("duplicate_hosted_response");
         }
+    }
+    if let Some((runtime, instance)) = timeline.provider
+        && (declaration.is_some_and(|expected| expected != runtime)
+            || agents
+                .get("root")
+                .is_some_and(|m| m.0 != runtime || m.1 != instance))
+    {
+        return Err("root_runtime_mismatch");
     }
     if let (Some(expected), Some(actual)) = (declaration, agents.get("root"))
         && expected != actual.0

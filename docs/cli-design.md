@@ -508,7 +508,7 @@ bypass a check.
 | [Setup and validation](#top-level-setup--validation) | `init`, `new-id`, `validate`, `version` |
 | [`registry`](#registry) | `lookup`, `check`, `pricelist` |
 | [`run`](#run-lifecycle-art-run) | `start`, `status`, `link-task`, `link-commit`, `end`, `defer`, `finalize`, `deferred`, `clear-ended`, `restore`, `list` |
-| [`ingest`](#log-ingestion-art-ingest) | `capabilities`, `locate`, `inspect`, `evidence`, `codex`, `claude-code`, `claude-code-otel`, `claude-code-events`, `antigravity`, `mcode`, `zcode`, `opencode`, `copilot-otel`, `copilot-session` |
+| [`ingest`](#log-ingestion-art-ingest) | `capabilities`, `locate`, `inspect`, `evidence`, `t3`, `codex`, `claude-code`, `claude-code-otel`, `claude-code-events`, `antigravity`, `mcode`, `zcode`, `opencode`, `copilot-otel`, `copilot-session` |
 | [`copilot`](#copilot-sources) | `watch`, `install-hooks` |
 | [`sync`](#synchronization-art-sync) | `pr`, `task`, `links`, `rebuild` |
 | [`report`](#reporting--diagnostics-art-report) | `task`, `runs`, `links`, `breakdown`, `compare`, `summary`, `doctor` |
@@ -1195,8 +1195,9 @@ Run fails with `unverified_host_selection`. To bind native requests, see
 T3 accepts the Codex App Server session format and the Antigravity
 transcript. An `exec --json` stream belongs to the direct Codex CLI path.
 The T3 harness alone can record a Run even when the runtime is unknown.
-This release has no T3 binding for Claude Code. Its direct transcript
-adapter cannot assign requests to a T3 Run.
+Use [the T3 timeline](#collect-a-t3-task-across-engines) for Claude Code
+or a switch of root engine. A direct transcript import cannot assign
+requests to a T3 Run.
 
 **Codex.** Both Codex sources report the `source` they identified. A nonempty
 log that is unrecognized or mixed exits with code `2`. A recognized log with no
@@ -1454,6 +1455,96 @@ references agree. It relies on the caller for the authenticity of the
 host observation. Never derive a delegation from the log, model name,
 file path or parent ID alone. Without independent evidence use the
 ordinary preview and leave the measurements unassigned.
+
+#### Collect a T3 task across engines
+
+Use `ingest capabilities --harness t3tools/t3code/desktop` and check
+`timeline.schema_version = 5`. Start or identify one ART Run for each
+consecutive stretch of the same engine and provider instance. A switch
+back to an earlier engine starts another Run. Keep the same verified
+work items on all targets. A model change in a continuing native session
+can stay on the same Run. Handle delegations separately.
+
+```sh
+art --json --repo "$repo" --data-repo "$data" ingest t3 \
+  --run "$first" --run "$second" --run "$third" \
+  --file "$codex" --file "$claude" --file "$planner" --evidence-file -
+```
+
+Provide the private projection on stdin or by explicit path. This synthetic
+example uses three consecutive T3 Runs. `run_id` names the first ART Run.
+The T3 thread and launch identifiers are independent of ART Run IDs.
+
+```json
+{
+  "schema_version": 5,
+  "run_id": "<first-art-run>",
+  "thread": {"threadId": "demo", "activeRunId": null, "runCount": 3},
+  "fromOrdinal": 1,
+  "toOrdinal": 3,
+  "recentRuns": [
+    {"ordinal": 1, "runId": "run:thread:demo:ordinal:1", "status": "completed", "providerInstanceId": "codex", "fileIndex": 0},
+    {"ordinal": 2, "runId": "run:thread:demo:ordinal:2", "status": "completed", "providerInstanceId": "claudeAgent", "fileIndex": 1},
+    {"ordinal": 3, "runId": "run:thread:demo:ordinal:3", "status": "completed", "providerInstanceId": "antigravity", "fileIndex": 2}
+  ],
+  "items": [
+    {"runId": "run:thread:demo:ordinal:1", "type": "assistant_message", "itemId": "turn-item:provider:codex:native-item:msg_example0000000001"},
+    {"runId": "run:thread:demo:ordinal:2", "type": "assistant_message", "itemId": "turn-item:provider:claudeAgent:native-item:msg_example0000000002%3Atext%3A0"},
+    {"runId": "run:thread:demo:ordinal:3", "type": "dynamic_tool", "itemId": "turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3Aag-session%3Atool%3Acall_1"}
+  ]
+}
+```
+
+- **Task interval.** Choose a verified, inclusive range of at most 10,000
+  host ordinals for this work item. Use T3 metadata, never a model label or
+  positional guess. For a named provider instance, add its verified
+  `driverKind` to each launch. Keep every known launch in that interval.
+  Supply `--run` in chronological segment order. A single `--year-month`
+  applies to all targets, or repeat it once per target. The default is
+  the current UTC month. Supply only local items from the selected Runs.
+- **Files.** Reference repeatable `--file` arguments by zero-based
+  `fileIndex`. A file may serve several turns. No path is read from the
+  projection. Omit the index when the source or link is unavailable.
+  Unverified items, contradictory evidence or unmatched files must be
+  corrected before importing the selection.
+- **Codex.** Select one supported completed item per measured launch using
+  [the version 4 checks](#select-a-codex-turn-from-t3). The reader takes
+  the root turn or a fixed prefix of the current turn.
+- **Claude Code.** Supply a native main transcript. Match stream text or
+  thinking blocks by message ID, non-streaming messages by block UUID,
+  and tool items by the exact tool-use ID. Multiple blocks of the same
+  message count once. A child or an unsettled tail cannot supply the
+  parent's usage. A tool identifier links a request and proves no tool
+  outcome. Only a digest of the message ID is stored.
+- **Antigravity.** Use the native
+  `brain/<conversation>/.system_generated/logs/` transcript. The ACP
+  instance and session must agree with the evidence and canonical path.
+  Match each tool ID to one planner call. For a transcript without shared
+  tool IDs, a separately observed launch may supply an increasing
+  `steps` list such as `[{"position":3,"created_at_ms":1796351970000}]`
+  on the T3 Run. Verify every pair independently and supply a local
+  session item. An assistant segment or an ACP turn number alone cannot
+  identify a planner step.
+
+Review `turns` with the ART Run, ordinal, runtime, measured request
+count and observed token fields. A null amount is unknown. `turn` means
+the native Codex turn closed. Compactions or missing fields can still
+prevent exact accounting. `partial` includes running prefixes and matched
+Claude or Antigravity requests. `missing` has no selected requests.
+Inspect the individual files and re-run the same command with the same
+projection and `--expect-selection "$selection"` to write. The CLI
+previews every target first and rechecks each segment under its write
+lock. Each ART Run file commits separately. If interrupted, re-preview
+the full interval and replay it. Stored requests remain deduplicated.
+
+Use `report task` to see the task's observed lower bounds, `report runs
+"$task" --run "$run"` with `--json` to read `runs[].t3_turns`, and
+`report breakdown "$task" --by runtime` to compare engines. A missing
+ordinal or an unmeasured launch leaves `missing_t3_turn`. A later
+measurement can fill it. `partial_t3_turn` preserves uncertainty about
+unmatched requests. An isolated import has no knowledge of turns
+outside its declared interval. Record task boundaries explicitly, including
+any missing tail. See the [portable collection procedure](../skills/agent-run-tracker/references/ingestion.md#collect-a-t3-task-across-engines).
 
 #### Select a Codex turn from T3
 
@@ -1714,7 +1805,9 @@ error formats. Unreadable files still exit 1.
 | `evidence_session_mismatch`, `evidence_thread_mismatch` | Match the native session and thread separately. |
 | `evidence_range_mismatch`, `evidence_request_count_mismatch` | Verify inclusive bounds and the complete ordered request list for those bounds. |
 | `evidence_position_mismatch`, `evidence_response_mismatch` | Compare each ordinal or step and each response ID with the independent record. |
-| `unverified_t3_item` | Verify the T3 thread, Run, instance and unique completed item. Exclude inherited items. |
+| `unverified_t3_item` | Check the T3 thread, launch, provider instance and native item identities. Exclude inherited items. Supply one completed anchor per measured Codex turn. |
+| `t3_segment_mismatch` | Supply one distinct ART Run per consecutive engine and provider instance, in order. Check repeated year and month arguments. |
+| `invalid_t3_timeline` | Verify the interval, launch identity and owner of every referenced request. Do not reuse an ordinal for another launch or move a request to a different turn. |
 | `unverified_codex_turn`, `invalid_codex_turn` | Check the root turn, lifecycle, active prefix and previous assignments. Never reuse a host Run for a different turn. |
 | `unsupported_hosted_tools` | Check for missing or ambiguous native call IDs and unsupported tool kinds. Preserve the original range. |
 | `invalid_native_history`, `invalid_usage_revision` | Verify the history boundary or the predecessor of a usage correction. |

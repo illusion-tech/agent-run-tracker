@@ -1,6 +1,16 @@
 {
   "entries": [
     {
+      "id": "anthropic/claude-code",
+      "display_name": "Claude Code",
+      "sources": [
+        {
+          "url": "https://platform.claude.com/docs/en/agent-sdk/cost-tracking",
+          "checked_at": "2026-12-27"
+        }
+      ]
+    },
+    {
       "id": "google/antigravity",
       "display_name": "Antigravity",
       "sources": [
@@ -22,6 +32,12 @@
     }
   ],
   "hints": [
+    {
+      "input": "Claude Code",
+      "candidates": [
+        "anthropic/claude-code"
+      ]
+    },
     {
       "input": "Antigravity",
       "candidates": [

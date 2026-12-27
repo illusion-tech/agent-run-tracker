@@ -260,6 +260,11 @@ Preview the observed token counts, collect a running turn through a
 completed item and import the remainder once the turn ends. See
 [guarded T3 imports](docs/cli-design.md#guarded-t3-imports) for other
 launch records. Antigravity version 2 evidence also covers pending tools.
+When you [switch engines in T3](docs/cli-design.md#collect-a-t3-task-across-engines),
+use `ingest t3` to collect Codex, Claude Code and Antigravity segments
+under one task. Supply a separate ART Run for each provider segment.
+Missing turns keep the total unknown. The preview shows what each
+native file actually supplied. Collection is explicit.
 Compare the work with `report breakdown --by runtime` or `--by agent`.
 If an independent upstream inventory or an OpenAI response receipt is
 available, [preview the evidence](docs/cli-design.md#independent-request-evidence)
