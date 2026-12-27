@@ -448,7 +448,15 @@ fn code_mode_ignores_body_spoofs_unrelated_tools_and_wrong_cell_generations() {
         dry["binding"]["native_tools"],
         json!({"attempts":7,"confirmed":1,"pending":1,"unknown":5,"conflicts":0})
     );
-    log[0]["payload"]["cli_version"] = json!("0.181.0");
+    for version in ["0.180.1", "0.181.0"] {
+        log[0]["payload"]["cli_version"] = json!(version);
+        source(&w, &log);
+        let newer = success(read(&w, &id, &p, None, &[]));
+        assert_eq!(newer["requests"], dry["requests"]);
+        assert_eq!(newer["binding"]["sampling"], json!([]));
+        assert_eq!(newer["binding"]["native_tools"]["confirmed"], 0);
+    }
+    log[0]["payload"]["cli_version"] = json!("0.180.0-preview");
     source(&w, &log);
     reject(read(&w, &id, &p, None, &[]), "unsupported_evidence_version");
 }
@@ -595,4 +603,26 @@ fn interrupted_turn_preserves_verified_usage_and_never_claims_a_total() {
         assert!(report["total_tokens"].is_null());
         assert_eq!(report["member_work"]["assigned"]["observed_tokens"], 800);
     }
+}
+
+#[test]
+fn numbered_turn_distinguishes_client_sampling_and_serving_model() {
+    let (w, id) = started("turn-sampling");
+    let mut raw = rows();
+    raw[5] = json!({"ordinal":5,"type":"turn_context","payload":{"turn_id":TURN,"model":"gpt-6.2-astra"}});
+    source(&w, &raw);
+    let p = proof(&id, true);
+    let dry = success(read(&w, &id, &p, None, &[]));
+    assert_eq!(
+        dry["binding"]["sampling"][0]["configured"],
+        "openai/gpt-6.2-astra"
+    );
+    assert_eq!(dry["binding"]["sampling"][0]["requested"], "openai/gpt-5.4");
+    success(read(&w, &id, &p, dry["selection"].as_str(), &[]));
+    close(&w);
+    rebuild(&w);
+    let summary = &task(&w)["model_evidence"];
+    assert_eq!(summary["configured"]["openai/gpt-6.2-astra"]["tokens"], 400);
+    assert_eq!(summary["requested"]["openai/gpt-5.4"]["tokens"], 400);
+    assert_eq!(summary["provider_reported"]["unknown"]["tokens"], 400);
 }

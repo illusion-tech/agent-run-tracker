@@ -161,6 +161,17 @@ pub(super) fn session(raw: &str) -> Result<String, Reason> {
     Ok(h.id)
 }
 
+// Newer 0.x builds can supply the same numbered root records. This
+// grants no model, process, fork or Code Mode evidence by itself.
+fn numbered_version(v: &str) -> bool {
+    let mut fields = v.split('.');
+    let valid = |s: &str| s.parse::<u32>().ok().filter(|n| n.to_string() == s);
+    fields.next() == Some("0")
+        && fields.next().and_then(valid).is_some_and(|n| n >= 180)
+        && fields.next().and_then(valid).is_some()
+        && fields.next().is_none()
+}
+
 impl Activity {
     pub(super) fn ordinal(&self) -> u64 {
         self.run.ordinal
@@ -251,7 +262,7 @@ impl Activity {
             match row.kind.as_str() {
                 "session_meta" if header.is_none() && n == 0 => {
                     let h: Header = decode(&row)?;
-                    if h.cli_version != "0.180.0"
+                    if !numbered_version(&h.cli_version)
                         || h.source != "vscode"
                         || h.thread_source != "user"
                     {

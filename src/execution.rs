@@ -121,8 +121,9 @@ impl HostedMember {
                         (DesktopRecord::Position(_), None) => true,
                         (DesktopRecord::Response(key), Some(h)) => {
                             key == self.subject()
-                                && self.runtime_version.as_deref()
-                                    == Some(crate::observations::CODEX_SAMPLING_VERSION)
+                                && self.runtime_version.as_deref().is_some_and(|v| {
+                                    crate::observations::CODEX_HISTORY_VERSIONS.contains(&v)
+                                })
                                 && h.log != h.predecessor
                                 && h.first < h.ordinal
                         }

@@ -10,8 +10,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 pub mod planner;
 
-/// The client sampling field has been checked for this native generation.
-pub const CODEX_SAMPLING_VERSION: &str = "0.179.0";
+/// A verified client choice does not establish the serving model. Keep
+/// the sampling and history contracts separate from process metering.
+pub const CODEX_SAMPLING_VERSIONS: &[&str] = &["0.179.0", "0.180.0"];
+pub const CODEX_HISTORY_VERSIONS: &[&str] = &["0.179.0", "0.180.0"];
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Selection {
@@ -181,7 +183,10 @@ pub(crate) fn check_targets(
                     return Err("missing_hosted_member");
                 };
                 if member.runtime_id != CODEX
-                    || member.runtime_version.as_deref() != Some(CODEX_SAMPLING_VERSION)
+                    || !member
+                        .runtime_version
+                        .as_deref()
+                        .is_some_and(|v| CODEX_SAMPLING_VERSIONS.contains(&v))
                     || s.requested.as_ref().or(s.configured.as_ref()) != Some(raw_model_id)
                 {
                     return Err("invalid_sampling_source");
