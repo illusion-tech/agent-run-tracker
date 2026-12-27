@@ -36,6 +36,11 @@ are described on their GitHub Release pages.
   to each item separately from whole linked Runs. Count shared members
   once across a selection. Resolve delegated work or correct fixed members
   after a Run ends without changing native records or old links.
+- **AI work and results** (#188). Trace handoffs, deliveries, adoption and
+  independent reviews to specific members. Compare repair work and retries
+  by agent. Check how often a request matches a complete planned strategy.
+  Separate provider estimates from hypothetical costs. A verified Gemini
+  response can identify the model for a single Antigravity planner step.
 
 ### Upgrading
 
@@ -44,8 +49,10 @@ are described on their GitHub Release pages.
   projection with `art sync rebuild`. Existing Run files and links stay as
   written. Older Runs have no declared root runtime. Historical default
   statuses do not count as confirmation in the new outcome report.
-  Refresh the projection to layout 34. Review whole-file publication of
-  member changes with `publish --dry-run` and confirm with `--expect-scope`.
+  Refresh the projection to layout 35. For member changes and work results,
+  review the files and dependencies with `publish --dry-run` and confirm
+  with `--expect-scope`. Keep the original cohort and acceptance snapshot.
+  Compare the new member totals separately from historical Run labels.
   The claim catalog refreshes to version 13. Validation and rebuild
   reject attempts assigned to another Run's logical tool call.
 - T3 request counts now require independent coverage. Cost estimates and
@@ -53,8 +60,8 @@ are described on their GitHub Release pages.
   An unconfirmed model can therefore leave a cost unknown. Direct imports
   retain their existing interpretation unless explicitly using the new
   [process meter](docs/cli-design.md#verified-codex-process-metering).
-  It requires compatible readers and validators and a fresh layout 33
-  projection. Overlapping unscoped measurements are refused.
+  It requires compatible readers and validators and a fresh projection.
+  Overlapping unscoped measurements are refused.
 - Codex logs with both session and thread metadata now check each identity
   separately. Contradictions, a self-parent and late re-keying are rejected.
   An overlapping CLI meter blocks T3 Codex attribution in either order.

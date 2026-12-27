@@ -244,6 +244,17 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
                     .errors
                     .push(format!("{}:{line_no}: {code}", file.display()));
             }
+            if let Some(f) = crate::work::fact(&event)
+                && let Some(key) = &dataset
+                && let Err(code) = f.check_dataset(
+                    key,
+                    work_items.datasets.as_ref().ok().and_then(Option::as_ref),
+                )
+            {
+                report
+                    .errors
+                    .push(format!("{}:{line_no}: {code}", file.display()));
+            }
             if let Err(code) = members.observe(&event) {
                 report
                     .errors

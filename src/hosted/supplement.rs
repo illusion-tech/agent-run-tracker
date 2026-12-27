@@ -1,5 +1,6 @@
 //! Read only a separately authorized, minimal export. A launch file or a
 //! count made from native usage rows is not an independent inventory.
+mod work_result;
 use super::{invalid, read, stale, usable};
 use crate::{CliError, GlobalOpts, RunTarget, UserConfig, resolve_run_target};
 use agent_run_tracker::{
@@ -42,6 +43,11 @@ struct Input {
 #[derive(Deserialize)]
 #[serde(tag = "source", rename_all = "snake_case", deny_unknown_fields)]
 enum Observation {
+    WorkResult(work_result::Evidence),
+    GeminiGenerateContent {
+        binding: StepJoin,
+        response: Gemini,
+    },
     MemberChange {
         dataset: String,
         reason: attribution::Reason,
@@ -145,6 +151,22 @@ impl Entry {
             }
         }
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StepJoin {
+    instance_id: String,
+    session_id: String,
+    step_index: u64,
+    response_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Gemini {
+    response_id: String,
+    model_version: String,
 }
 
 #[derive(Deserialize)]
@@ -285,7 +307,32 @@ impl NativeTool {
 impl Observation {
     fn facts(self) -> Option<Vec<ExecutionFact>> {
         match self {
-            Self::MemberChange { .. } => None,
+            Self::MemberChange { .. } | Self::WorkResult(_) => None,
+            Self::GeminiGenerateContent { binding, response } => {
+                let StepJoin {
+                    instance_id,
+                    session_id,
+                    step_index,
+                    response_id,
+                } = binding;
+                if !usable(&response_id) || response_id != response.response_id {
+                    return None;
+                }
+                let key = serde_json::to_string(&(&instance_id, &response_id)).ok()?;
+                let subject = Entry::Antigravity {
+                    instance_id,
+                    session_id,
+                    step_index,
+                }
+                .reference()?;
+                Some(vec![ExecutionFact::GeminiResponse(Box::new(
+                    agent_run_tracker::observations::GeminiResponse {
+                        subject,
+                        response: PublicAnchor::derive("art-gemini-response-v1", &key),
+                        model: response.model_version,
+                    },
+                ))])
+            }
             Self::RequestRetry {
                 previous,
                 next,
@@ -593,6 +640,9 @@ fn check(target: &RunTarget, held: &str, raw: &str) -> Option<Checked> {
     if input.schema_version != 1 || input.run_id != target.id {
         return None;
     }
+    if let Observation::WorkResult(proof) = input.observation {
+        return work_result::check(target, held, raw, proof);
+    }
     if matches!(input.observation, Observation::MemberChange { .. }) {
         return check_members(target, held, raw, input.observation);
     }
@@ -608,6 +658,9 @@ fn check(target: &RunTarget, held: &str, raw: &str) -> Option<Checked> {
             ExecutionFact::OpenaiResponse(r) => {
                 let model = super::preview_model(r.model.as_deref());
                 json!({"source":"openai_responses","provider_reported":model,"usage":r.usage()})
+            }
+            ExecutionFact::GeminiResponse(r) => {
+                json!({"source":"gemini_generate_content","provider_reported":super::preview_model(Some(&r.model))})
             }
             ExecutionFact::Outcome(f) => json!(f),
             _ => return None,
@@ -650,7 +703,7 @@ fn check(target: &RunTarget, held: &str, raw: &str) -> Option<Checked> {
         }
         // Receipt impact concerns the storing Run only. Its model and
         // request coverage do not depend on assignments in other Runs.
-        if attribution::change(&old).is_none() {
+        if attribution::change(&old).is_none() && agent_run_tracker::work::fact(&old).is_none() {
             events.push(old);
         }
     }
@@ -669,6 +722,19 @@ fn check(target: &RunTarget, held: &str, raw: &str) -> Option<Checked> {
     {
         agent_run_tracker::execution::check_other_claims(&target.root, &target.id, batch.iter())
             .ok()?;
+    }
+    if batch.iter().any(|e| {
+        matches!(
+            &e.payload,
+            EventPayload::ExecutionEvidence {
+                fact: ExecutionFact::GeminiResponse(_)
+            }
+        )
+    }) {
+        let mut db = TelemetryDb::open_in_memory().ok()?;
+        db.load_repo_dir(&agent_run_tracker::layout::repos_dir(&target.root).join(&target.repo))
+            .ok()?;
+        db.ingest_events(&batch).ok()?;
     }
     let payloads: Vec<_> = batch.iter().map(|e| &e.payload).collect();
     let bound = serde_json::to_vec(&(

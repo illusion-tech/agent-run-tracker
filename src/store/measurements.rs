@@ -69,12 +69,56 @@ pub(super) struct Measurement {
     pub has_latency: bool,
     pub missing_baseline: bool,
     pub pricing_gaps: Vec<PricingGap>,
+    pricing_source: String,
+    pricing_times: [Option<i64>; 3],
+    stated_cost: bool,
     pub row: CoverageRow,
     pub reported: Option<Box<Bounds>>,
     pub inferred_initial_output: bool,
 }
 
 impl Measurement {
+    /// Historical reports can use legacy labels. The member view only
+    /// uses stated costs or prices for request-level provider evidence.
+    pub(super) fn member_cost(&self) -> Option<Cost> {
+        if self.stated_cost || self.hosted_models.is_some() {
+            self.row.cost.clone()
+        } else {
+            Some(Cost::UNPRICED.with_gaps([PricingGap::MissingProviderModel.code()]))
+        }
+    }
+
+    /// Calculate a separate counterfactual. No amount supplied by the
+    /// source and no default model are inputs to these two scenarios.
+    pub(super) fn scenario(&self, model: Option<&ModelId>) -> Cost {
+        let Some(model) = model else {
+            return Cost::UNPRICED;
+        };
+        let [start, end, at] = self.pricing_times;
+        let p = pricing::price_record(
+            self.kind,
+            &self.pricing_source,
+            Some(model),
+            &self.row.usage.unwrap_or_default(),
+            start,
+            end,
+            at,
+            None,
+            None,
+            None,
+            agent_run_registry::pricelist().ok(),
+        );
+        let c = match p.outcome {
+            RecordCostOutcome::Recomputed {
+                pricelist_version,
+                model_ref,
+                scalar,
+            } => Cost::recomputed(pricelist_version, model_ref, scalar.lo, scalar.exact),
+            _ => Cost::UNPRICED,
+        };
+        c.with_gaps(p.gaps.iter().map(PricingGap::code))
+    }
+
     pub(super) fn observe_request(&self, members: &mut crate::request_coverage::RequestCoverage) {
         if self.kind == RecordKind::Request {
             members.observe_entity(&self.request_id);
@@ -594,6 +638,9 @@ impl TelemetryDb {
                     reported,
                     inferred_initial_output,
                     pricing_gaps,
+                    pricing_source: source,
+                    pricing_times: [started_at_ms, ended_at_ms, recorded_at_ms],
+                    stated_cost: cost_exact.is_some() || lo_cost_usd.is_some(),
                     row: CoverageRow {
                         scope: if !tree {
                             Scope::Direct

@@ -519,8 +519,9 @@ attributing their amounts.
 The [cohort query](cli-design.md#comparing-work-items) binds one validated
 manifest to a dataset declaration. It checks times during the normal projection
 and holds the transaction through selection and measurement. The manifest stays
-in memory. The query reads the projected records of linked Runs once and keeps
-the identities of all work item links and the ancestor graph.
+in memory. The query retains the original Run links and the ancestor graph.
+It separately evaluates [work analysis](#work-analysis) for each group
+and the union in the same transaction.
 
 - **Allocation.** A Run with tree records and its descendants form one
   allocation unit, even when their request deltas add up. A unit that crosses
@@ -1104,6 +1105,53 @@ candidates. Comparison groups keep cross-boundary work separate. The
 original Run view, request keys and v1 rework bindings stay intact.
 See [member attribution](cli-design.md#member-attribution-and-corrections).
 
+#### Work analysis
+
+A `work_result` is a claim about one output of an item. Store the
+original member keys, their immutable origins, opaque IDs for output
+and evidence, and separate occurrence and registration times. The same
+item and output must always refer to one storing Run and one set of
+records. The evidence ID identifies a single observation. The writer
+rechecks the reviewed selection, including the affected assignments.
+Replaying an identical claim keeps the first registration time.
+
+Resolve a reviewer or a receiving Run by its start, key and origin.
+A historical reference needs a verified assignment to the same item.
+An unresolved pool cannot establish that assignment. Rebuild checks
+references across files independent of enumeration order. Handoffs form
+acyclic chains per item with at most one predecessor and one successor
+per Run. A parent and child cannot use a handoff to establish delegation.
+Both endpoints must exist in the publication or on its reviewed baseline.
+
+The current report evaluates both ends again. A reassignment can detach
+a receipt. Delivery, adoption, review verdict and independence are
+separate decisions. Keep opposing decisions visible. Require an explicit
+independence attestation and a distinct known review or verification
+agent. Inspect repairs on the same item across all storing Runs, including
+delegated work and bound repair links. An agent that contributed to the
+output or participated in repair counts as a self-check. In the current
+view this conservative rule also applies to earlier reviews by that
+repairer. Historical cohorts retain their frozen acceptance evidence.
+
+Project the same selected members by agent, phase, runtime, declared
+entry surface, verified entry surface and reported model. A missing value
+affects its own dimension. Keep request outcomes and tool attempts in
+separate populations. Request retries and requests in a Run redo are
+subsets of the total. Report their intersection and union separately
+from tool retries. Repair links keep their original scope. Intersect
+linked repairs with Run redos only when the selected links resolve.
+An unresolved link leaves the overlap unknown. Never prorate elapsed
+time from token shares.
+
+For hosted work only a joined provider model and supported usage can
+supply a reference price. Resolve configured and requested models in
+two independent hypothetical estimates. Neither contributes to the
+provider estimate or its lower bound. Keep source-reported cost on its
+original basis. Reuse the same member population for comparison totals,
+prices and per-acceptance rates once any group uses hosted evidence,
+corrections, output evidence, explicit runtimes or model layers. Keep
+the historical Run fields available. See the [evidence examples](cli-design.md#work-results-and-handoffs).
+
 #### Outcomes and retry membership
 
 A v3 `execution_evidence` record of kind `outcome` observes an existing
@@ -1132,12 +1180,14 @@ shared, indivisible or disagrees with a member amount or subtotal. See
 
 #### Additional observations
 
-Three kinds of `execution_evidence` refine coverage and models. A
+Four kinds of `execution_evidence` refine coverage and models. A
 `run_inventory` stores the upstream reference, root, closed interval and
 sorted set of expected subjects. A `codex_sampling` fact records available
 turn and sampling fields from a bound Codex 0.179.0 request. An
 `openai_response` fact supplies the model or individual counters of an
-existing response. Only the inventory may refer to unseen requests.
+existing response. A `gemini_response` supplies a model for a bound
+Antigravity step after checking a separate response join. Only the
+inventory may refer to unseen requests.
 The CLI accepts a separate, minimal [private export](cli-design.md#independent-request-evidence).
 For Codex the public subject binds the runtime-scoped provider instance,
 native session and thread-scoped response. For Antigravity it binds
@@ -1145,7 +1195,7 @@ the instance, session and native planner request key. Raw identifiers
 stay local. Different observations retain separate immutable identities
 and times of first registration.
 
-Layout 34 indexes observations by Run, keeps the native request bounds
+Layout 35 indexes observations by Run, keeps the native request bounds
 before deduction, and resolves supplements only for reporting. For each
 field, take the one disclosed value if all witnesses agree. Omission
 provides no value. Explicit zero participates. Conflicting values withdraw
@@ -1176,7 +1226,7 @@ checks run under the writer lock and again in offline validation.
 
 The append-only log separates exec turns, origin evidence, native
 intervals and whole-Run inventories. Only normalized counters and
-opaque references cross the evidence boundary. Layout 34 rebuilds
+opaque references cross the evidence boundary. Layout 35 rebuilds
 derived request rows in causal order. An endpoint from another business
 repository enters only as context. Process chains are acyclic. Missing
 or regressing fields cannot carry an endpoint forward. Adding a native

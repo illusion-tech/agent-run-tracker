@@ -282,6 +282,13 @@ pub(super) fn request_ref(id: &str, entity: &str) -> String {
 }
 
 #[derive(Default)]
+pub(super) struct MemberLinks {
+    pub repairs: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+    pub redos: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+    pub unresolved: usize,
+}
+
+#[derive(Default)]
 pub(super) struct Redo {
     pub count: usize,
     pub tokens: Option<u64>,
@@ -289,6 +296,34 @@ pub(super) struct Redo {
 }
 
 impl TelemetryDb {
+    /// Resolve only unchanged, measurable v1 selections. A whole-Run
+    /// subtotal is not evidence of each member of a partial selection.
+    pub(super) fn link_members(&self, task: &str) -> Result<MemberLinks> {
+        let mut out = MemberLinks::default();
+        let Some(record) = self.link_record(task)? else {
+            return Ok(out);
+        };
+        let revoked = record.revoked();
+        let evidence = Evidence::read(self, &record, None)?;
+        for l in &record.links {
+            if revoked.contains(l.id.as_str()) {
+                continue;
+            }
+            let Some(keys) = evidence.retry_members(l) else {
+                out.unresolved += 1;
+                continue;
+            };
+            for key in keys.into_keys() {
+                let by_kind = match l.kind {
+                    Kind::Repair => &mut out.repairs,
+                    Kind::Retry => &mut out.redos,
+                };
+                by_kind.entry(key).or_default().insert(l.id.clone());
+            }
+        }
+        Ok(out)
+    }
+
     pub(super) fn redo(&self, task: &str) -> Result<Redo> {
         let Some(record) = self.link_record(task)? else {
             return Ok(Redo::default());

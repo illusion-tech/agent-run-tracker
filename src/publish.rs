@@ -1007,6 +1007,12 @@ fn run_state(bytes: &[u8]) -> (bool, Vec<String>, bool) {
         };
         match value.get("event_type").and_then(Value::as_str) {
             Some("run_ended") => ended = true,
+            Some("execution_evidence") if value["fact"]["kind"] == "work_result" => {
+                changed = true;
+                if let Some(task) = value["fact"]["task_id"].as_str() {
+                    links.push(task.to_owned());
+                }
+            }
             Some("execution_evidence") if value["fact"]["kind"] == "member_change" => {
                 changed = true;
                 if let Ok(event) = serde_json::from_value::<crate::schema::EventEnvelope>(value)

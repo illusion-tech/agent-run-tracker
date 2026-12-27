@@ -61,6 +61,14 @@ fn inspect(
                 required.insert(edge.target_run.clone());
             }
         }
+        if let Some(f) = crate::work::fact(&e) {
+            f.check_dataset(req.dataset, Some(datasets))
+                .map_err(invalid)?;
+            tasks.insert(f.task_id.clone());
+            if let Some(end) = f.claim.endpoint() {
+                required.insert(end.run_id.clone());
+            }
+        }
         check.push(i + 1, &e);
         run.observe(&e).map_err(invalid)?;
     }

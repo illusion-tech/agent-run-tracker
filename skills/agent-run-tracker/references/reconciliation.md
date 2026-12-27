@@ -164,6 +164,7 @@ report, look at these fields even on exit `0`:
 | `open_runs` | Runs that started more than a day ago and never ended. Close a deferred Run with `art run finalize --run <RUN_ID>` where its deferred record is, and end any other. |
 | `unresolved_commits`, `missing_rework_rounds` | Links and PR records to complete from Git and review history. A `0` recorded by a release before 0.3.0 may be a default, not a confirmed zero. |
 | `unregistered_models` | Observed models that the registry does not know. |
+| `member_gaps.results` | Check missing delivery, adoption and independent review separately. Recheck detached receipts and conflicts against the original members. |
 
 ### Compare parts of a work item
 
@@ -171,16 +172,21 @@ report, look at these fields even on exit `0`:
 art --json --minify --repo "$repo" --data-repo "$data" report breakdown "$task" --by status
 ```
 
-Pick `role` (the default), `harness`, `model`, `status`, `runtime` or
-`agent`. With bound requests, `--by all` includes the two execution
-distributions. An agent key combines the Run ID and local agent reference.
+Pick `role` (the default), `harness`, `model`, `status`, `runtime`,
+`agent` or `reported-model`. Use `--by all` to include the available
+execution distributions. An agent key combines the Run ID and local agent reference.
 Keep work without an execution binding unassigned even if the Run has a
 declared root engine. Never add different distributions together or sum
 work item totals that share Runs.
 
 For bound T3 requests read `model_evidence.configured`, `requested`
 and `provider_reported` as three views of the same calls. Never add
-them together. Only the provider view can support a model cost estimate.
+them together. Use the provider view for execution estimates. Treat
+configured and requested estimates as separate hypothetical scenarios.
+In a comparison, inspect `member_work.plan_assessment.dimensions` for
+coverage and conflicting assignments. A match on one axis alone cannot
+establish compliance with the full strategy. Check the token basis
+before comparing amounts and verify the frozen outcome denominator.
 Check `routing_differences` and `usage_conflicts`. An independently
 verified exact request count can coexist with partial usage, and an
 exact token total can coexist with an unknown count. A shared Run's

@@ -6,21 +6,21 @@ use super::{close, evidence, ingest, rebuild};
 use serde_json::{Value, json};
 use std::fs;
 
-fn report(w: &Workspace, task: &str) -> Value {
+pub(super) fn report(w: &Workspace, task: &str) -> Value {
     success(command(
         w,
         &["report", "task", &work_item(task), "--members"],
     ))
 }
 
-fn rows(w: &Workspace) -> Vec<Value> {
+pub(super) fn rows(w: &Workspace) -> Vec<Value> {
     report(w, "one")["member_work"]["members"]
         .as_array()
         .unwrap()
         .clone()
 }
 
-fn edit(row: &Value, axis: &str, after: Value) -> Value {
+pub(super) fn edit(row: &Value, axis: &str, after: Value) -> Value {
     json!({"record_id":row["record_id"],"before":row[axis],"after":after})
 }
 
@@ -29,12 +29,12 @@ fn work(list: &[&str], shared: bool) -> Value {
     json!({"axis":"tasks","tasks":tasks,"shared":shared})
 }
 
-fn change(id: &str, reason: &str, edits: Vec<Value>) -> Value {
+pub(super) fn change(id: &str, reason: &str, edits: Vec<Value>) -> Value {
     json!({"source":"member_change","dataset":"demo","reason":reason,
         "evidence_id":format!("private-proof-{id}"),"edits":edits})
 }
 
-fn write(w: &Workspace, owner: &str, fact: &Value) -> Value {
+pub(super) fn write(w: &Workspace, owner: &str, fact: &Value) -> Value {
     let file = w.runs().join(format!("{owner}.jsonl"));
     let original = fs::read(&file).unwrap();
     let dry = success(evidence(w, owner, fact, None));
@@ -288,7 +288,7 @@ fn a10_a15_a18_delegation_revision_does_not_move_the_charge_or_role() {
 }
 
 // All Git refs in these tests belong to an isolated, disposable local directory.
-fn baseline(w: &Workspace) -> std::path::PathBuf {
+pub(super) fn baseline(w: &Workspace) -> std::path::PathBuf {
     use crate::run_git;
     let remote = w.root.join("baseline.git");
     run_git(
@@ -669,7 +669,7 @@ fn tool_member_assignment_survives_late_completion_without_moving_the_request() 
     assert_eq!(x["outcomes"]["tools"]["results"]["succeeded"], 1);
 }
 
-fn ingest_child(w: &Workspace, run: &str, actor: &str, proof: Value) {
+pub(super) fn ingest_child(w: &Workspace, run: &str, actor: &str, proof: Value) {
     fs::write(w.tree.join("ag.json"), proof.to_string()).unwrap();
     let args = [
         "antigravity",

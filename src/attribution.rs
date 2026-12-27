@@ -3,7 +3,7 @@
 use crate::{
     execution::{HostedMember, record_digest},
     identity::{DesktopRecord, PublicAnchor, RecordKey, T3_DESKTOP},
-    schema::{EventEnvelope, EventPayload, ExecutionFact, MetricMode, MetricScope, RunRole},
+    schema::{EventEnvelope, EventPayload, ExecutionFact, MetricMode, MetricScope},
     work_item::{Datasets, parse_work_item, work_item_violation},
 };
 use serde::{Deserialize, Serialize};
@@ -52,7 +52,7 @@ pub enum Value {
         agent: Option<String>,
     },
     Phase {
-        phase: Option<RunRole>,
+        phase: Option<crate::work::Phase>,
     },
 }
 
@@ -176,6 +176,9 @@ pub(crate) fn check_append<'a>(
         if let Some(c) = change(event) {
             c.check_dataset(dataset, datasets)?;
         }
+        if let Some(f) = crate::work::fact(event) {
+            f.check_dataset(dataset, datasets)?;
+        }
         run.observe(event)?;
     }
     graph.add(owner, &run);
@@ -204,6 +207,17 @@ pub(crate) fn check_append<'a>(
     graph.check()
 }
 
+pub(crate) fn cross_run(e: &EventEnvelope) -> bool {
+    change(e).is_some()
+        || crate::work::fact(e).is_some()
+        || matches!(
+            &e.payload,
+            EventPayload::ExecutionEvidence {
+                fact: ExecutionFact::GeminiResponse(_)
+            }
+        )
+}
+
 pub fn change(e: &EventEnvelope) -> Option<&Change> {
     match &e.payload {
         EventPayload::ExecutionEvidence {
@@ -226,7 +240,7 @@ pub(crate) struct Seed {
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Header {
     pub start: Option<PublicAnchor>,
-    parent: Option<String>,
+    pub(crate) parent: Option<String>,
     t3: bool,
     runtime: Option<String>,
     root: Option<PublicAnchor>,
@@ -249,22 +263,49 @@ pub(crate) struct Run {
     subjects: BTreeMap<PublicAnchor, String>,
     evidence: BTreeSet<PublicAnchor>,
     edges: Vec<Edge>,
+    pub results: Vec<crate::work::Observation>,
+    pub responses: Vec<(PublicAnchor, PublicAnchor)>,
+    former: BTreeSet<[u8; 32]>,
 }
 
 impl Run {
+    pub(crate) fn register_witnesses(&self, owner: &str, out: &mut BTreeSet<[u8; 32]>) {
+        out.extend(&self.former);
+        for (key, seed) in &self.seeds {
+            if let Some(cursor) = &seed.tasks {
+                if let Value::Tasks { tasks, shared } = &cursor.value
+                    && (*shared || tasks.len() == 1)
+                {
+                    out.extend(
+                        tasks
+                            .iter()
+                            .map(|t| crate::work::witness(owner, key, &seed.origin, t)),
+                    );
+                }
+            } else if self.linked.len() == 1 {
+                out.insert(crate::work::witness(
+                    owner,
+                    key,
+                    &seed.origin,
+                    self.linked.first().unwrap(),
+                ));
+            }
+        }
+    }
+
     pub fn has_execution_context(&self) -> bool {
         self.header.t3 || !self.hosts.is_empty()
     }
 
     pub fn changed(&self) -> bool {
-        !self.evidence.is_empty()
+        !self.evidence.is_empty() || !self.results.is_empty() || !self.responses.is_empty()
     }
 
     pub fn runtime_for(&self, id: &str) -> Option<String> {
         self.host(id).map(|m| m.runtime_id.clone())
     }
 
-    fn host(&self, id: &str) -> Option<&HostedMember> {
+    pub(crate) fn host(&self, id: &str) -> Option<&HostedMember> {
         let request = self
             .seeds
             .get(id)?
@@ -399,7 +440,18 @@ impl Run {
             };
             let seed = self.seeds.get_mut(id).expect("checked member");
             match index {
-                0 => seed.tasks = Some(cursor),
+                0 => {
+                    if let Value::Tasks { tasks, shared } = &edit.before.value
+                        && (*shared || tasks.len() == 1)
+                    {
+                        self.former.extend(
+                            tasks
+                                .iter()
+                                .map(|t| crate::work::witness(&event.run_id, id, &seed.origin, t)),
+                        );
+                    }
+                    seed.tasks = Some(cursor);
+                }
                 1 => seed.actor = Some(cursor),
                 _ => seed.phase = Some(cursor),
             }
@@ -426,6 +478,19 @@ impl Run {
                 return Ok(());
             }
             EventPayload::TaskLinked { task_id } => {
+                if self.linked.len() == 1 && !self.linked.contains(task_id) {
+                    let previous = self.linked.first().unwrap();
+                    for (key, seed) in &self.seeds {
+                        if seed.tasks.is_none() {
+                            self.former.insert(crate::work::witness(
+                                &e.run_id,
+                                key,
+                                &seed.origin,
+                                previous,
+                            ));
+                        }
+                    }
+                }
                 self.linked.insert(task_id.clone());
                 return Ok(());
             }
@@ -472,6 +537,15 @@ impl Run {
                 fact: ExecutionFact::MemberChange(c),
             } => return self.apply(e, c),
             EventPayload::ExecutionEvidence {
+                fact: ExecutionFact::WorkResult(f),
+            } => return self.observe_work(e, f),
+            EventPayload::ExecutionEvidence {
+                fact: ExecutionFact::GeminiResponse(r),
+            } => {
+                self.responses.push((r.response.clone(), r.subject.clone()));
+                return Ok(());
+            }
+            EventPayload::ExecutionEvidence {
                 fact: ExecutionFact::Outcome(f),
             } => {
                 let crate::outcomes::Fact::ToolAttempt { request, .. } = f.as_ref() else {
@@ -513,18 +587,21 @@ impl Run {
 /// Keep revoked endpoints too. They remain dependencies of the history.
 #[derive(Default)]
 pub(crate) struct Graph {
+    work: crate::work::Graph,
     headers: BTreeMap<String, Header>,
     edges: Vec<(String, Edge)>,
 }
 
 impl Graph {
     pub fn add(&mut self, id: &str, run: &Run) {
+        self.work.add(id, run);
         self.headers.insert(id.to_owned(), run.header.clone());
         self.edges
             .extend(run.edges.iter().cloned().map(|e| (id.to_owned(), e)));
     }
 
     pub fn check(&self) -> Result<()> {
+        self.work.check(&self.headers)?;
         let mut threads = BTreeMap::new();
         for (owner, edge) in &self.edges {
             let d = &edge.proof;

@@ -95,6 +95,11 @@ Check `ingest evidence --help` on the installed build. Confirm the target
 and permission to read each separate export. Keep it outside the data
 repository. Verify a complete inventory against the closed T3 Run, or
 match an OpenAI response receipt by instance, session, thread and response.
+For Gemini, require a separate verified join from the Antigravity instance,
+session and planner step to the provider's response ID. Supply only
+`binding` and the matching `responseId` and `modelVersion` in `response`
+for `source: gemini_generate_content`. Omit this observation if all you
+have is the planner label.
 For builds supporting outcomes, use `codex_tool` with the original
 thread, call ID and attempt ID. Omit an unverified request link. Reuse
 the attempt ID for late results. An ordinal alone is insufficient.
@@ -139,6 +144,29 @@ Runs in `publish --dry-run`. Obtain permission for everything included.
 Confirm the approved `member_scope.selection` with `--expect-scope`.
 If a dependency is absent, report it and keep the changes local until
 the dependency is available.
+
+## Work results
+
+On builds with work results, use the same two-step evidence command
+and a private v1 export. Verify the **storing** Run and item in
+`report task TASK_ID --members`. For `source: work_result`, specify
+`dataset`, `task_id`, a unique `evidence_id`, a fixed `output_id`,
+`occurred_at_ms`, sorted unique `records` and one `claim`. Keep the
+original record set fixed. Use a separate receipt for each fact.
+
+- For `delivery` or `adoption`, record only the confirmed status.
+- A `handoff` needs the receiving Run and record in `next`. It leaves
+  the worktree's active Run unchanged.
+- For `acceptance`, verify the `reviewer` Run and record, the verdict
+  and any explicit independence attestation. A repairer's self-check
+  cannot prove an independent pass. A merge cannot supply a verdict.
+
+Review `before`, `after` and `publication` under `projected_run` before
+confirming. Compare agents and gaps under `member_work.analysis` afterwards.
+Check both ends of each reference before approving the full scope.
+Keep review text, raw responses and private IDs out of shared files.
+Use provider estimates separately from either hypothetical scenario.
+Reproduce historical comparisons from the original data and decisions.
 
 ## Inspect before writing
 

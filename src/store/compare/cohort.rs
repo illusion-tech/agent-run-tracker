@@ -39,6 +39,8 @@ pub struct Plan {
     pub token_basis: String,
     pub acceptance_rule: String,
     pub strategy: Vec<Assignment>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub permissions: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -48,6 +50,18 @@ pub struct Assignment {
     pub harness: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_layer: Option<ModelLayer>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelLayer {
+    Configured,
+    Requested,
+    ProviderReported,
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq, Clone, Copy)]
@@ -146,10 +160,15 @@ impl Cohort {
                 || !ids.insert(&g.id)
                 || !label(&g.token_basis)
                 || !label(&g.acceptance_rule)
+                || !g.permissions.as_deref().is_none_or(label)
                 || g.strategy.is_empty()
                 || g.strategy.iter().any(|a| {
                     !label(&a.role)
                         || !a.effort.as_deref().is_none_or(label)
+                        || (a.model_layer.is_some() && a.model.is_none())
+                        || a.runtime_id.as_deref().is_some_and(|id| {
+                            !agent_run_registry::runtimes().is_ok_and(|r| r.check(id).is_ok())
+                        })
                         || [&a.harness, &a.model]
                             .into_iter()
                             .flatten()

@@ -420,9 +420,7 @@ impl<'r> RunTxn<'r> {
 
         let (to_write, skipped) = replay(open, events)?;
 
-        if to_write
-            .iter()
-            .any(|e| crate::attribution::change(e).is_some())
+        if to_write.iter().any(crate::attribution::cross_run)
             || (to_write
                 .iter()
                 .any(|e| crate::execution::member(e).is_some())

@@ -76,6 +76,8 @@ pub(super) struct Observations<'a> {
     models: BTreeMap<ModelKey, (usize, Sum)>,
     runtimes: BTreeMap<Option<String>, (usize, Sum)>,
     agents: BTreeMap<Option<String>, (usize, Sum)>,
+    reported: BTreeMap<Option<String>, (usize, Sum)>,
+    bound: bool,
     tree: bool,
     subagent: Sum,
     limits: [u64; FIELDS],
@@ -145,6 +147,19 @@ impl<'a> Observations<'a> {
                     run.missing_usage,
                 );
             }
+        }
+        if matches!(by, By::All | By::ReportedModel) {
+            // Only a unique, joined provider receipt can name a group.
+            // A label, including an exact name on a legacy request, cannot.
+            self.bound |= record.hosted_models.is_some();
+            let key = record
+                .hosted_models
+                .as_ref()
+                .and_then(|m| m.provider_reported.reported())
+                .map(|m| m.id.clone());
+            let (records, sum) = self.reported.entry(key).or_default();
+            *records += 1;
+            sum.add_record(direct, record.member_cost(), None, run.missing_usage);
         }
         if matches!(by, By::Model | By::All) {
             let (records, sum) = self
@@ -232,8 +247,14 @@ impl<'a> Observations<'a> {
         for (dim, name, groups) in [
             (By::Runtime, "runtime", self.runtimes),
             (By::Agent, "agent", self.agents),
+            (By::ReportedModel, "reported_model", self.reported),
         ] {
-            if by != dim && !(by == By::All && groups.keys().any(Option::is_some)) {
+            let available = if dim == By::ReportedModel {
+                self.bound
+            } else {
+                groups.keys().any(Option::is_some)
+            };
+            if by != dim && !(by == By::All && available) {
                 continue;
             }
             let mut split = split_with_subagents();
@@ -241,11 +262,18 @@ impl<'a> Observations<'a> {
                 let assigned = key.is_some();
                 split.push(key, Evidence::Members { records }, sum, assigned);
             }
+            // The linked-Run total may be priced from historical labels.
+            // Never take a difference from it to fill a missing receipt.
+            let basis = if dim == By::ReportedModel {
+                None
+            } else {
+                total_cost
+            };
             result.insert(
                 name,
                 split.finish(
                     total,
-                    total_cost,
+                    basis,
                     runs.is_empty(),
                     overlap,
                     tree_reason,

@@ -392,7 +392,7 @@ pub struct TelemetryDb {
 }
 
 /// SQLite cache layout version, tied to the run event schema.
-const CACHE_SCHEMA_VERSION: u32 = 34;
+const CACHE_SCHEMA_VERSION: u32 = 35;
 
 /// The fewest hexadecimal digits by which the cache resolves an abbreviated
 /// commit link: Git's shortest default abbreviation.
@@ -1823,7 +1823,9 @@ impl TelemetryDb {
                     .map_err(|e| e.to_string())?;
             }
             EventPayload::ExecutionEvidence {
-                fact: crate::schema::ExecutionFact::MemberChange(_),
+                fact:
+                    crate::schema::ExecutionFact::MemberChange(_)
+                    | crate::schema::ExecutionFact::WorkResult(_),
             } => {}
             EventPayload::ExecutionEvidence { fact } => {
                 self.conn.execute(
@@ -3172,7 +3174,7 @@ impl TelemetryDb {
             if events.iter().any(|e| {
                 crate::observations::host_fact(e).is_some()
                     || crate::outcomes::fact(e).is_some()
-                    || crate::attribution::change(e).is_some()
+                    || crate::attribution::cross_run(e)
                     || crate::codex_meter::fact(e).is_some()
                     || matches!(&e.payload, EventPayload::RunStarted { harness_id, .. }
                         if harness_id == crate::identity::T3_DESKTOP)
@@ -3188,12 +3190,19 @@ impl TelemetryDb {
                     return Err(format!("{}:{line}: {violation}", file.display()));
                 }
             }
-            for change in events.iter().filter_map(crate::attribution::change) {
+            if events.iter().any(crate::attribution::cross_run) {
                 let expected = file.file_stem().and_then(|s| s.to_str());
-                if events.iter().any(|e| Some(e.run_id.as_str()) != expected) {
-                    return Err("run_id_mismatch".into());
+                for e in &events {
+                    if Some(e.run_id.as_str()) != expected {
+                        return Err("run_id_mismatch".into());
+                    }
+                    if let Some(c) = crate::attribution::change(e) {
+                        c.check_dataset(dataset, datasets)?;
+                    }
+                    if let Some(w) = crate::work::fact(e) {
+                        w.check_dataset(dataset, datasets)?;
+                    }
                 }
-                change.check_dataset(dataset, datasets)?;
             }
             total += self.ingest_events(&events)?;
         }
@@ -3649,6 +3658,10 @@ impl TelemetryDb {
     }
 
     pub fn doctor_report(&self) -> Result<DoctorReport, String> {
+        self.read_snapshot(|| self.read_doctor())
+    }
+
+    fn read_doctor(&self) -> Result<DoctorReport, String> {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| {
@@ -3729,7 +3742,7 @@ impl TelemetryDb {
 
         let mut run_id_stmt = self
             .conn
-            .prepare("SELECT DISTINCT run_id FROM projected_requests ORDER BY run_id ASC")
+            .prepare("SELECT run_id FROM projected_requests UNION SELECT owner FROM member_scopes ORDER BY run_id ASC")
             .map_err(|err| format!("查询定价诊断 Run 列表失败: {err}"))?;
         let diag_run_ids = run_id_stmt
             .query_map([], |row| row.get::<_, String>(0))
@@ -3744,9 +3757,11 @@ impl TelemetryDb {
         let mut unpriced_incomplete_usage_requests = 0_u64;
         let mut model_evidence = evidence::ModelEvidence::default();
         let mut member_gaps = members::Gaps::default();
+        let mut receipts = Vec::new();
         for run_id in diag_run_ids {
             let scope = self.member_scope(&run_id)?;
             member_gaps.observe(&run_id, &scope);
+            receipts.extend(scope.results.into_iter().map(|obs| (run_id.clone(), obs)));
             for record in self.measurements(&run_id)? {
                 if !record
                     .request_id
@@ -3795,6 +3810,7 @@ impl TelemetryDb {
             .ok()
             .map(|pl| pl.pricelist_version().to_owned());
 
+        member_gaps.results = members::analysis::result_gaps(self, receipts)?;
         Ok(DoctorReport {
             member_gaps,
             model_evidence,
@@ -3874,13 +3890,17 @@ impl TelemetryDb {
         items: &[String],
         details: bool,
     ) -> Result<TaskSummary, String> {
+        self.read_snapshot(|| self.read_task_summary(task_id, items, details))
+    }
+
+    fn read_snapshot<T>(&self, read: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
         let tx = self
             .conn
             .is_autocommit()
             .then(|| self.conn.unchecked_transaction())
             .transpose()
             .map_err(|e| e.to_string())?;
-        let summary = self.read_task_summary(task_id, items, details)?;
+        let summary = read()?;
         if let Some(tx) = tx {
             tx.commit().map_err(|e| e.to_string())?;
         }

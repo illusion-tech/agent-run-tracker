@@ -61,7 +61,15 @@ impl Text {
         self.member_work(&b.member_work);
         self.timeline(&b.timing, b.runs);
         self.hosted_evidence(&b.request_coverage, &b.model_evidence);
-        for name in ["role", "harness", "model", "status", "runtime", "agent"] {
+        for name in [
+            "role",
+            "harness",
+            "model",
+            "reported_model",
+            "status",
+            "runtime",
+            "agent",
+        ] {
             if let Some(d) = b.by.get(name) {
                 self.distribution(name, d, b.amount.tokens);
             }
@@ -240,11 +248,12 @@ impl Text {
                 self.render_cost("Unattributed cost", "Unattributed cost", "  ", c, false);
             }
             if !d.groups.is_empty() {
-                let (unit, wall) = if matches!(name, "model" | "runtime" | "agent") {
-                    ("Records", "")
-                } else {
-                    ("Runs", "Wall ms")
-                };
+                let (unit, wall) =
+                    if matches!(name, "model" | "reported_model" | "runtime" | "agent") {
+                        ("Records", "")
+                    } else {
+                        ("Runs", "Wall ms")
+                    };
                 let pad = |s: &str, w| super::padded(&self.label(s), w, true);
                 self.lines.push(
                     format!(

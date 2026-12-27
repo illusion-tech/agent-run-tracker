@@ -546,6 +546,10 @@ pub enum ExecutionFact {
     Outcome(Box<crate::outcomes::Fact>),
     /// One atomic, append-only change to fixed members of this Run.
     MemberChange(Box<crate::attribution::Change>),
+    /// A scoped delivery, adoption, review or independently evidenced handoff.
+    WorkResult(Box<crate::work::Fact>),
+    /// A separately joined GenerateContent response, never the planner label.
+    GeminiResponse(Box<crate::observations::GeminiResponse>),
 }
 
 impl ExecutionFact {

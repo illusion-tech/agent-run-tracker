@@ -19,6 +19,7 @@ pub enum By {
     Harness,
     Runtime,
     Agent,
+    ReportedModel,
     Model,
     Status,
     All,

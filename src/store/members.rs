@@ -1,6 +1,7 @@
 //! A second view over the existing request projection. Membership never
 //! creates a usage row, changes a native key or feeds the v1 link digest.
-use super::{RunFilter, TelemetryDb, breakdown::Amount};
+pub mod analysis;
+use super::{RunFilter, TelemetryDb, breakdown::Amount, outcomes::Accumulator};
 use crate::{
     attribution::{Cursor, Graph, Run, Value},
     coverage::Cost,
@@ -40,6 +41,29 @@ impl TelemetryDb {
             }
         }
         Ok(result)
+    }
+
+    /// Resolve a private work receipt to a registered start and an immutable
+    /// member. Later attribution changes cannot move these anchors.
+    pub fn work_endpoint(
+        &self,
+        run_id: &str,
+        record_id: &str,
+    ) -> Result<Option<crate::work::Endpoint>, String> {
+        use crate::work::{Endpoint, Member};
+        let run = self.member_scope(run_id)?;
+        Ok(run
+            .header
+            .start
+            .zip(run.seeds.get(record_id))
+            .map(|(start, seed)| Endpoint {
+                run_id: run_id.into(),
+                start,
+                member: Member {
+                    record_id: record_id.into(),
+                    origin: seed.origin.clone(),
+                },
+            }))
     }
 
     pub(super) fn member_scope(&self, id: &str) -> Result<Run, String> {
@@ -116,6 +140,7 @@ pub struct Gaps {
     pub unallocated_members: usize,
     pub unresolved_agents: usize,
     pub unmeasured_records: usize,
+    pub results: analysis::ResultsGaps,
 }
 
 impl Gaps {
@@ -142,6 +167,13 @@ pub struct Amounts {
     pub cost: CostEvidence,
 }
 
+impl Amounts {
+    fn withhold_tokens(&mut self) {
+        self.tokens = None;
+        self.observed_tokens = None;
+    }
+}
+
 #[derive(Default)]
 struct Sum {
     requests: usize,
@@ -159,7 +191,7 @@ impl Sum {
         self.requests += 1;
         let b = m.row.usage.unwrap_or_default();
         self.bounds = Some(self.bounds.map_or(b, |current| current.add(&b)));
-        self.cost = Cost::combine(self.cost.take(), m.row.cost.clone());
+        self.cost = Cost::combine(self.cost.take(), m.member_cost());
     }
 
     fn finish(self) -> Amounts {
@@ -189,10 +221,17 @@ pub struct Row {
     pub runtime: Option<String>,
     pub declared_role: Option<String>,
     pub usage: Amounts,
+    pub state: crate::outcomes::Outcome,
+    pub retry: Option<bool>,
+    pub verified_harness: Option<String>,
+    pub provider_reported: Option<String>,
 }
 
 #[derive(Default, Clone, Debug, PartialEq, Serialize)]
 pub struct Report {
+    pub analysis: analysis::Analysis,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_assessment: Option<super::compare::assessment::Assessment>,
     pub tasks: Vec<String>,
     /// A closed Run inventory can only prove the same fully allocated population.
     pub observed_request_count: usize,
@@ -217,9 +256,54 @@ pub struct Report {
 }
 
 impl Report {
+    /// Different token bases cannot form one count, even a lower bound.
+    /// Keep counts of records and amounts in USD on their own bases.
+    pub(super) fn withhold_mixed_tokens(&mut self) {
+        self.total_tokens = None;
+        let analysis = &mut self.analysis;
+        for value in [
+            &mut self.assigned,
+            &mut self.boundary,
+            &mut self.shared,
+            &mut self.pooled,
+            &mut self.unassigned,
+        ]
+        .into_iter()
+        .chain(self.by_agent.values_mut())
+        .chain(self.by_phase.values_mut())
+        .chain(self.by_runtime.values_mut())
+        .chain(analysis.by_reported_model.values_mut())
+        .chain(analysis.by_declared_harness.values_mut())
+        .chain(analysis.by_verified_harness.values_mut())
+        {
+            value.withhold_tokens();
+        }
+        for actor in analysis.by_agent.values_mut() {
+            for value in actor
+                .by_phase
+                .values_mut()
+                .chain(actor.requests.values_mut())
+                .chain(actor.request_retries.iter_mut())
+                .chain(actor.run_redos.iter_mut())
+                .chain(actor.repairs.iter_mut())
+                .chain(actor.retry_intersection.iter_mut())
+                .chain(actor.retry_union.iter_mut())
+                .chain(actor.repair_retry_overlap.iter_mut())
+            {
+                value.withhold_tokens();
+            }
+        }
+    }
+
     pub fn no_members(&self) -> bool {
         self.members.is_empty()
     }
+}
+
+pub(super) struct CohortScope<'a> {
+    pub plan: Option<&'a super::compare::Plan>,
+    pub entries: &'a BTreeMap<&'a str, i64>,
+    pub earliest: &'a std::collections::HashMap<String, i64>,
 }
 
 impl TelemetryDb {
@@ -229,7 +313,7 @@ impl TelemetryDb {
         details: bool,
         filter: RunFilter<'_>,
     ) -> Result<Report, String> {
-        self.select_members(tasks, details, filter, false)
+        self.read_snapshot(|| self.select_members(tasks, details, filter, None))
     }
 
     pub(super) fn select_members(
@@ -237,7 +321,7 @@ impl TelemetryDb {
         tasks: &[String],
         details: bool,
         filter: RunFilter<'_>,
-        comparison: bool,
+        cohort: Option<CohortScope<'_>>,
     ) -> Result<Report, String> {
         let mut selected = BTreeSet::new();
         let mut owners = BTreeSet::new();
@@ -251,6 +335,7 @@ impl TelemetryDb {
             )
             .map_err(sql)?;
         let mut repo = None;
+        let mut missing = false;
         for task in tasks {
             let item = crate::work_item::parse_work_item(task)?;
             if repo
@@ -271,16 +356,29 @@ impl TelemetryDb {
                     |row| row.get::<_, String>(0),
                 )
                 .map_err(sql)?;
+            let mut found = false;
             for id in ids {
                 owners.insert(id.map_err(sql)?);
+                found = true;
             }
+            missing |= !found;
         }
+        let mut activity = analysis::Builder::new(self, &selected)?;
         let mut out = Report::default();
+        let comparison = cohort.is_some();
+        let plan = cohort.as_ref().and_then(|c| c.plan);
+        if let Some(plan) = plan {
+            out.plan_assessment = Some(Default::default());
+            out.revised = plan
+                .strategy
+                .iter()
+                .any(|a| a.model_layer.is_some() || a.runtime_id.is_some());
+        }
         let mut boundary = Sum::default();
         let mut observed = crate::request_coverage::RequestCoverage::default();
+        let mut limits = [0_u64; crate::usage::FIELDS];
         let mut proofs = Vec::new();
-        let mut same_scope = true;
-        let mut missing = false;
+        let mut same_scope = !missing;
         let (mut assigned, mut shared, mut pooled, mut unassigned) = (
             Sum::default(),
             Sum::default(),
@@ -297,6 +395,15 @@ impl TelemetryDb {
         for id in owners {
             let run = self.member_scope(&id)?;
             out.revised |= run.changed() || run.has_execution_context();
+            let harness: String = self
+                .conn
+                .query_row("SELECT harness_id FROM runs WHERE run_id=?1", [&id], |r| {
+                    r.get(0)
+                })
+                .map_err(sql)?;
+            activity.owner(&id, &run);
+            let mut states = Accumulator::default();
+            states.load(self, &id)?;
             proofs.push(self.run_proof(&id)?);
             let mut measured: BTreeMap<_, _> = self
                 .measurements(&id)?
@@ -313,6 +420,18 @@ impl TelemetryDb {
                     if m.row.scope.is_tree() || m.kind != super::RecordKind::Request {
                         out.gaps.unmeasured_records += 1;
                         continue;
+                    }
+                    // Bound the complete population before adding overlapping
+                    // subsets, including corrected, previously unlinked items.
+                    if let Some(b) = m.row.usage {
+                        for (i, sum) in limits.iter_mut().enumerate() {
+                            *sum = sum
+                                .checked_add(b.lower[i].max(b.exact[i]).unwrap_or_default())
+                                .ok_or("token overflow")?;
+                        }
+                        limits[crate::usage::INPUT]
+                            .checked_add(limits[crate::usage::OUTPUT])
+                            .ok_or("token overflow")?;
                     }
                     Some(m)
                 };
@@ -334,8 +453,15 @@ impl TelemetryDb {
                 let intersects = recipients.iter().any(|t| selected.contains(t));
                 let pending = recipients.len() > 1 && !explicit;
                 let subset = recipients.iter().all(|t| selected.contains(t));
-                let included = intersects && (subset || (!comparison && !pending));
-                if intersects && !subset {
+                let early = cohort.as_ref().is_some_and(|c| {
+                    recipients.iter().any(|t| {
+                        c.entries.get(t.as_str()).is_some_and(|start| {
+                            c.earliest.get(&id).is_none_or(|time| time < start)
+                        })
+                    })
+                });
+                let included = intersects && !early && (subset || (!comparison && !pending));
+                if intersects && (!subset || early) {
                     boundary.add(item);
                 }
                 if !seed.tool {
@@ -355,6 +481,8 @@ impl TelemetryDb {
                 let runtime = item
                     .and_then(|m| m.runtime_id.clone())
                     .or_else(|| run.runtime_for(record_id));
+                let verified = run.host(record_id).map(|_| harness.as_str());
+                let (state, retry) = states.member_state(record_id, item);
                 if included {
                     assigned.add(item);
                     if *explicit {
@@ -365,15 +493,27 @@ impl TelemetryDb {
                     }
                     let key = actor.clone().unwrap_or_else(|| "unknown".into());
                     agents.entry(key).or_default().add(item);
-                    phases
-                        .entry(
-                            stage.map_or_else(
-                                || "unknown".into(),
-                                |s| format!("{s:?}").to_lowercase(),
-                            ),
-                        )
-                        .or_default()
-                        .add(item);
+                    let stage = stage
+                        .map_or_else(|| "unknown".to_owned(), |s| format!("{s:?}").to_lowercase());
+                    activity.observe(
+                        &id,
+                        &analysis::Included {
+                            actor: actor.as_deref().unwrap_or("unknown"),
+                            stage: &stage,
+                            tasks: recipients,
+                            declared: &harness,
+                            verified,
+                            measurement: item,
+                            state,
+                            retry,
+                        },
+                    );
+                    if let (Some(check), Some(plan), Some(m)) =
+                        (&mut out.plan_assessment, plan, item)
+                    {
+                        check.observe(plan, m, verified, &stage);
+                    }
+                    phases.entry(stage).or_default().add(item);
                     engines
                         .entry(runtime.clone().unwrap_or_else(|| "unknown".into()))
                         .or_default()
@@ -404,6 +544,12 @@ impl TelemetryDb {
                         runtime,
                         declared_role,
                         usage: single.finish(),
+                        state,
+                        retry: retry.then_some(true),
+                        verified_harness: verified.map(str::to_owned),
+                        provider_reported: item
+                            .and_then(|m| m.hosted_models.as_ref())
+                            .map(|m| m.provider_reported.key().to_owned()),
                     });
                 }
             }
@@ -411,6 +557,8 @@ impl TelemetryDb {
         }
         let finish =
             |m: BTreeMap<String, Sum>| m.into_iter().map(|(k, v)| (k, v.finish())).collect();
+        out.analysis = activity.finish(self, details)?;
+        out.gaps.results = out.analysis.gaps.clone();
         out.tasks = selected.into_iter().collect();
         out.assigned = assigned.finish();
         out.boundary = boundary.finish();
