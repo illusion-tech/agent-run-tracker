@@ -198,9 +198,13 @@ a lower bound without proving complete coverage.
 - **Antigravity.** The [ACP adapter](https://github.com/pingdotgg/t3code/blob/v0.1.18/packages/provider-acp/src/server/adapter.ts#L6773-L6818)
   scopes tool activity to a provider session. The tests accept only a
   unique matching planner call or an independent position and timestamp
-  witness in the same session. A live ACP session reference was visible
-  but no corresponding authorized native transcript could be identified.
-  End-to-end Antigravity import was verified with synthetic files only.
+  witness in the same session. An additional path verifies a T3 message
+  step against a full transcript and ordered response IDs in an explicit
+  ACP server log. A read-only Codex → Antigravity → Codex preview found
+  no shared tool IDs. Using the server log without manual step selection
+  reproduced the independent native usage sums on two previews. Writes,
+  duplicate IDs, wrong sessions and changed logs use synthetic fixtures.
+  This confirms the observed responses only.
 - **Coverage.** The [T3 Run view](https://github.com/pingdotgg/t3code/blob/v0.1.18/packages/contracts/src/orchestratorMcp.ts#L629-L672)
   lists at most 50 recent Runs. Older activity pages cannot recover all
   missing Run metadata. Neither model/day totals nor context occupancy

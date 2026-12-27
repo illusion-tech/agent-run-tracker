@@ -1519,8 +1519,12 @@ The T3 thread and launch identifiers are independent of ART Run IDs.
 - **Antigravity.** Use the native
   `brain/<conversation>/.system_generated/logs/` transcript. The ACP
   instance and session must agree with the evidence and canonical path.
-  Match each tool ID to one planner call. For a transcript without shared
-  tool IDs, a separately observed launch may supply an increasing
+  Match each tool ID to one planner call. For ACP with no shared tool
+  IDs, supply the full transcript and [an authorized server log](sources/antigravity_transcript.md#steps)
+  as two files. Use `acpLogIndex` for the latter when the capability
+  `timeline.acp_log_index` is present. The reader matches message steps,
+  the native user interval, the conversation and ordered response IDs.
+  Alternatively, a separately observed launch may supply an increasing
   `steps` list such as `[{"position":3,"created_at_ms":1796351970000}]`
   on the T3 Run. Verify every pair independently and supply a local
   session item. An assistant segment or an ACP turn number alone cannot
