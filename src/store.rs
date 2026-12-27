@@ -1227,10 +1227,25 @@ impl TelemetryDb {
                         SELECT DISTINCT r.owner, 'missing_t3_turn', NULL FROM t3_runs r
                         JOIN run_tasks t ON t.run_id=r.owner
                         JOIN (
-                            SELECT a.task_id, x.thread FROM t3_runs x
-                            JOIN run_tasks a ON a.run_id=x.owner
-                            GROUP BY a.task_id,x.thread
-                            HAVING MAX(x.last)-MIN(x.first)+1 != COUNT(DISTINCT x.ordinal)
+                            -- Between independent imports another work item can
+                            -- own a measured launch. Never borrow its tokens, or
+                            -- let it satisfy an explicitly requested task range.
+                            WITH linked AS (
+                                SELECT a.task_id, x.thread, x.ordinal, x.measured,
+                                       x.first, x.last
+                                FROM t3_runs x JOIN run_tasks a ON a.run_id=x.owner
+                            ), spans AS (
+                                SELECT task_id, thread, MIN(first) AS lo, MAX(last) AS hi
+                                FROM linked GROUP BY task_id, thread
+                            )
+                            SELECT s.task_id,s.thread FROM spans s
+                            JOIN linked k ON k.thread=s.thread AND k.ordinal BETWEEN s.lo AND s.hi
+                            WHERE k.task_id=s.task_id OR (k.measured AND NOT EXISTS (
+                                SELECT 1 FROM linked e WHERE e.thread=s.thread
+                                AND e.task_id=s.task_id AND k.ordinal BETWEEN e.first AND e.last
+                            ))
+                            GROUP BY s.task_id,s.thread,s.lo,s.hi
+                            HAVING s.hi-s.lo+1 != COUNT(DISTINCT k.ordinal)
                         ) missing ON missing.task_id=t.task_id AND missing.thread=r.thread
                         UNION ALL
                         SELECT DISTINCT owner, 'partial_t3_turn', NULL FROM t3_runs

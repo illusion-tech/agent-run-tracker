@@ -799,3 +799,113 @@ fn timeline_previews_tools_and_compaction_gaps() {
     );
     assert!(!preview.to_string().contains("private-"));
 }
+
+#[test]
+fn a_measured_interleaved_task_explains_an_ordinal_without_donating_usage() {
+    let (w, first) = started("timeline-interleave");
+    let mut ids = vec![first];
+    for task in ["two", "one"] {
+        success(w.run(&w.tree, &["end", "--status", "succeeded"]));
+        let run = success(w.run(
+            &w.tree,
+            &[
+                "start",
+                "--harness",
+                T3,
+                "--runtime",
+                CX,
+                "--year-month",
+                MONTH,
+                "--task",
+                &work_item(task),
+            ],
+        ));
+        ids.push(run["run_id"].as_str().unwrap().to_owned());
+    }
+    success(w.run(&w.tree, &["end", "--status", "succeeded"]));
+    let report = |task| success(command(&w, &["report", "task", &work_item(task)]));
+    for n in [1, 3, 2] {
+        let mut p = projection(&ids[n - 1]);
+        p["fromOrdinal"] = json!(n);
+        p["toOrdinal"] = json!(n);
+        p["recentRuns"] = json!([{"runId":host(n),"ordinal":n,"providerInstanceId":"codex","status":"completed","fileIndex":0}]);
+        p["items"] = json!([item(
+            n,
+            "codex",
+            "assistant_message",
+            &format!("msg_private-codex-{n:04}")
+        )]);
+        let targets = &ids[n - 1..n];
+        fs::write(w.tree.join(FILES[0]), codex_log(n)).unwrap();
+        let preview = success(ingest(&w, targets, &p, &FILES[..1], None));
+        success(ingest(
+            &w,
+            targets,
+            &p,
+            &FILES[..1],
+            preview["selection"].as_str(),
+        ));
+        if n == 3 {
+            let before = report("one");
+            assert!(before["total_tokens"].is_null());
+            assert!(before["member_work"]["total_tokens"].is_null());
+            assert!(before.to_string().contains("missing_t3_turn"));
+        }
+    }
+    success(command(&w, &["sync", "rebuild"]));
+    for (task, tokens) in [("one", 800), ("two", 400)] {
+        let r = report(task);
+        assert_eq!(r["total_tokens"], tokens, "{r}");
+        assert_eq!(r["member_work"]["total_tokens"], tokens);
+        assert!(!r.to_string().contains("missing_t3_turn"));
+    }
+}
+
+#[test]
+fn overlapping_host_windows_keep_early_turns_when_they_roll_out_of_view() {
+    let (w, id) = started("timeline-windows");
+    let mut raw = String::new();
+    let targets = [id];
+    for n in 1..=60 {
+        for line in codex_log(n).lines().skip(usize::from(n > 1)) {
+            let mut row: Value = serde_json::from_str(
+                &line.replace(&format!("private-session-{n}"), "private-session-shared"),
+            )
+            .unwrap();
+            row["ordinal"] = json!(row["ordinal"].as_u64().unwrap() + 4 * (n as u64 - 1));
+            raw.push_str(&format!("{row}\n"));
+        }
+    }
+    fs::write(w.tree.join(FILES[0]), raw).unwrap();
+    for (first, last) in [(1, 35), (31, 60)] {
+        let mut p = projection(&targets[0]);
+        p["thread"]["runCount"] = json!(last);
+        p["fromOrdinal"] = json!(first);
+        p["toOrdinal"] = json!(last);
+        p["recentRuns"]=json!((first..=last).map(|n|json!({"runId":host(n),"ordinal":n,"providerInstanceId":"codex","status":"completed","fileIndex":0})).collect::<Vec<_>>());
+        p["items"] = json!(
+            (first..=last)
+                .map(|n| item(
+                    n,
+                    "codex",
+                    "assistant_message",
+                    &format!("msg_private-codex-{n:04}")
+                ))
+                .collect::<Vec<_>>()
+        );
+        let dry = success(ingest(&w, &targets, &p, &FILES[..1], None));
+        let result = success(ingest(
+            &w,
+            &targets,
+            &p,
+            &FILES[..1],
+            dry["selection"].as_str(),
+        ));
+        assert_eq!(result["turns"], dry["turns"]);
+    }
+    success(w.run(&w.tree, &["end", "--status", "succeeded"]));
+    success(command(&w, &["sync", "rebuild"]));
+    let report = success(command(&w, &["report", "task", &work_item("one")]));
+    assert_eq!(report["request_coverage"]["observed_request_count"], 60);
+    assert_eq!(report["total_tokens"], 24000);
+}
