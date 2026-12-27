@@ -188,7 +188,12 @@ step. Each selected launch requires a distinct send. Check every matching
 native tool against the selected response interval. A contradictory tool
 match blocks the import. A missing tool match supplies no positive link.
 Reuse of a response on a different step or a send on another launch is
-rejected even across imports. The model still requires separate evidence.
+rejected even across imports. A `planner_origin` observation preserves
+opaque references to the user-input interval and native tool calls when
+available. A launch cannot span two user inputs. A tool cannot move to a
+different planner step even if a later snapshot omits the response ID.
+Explicit step selection must agree with matching tool evidence. The
+model still requires separate evidence.
 
 ## Later planner usage
 
