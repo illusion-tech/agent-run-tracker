@@ -132,3 +132,20 @@ fn a13_invalid_history_and_changed_prefix_are_rejected_atomically() {
         fs::read(w.runs().join(format!("{run}.jsonl"))).unwrap()
     );
 }
+
+#[test]
+fn history_180_requires_the_same_verified_base() {
+    let (w, id) = started("history-180");
+    log(&w, &id, true, false);
+    let f = w.tree.join("cx.jsonl");
+    fs::write(
+        &f,
+        fs::read_to_string(&f)
+            .unwrap()
+            .replace("0.179.0", "0.180.0"),
+    )
+    .unwrap();
+    let dry = success(take(&w, &id, None));
+    success(take(&w, &id, dry["selection"].as_str()));
+    success(command(&w, &["validate"]));
+}

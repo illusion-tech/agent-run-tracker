@@ -402,11 +402,13 @@ pub(super) fn execute(
                 }
                 if s.source == CODEX_DESKTOP {
                     value["guarded_import"]["native_tools"] = json!("scoped_attempts");
+                    value["guarded_import"]["sampling_versions"] = json!(agent_run_tracker::observations::CODEX_SAMPLING_VERSIONS);
+                    value["guarded_import"]["history_versions"] = json!(agent_run_tracker::observations::CODEX_HISTORY_VERSIONS);
                     value["guarded_import"]["code_mode"] = json!({"runtime_version":"0.180.0","results":"script_and_wait","poll":"nonterminal_poll"});
                     value["guarded_import"]["turn_evidence"] = json!({
                         "source": "t3_thread_read", "schema_version": 4,
                         "stdin": true, "bounds": "native_turn_or_active_prefix",
-                        "runtime_version": "0.180.0"
+                        "runtime_version": "0.180.0","compatible_numbered_records": ">=0.180.0,<1.0.0","interrupted_prefix":true
                     });
                 }
                 value["integration"] = json!(match s.source {

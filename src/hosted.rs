@@ -563,8 +563,9 @@ impl Guard {
                             || m.history_base.as_ref() != branch.map(|b| &b.base)
                             || branch.is_some_and(|b| {
                                 position != b.base.end_ordinal_exclusive
-                                    || m.cli_version.as_ref().and_then(Value::as_str)
-                                        != Some(observations::CODEX_SAMPLING_VERSION)
+                                    || !m.cli_version.as_ref().and_then(Value::as_str).is_some_and(
+                                        |v| observations::CODEX_HISTORY_VERSIONS.contains(&v),
+                                    )
                             })
                             || m.forked_from_ordinal_exclusive.is_some()
                             || m.forked_from_id.is_some()
@@ -836,7 +837,10 @@ impl Guard {
             let sampling = diagnostics
                 .and_then(|d| d.sampling.get(&witness.position))
                 .filter(|_| {
-                    member.runtime_version.as_deref() == Some(observations::CODEX_SAMPLING_VERSION)
+                    member
+                        .runtime_version
+                        .as_deref()
+                        .is_some_and(|v| observations::CODEX_SAMPLING_VERSIONS.contains(&v))
                 })
                 .map(|s| {
                     choices.push(json!({
