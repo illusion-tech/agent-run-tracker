@@ -269,7 +269,7 @@ fn a_foreign_database_at_the_catalog_path_keeps_its_bytes() {
 
 #[test]
 fn a_catalog_of_an_earlier_rule_is_never_used() {
-    for previous in [10, 11, 12, 13, 14] {
+    for previous in 10..=15 {
         assert_catalog_rebuilt(previous);
     }
 }
@@ -299,7 +299,8 @@ fn assert_catalog_rebuilt(previous: u32) {
     assert_eq!(changed, 1);
     // Keep the old stream-rule regression and cover the last catalog
     // that could not index the two native aliases of a Codex meter
-    // or the digest claim of a native Claude message.
+    // or the digest claim of a native Claude message. Version 15
+    // predates the native planner tool and input interval claims.
     conn.pragma_update(None, "user_version", previous).unwrap();
     drop(conn);
     // A reader does not use it, and a writer rebuilds it.
@@ -317,7 +318,7 @@ fn assert_catalog_rebuilt(previous: u32) {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!((version, earlier), (15, 0));
+    assert_eq!((version, earlier), (16, 0));
     drop(conn);
     assert_eq!(report(&root), expected);
 }
