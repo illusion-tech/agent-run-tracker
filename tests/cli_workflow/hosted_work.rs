@@ -808,6 +808,131 @@ fn self_verification_and_unconfirmed_independence_do_not_supply_an_independent_p
 }
 
 #[test]
+fn a_verdict_reached_before_the_reviewers_repair_stays_independent_and_a_recheck_does_not() {
+    let w = Workspace::new("work-recheck");
+    w.declare(&w.tree);
+    let a = start(&w, AG, "implementation");
+    let mut launch = ag(&a);
+    launch.as_object_mut().unwrap().remove("delegation");
+    launch["agent_ref"] = json!("root");
+    fs::write(w.tree.join("ag.jsonl"), ANTI.replace("500", "100")).unwrap();
+    ingest_child(&w, &a, "root", launch);
+    close(&w);
+    let b = start(&w, CX, "review");
+    fs::write(w.tree.join("cx.json"), cx(&b).to_string()).unwrap();
+    configured(&w, true, true);
+    // The review states 1796351970000. The last record states no time.
+    let mut log = fs::read_to_string(w.tree.join("cx.jsonl")).unwrap();
+    let first: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+    let mut requests = vec![json!({"position":2,"response_id":"private-response"})];
+    for (ordinal, response, input, at) in [
+        (3, "private-fix", 200, Some(1796351971000_i64)),
+        (4, "private-verify", 150, Some(1796351972000_i64)),
+        (5, "private-untimed", 50, None),
+    ] {
+        let mut record = first.clone();
+        record["ordinal"] = json!(ordinal);
+        if let Some(ms) = at {
+            record["timestamp_ms"] = json!(ms);
+        } else {
+            record.as_object_mut().unwrap().remove("timestamp_ms");
+        }
+        record["payload"]["response_id"] = json!(response);
+        record["payload"]["usage"]["input_tokens"] = json!(input);
+        log.push_str(&format!("{record}\n"));
+        requests.push(json!({"position":ordinal,"response_id":response}));
+    }
+    fs::write(w.tree.join("cx.jsonl"), log).unwrap();
+    let mut proof_b = cx(&b);
+    proof_b["from"] = json!(2);
+    proof_b["to"] = json!(5);
+    proof_b["requests"] = json!(requests);
+    fs::write(w.tree.join("cx.json"), proof_b.to_string()).unwrap();
+    let args = [
+        "codex",
+        "--runtime",
+        CX,
+        "--run",
+        &b,
+        "--year-month",
+        MONTH,
+        "--file",
+        "cx.jsonl",
+        "--from-ordinal",
+        "2",
+        "--to-ordinal",
+        "5",
+        "--evidence-file",
+        "cx.json",
+    ];
+    let dry = success(command(
+        &w,
+        &[&["ingest", "inspect"][..], &args, &["--harness", T3]].concat(),
+    ));
+    success(command(
+        &w,
+        &[
+            &["ingest"][..],
+            &args,
+            &["--expect-selection", dry["selection"].as_str().unwrap()],
+        ]
+        .concat(),
+    ));
+    close(&w);
+    let data = rows(&w);
+    let member = |n| data.iter().find(|x| x["usage"]["tokens"] == n).unwrap();
+    let (patch, review, fix) = (member(200), member(400), member(300));
+    let (verify, untimed) = (member(250), member(150));
+    write(
+        &w,
+        &b,
+        &change(
+            "phases",
+            "bind",
+            vec![
+                phase(review, "review"),
+                phase(fix, "repair"),
+                phase(verify, "verification"),
+            ],
+        ),
+    );
+    let verdict = |label: &str, reviewer: &Value, decision: &str, at: i64| {
+        let mut claim = proof(patch, label, accept(reviewer));
+        claim["claim"]["verdict"] = json!(decision);
+        claim["occurred_at_ms"] = json!(at);
+        claim
+    };
+    let view = || task(&w)["member_work"]["analysis"]["outputs"][0].clone();
+    // One millisecond before the reviewer's first repair record.
+    write(&w, &a, &verdict("first", review, "changes", 1796351970999));
+    let early = view();
+    assert_eq!(early["independent_acceptance"], "changes");
+    assert_eq!(early["self_checks"], 0);
+    assert_eq!(early["reviewers"], json!([format!("{b}:root")]));
+    // A tie with that record cannot prove that the verdict came first.
+    write(&w, &a, &verdict("tie", review, "pass", 1796351971000));
+    assert_eq!(view()["self_checks"], 1);
+    // The cited record follows the repair, whatever time the claim states.
+    write(&w, &a, &verdict("recheck", verify, "pass", 1796351970999));
+    let rechecked = view();
+    assert_eq!(rechecked["self_checks"], 2);
+    assert_eq!(rechecked["acceptance"], "conflicting");
+    assert_eq!(rechecked["independent_acceptance"], "changes");
+    // A repair record without a native time may precede the first verdict.
+    write(
+        &w,
+        &b,
+        &change("late-phase", "bind", vec![phase(untimed, "repair")]),
+    );
+    rebuild(&w);
+    let unordered = view();
+    assert_eq!(unordered["independent_acceptance"], "unknown");
+    assert_eq!(unordered["self_checks"], 2);
+    let gaps = success(command(&w, &["report", "doctor"]))["member_gaps"]["results"].clone();
+    assert_eq!(gaps["missing_independent_review"], 1);
+}
+
+#[test]
 fn both_languages_report_delivery_handoff_and_plan_coverage() {
     let (w, a, _b, first, review) = handoff_pair("work-languages");
     write(

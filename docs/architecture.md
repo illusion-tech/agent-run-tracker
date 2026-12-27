@@ -1163,11 +1163,23 @@ The current report evaluates both ends again. A reassignment can detach
 a receipt. Delivery, adoption, review verdict and independence are
 separate decisions. Keep opposing decisions visible. Require an explicit
 independence attestation and a distinct known review or verification
-agent. Inspect repairs on the same item across all storing Runs, including
-delegated work and bound repair links. An agent that contributed to the
-output or participated in repair counts as a self-check. In the current
-view this conservative rule also applies to earlier reviews by that
-repairer. Historical cohorts retain their frozen acceptance evidence.
+agent. An agent that contributed to the output counts as a self-check.
+Inspect repairs on the same item across all storing Runs, including
+delegated work and bound repair links. A verdict reached once its
+reviewer had begun such a repair is that reviewer's own recheck and
+counts as a self-check. An earlier verdict keeps its standing.
+
+Order the two by native times alone: the start, end and record time
+that a source states for a request, and the start and end of a tool
+call. Place the verdict at the later of its occurrence time and the
+latest time of the cited record. The occurrence time is the operator's
+statement on the clock of those records. It can move a verdict later,
+never before the cited record. Place the repair at the earliest time
+stated by any of its records. A tie is a recheck. So is a cited record
+that belongs to the repair. A repair record without a native time leaves
+an otherwise earlier verdict unordered. Count that verdict neither as a
+self-check nor as independent. Registration time and arrival order never
+decide. Historical cohorts retain their frozen acceptance evidence.
 
 Project the same selected members by agent, phase, runtime, declared
 entry surface, verified entry surface and reported model. A missing value

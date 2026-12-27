@@ -347,6 +347,37 @@ impl Accumulator {
 }
 
 impl TelemetryDb {
+    /// Every start and end stated for each observed tool attempt of a Run,
+    /// by member key. Conflicting results keep all their times.
+    pub(super) fn attempt_times(&self, run: &str) -> Result<HashMap<String, Vec<i64>>, String> {
+        let mut keys = Vec::new();
+        let mut times = HashMap::<PublicAnchor, Vec<i64>>::new();
+        for fact in self.observations(run, false)? {
+            let ExecutionFact::Outcome(f) = &fact else {
+                continue;
+            };
+            match f.as_ref() {
+                Fact::ToolAttempt { attempt, .. } => {
+                    keys.push((fact.clone().event(run, 0).ingest_event_id, attempt.clone()));
+                }
+                Fact::ToolResult {
+                    attempt,
+                    started_at_ms,
+                    ended_at_ms,
+                    ..
+                } => times
+                    .entry(attempt.clone())
+                    .or_default()
+                    .extend(started_at_ms.iter().chain(ended_at_ms)),
+                _ => (),
+            }
+        }
+        Ok(keys
+            .into_iter()
+            .map(|(key, attempt)| (key, times.get(&attempt).cloned().unwrap_or_default()))
+            .collect())
+    }
+
     pub fn run_outcomes(&self, run: &str, known: bool) -> Result<Report, String> {
         let mut acc = Accumulator::default();
         acc.load(self, run)?;
@@ -354,5 +385,47 @@ impl TelemetryDb {
             acc.observe(run, &item);
         }
         Ok(acc.finish(known, links::Redo::default()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::outcomes::State;
+
+    #[test]
+    fn attempt_times_use_the_member_key_and_keep_every_stated_time() {
+        let run = "run_01k6z8f7q2w9x4m3n5p6q7r8sa";
+        let anchor = |name: &str| PublicAnchor::derive("art-test", name);
+        let attempt = |name: &str| Fact::ToolAttempt {
+            scope: anchor("scope"),
+            call: anchor(&format!("call-{name}")),
+            attempt: anchor(name),
+            request: None,
+        };
+        let result = |name: &str, started_at_ms, ended_at_ms| Fact::ToolResult {
+            attempt: anchor(name),
+            state: State::Succeeded,
+            exit: None,
+            started_at_ms,
+            ended_at_ms,
+        };
+        let events: Vec<_> = [
+            attempt("timed"),
+            result("timed", Some(100), Some(110)),
+            result("timed", Some(90), None),
+            attempt("pending"),
+        ]
+        .into_iter()
+        .map(|f| ExecutionFact::Outcome(Box::new(f)).event(run, 5))
+        .collect();
+        let mut db = TelemetryDb::open_in_memory().unwrap();
+        db.ingest_events(&events).unwrap();
+        let mut times = db.attempt_times(run).unwrap();
+        assert_eq!(times.len(), 2);
+        let mut timed = times.remove(&events[0].ingest_event_id).unwrap();
+        timed.sort_unstable();
+        assert_eq!(timed, [90, 100, 110]);
+        assert!(times[&events[3].ingest_event_id].is_empty());
     }
 }
