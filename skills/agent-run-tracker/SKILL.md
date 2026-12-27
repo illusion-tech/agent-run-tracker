@@ -194,7 +194,11 @@ thread. A turn count cannot stand in for a request count.
 Respect `inspect_only`. For T3, preview an authorized explicit native
 file and range with the same host and engine. When the source advertises
 `guarded_import`, follow the [hosted procedure](references/ingestion.md#hosted-t3-requests).
-Keep the runtime version separate from the host version. Omit unknown
+If `guarded_import.turn_evidence` is available, [collect the selected
+Codex turn](references/ingestion.md#collect-a-t3-codex-turn) using one
+T3 item and the original file. A running prefix can be extended after
+the turn completes. Keep the runtime version separate from the host
+version. Omit unknown
 declarations. Report observed requests separately and leave the total unknown when
 `request_coverage.exact_request_count` is null. Check the data repository
 pin before using any new event kind.
@@ -207,8 +211,9 @@ selected file. Keep the configured, requested and provider-reported
 models separate. Report a missing provider model as unknown.
 On builds supporting guarded corrections, check the [versioned import
 rules](references/ingestion.md#hosted-t3-requests) for a Codex revert
-or a revised planner measurement. If a recorded tool attempt has no
-confirmed outcome, obtain its result or declare the
+or a revised planner measurement. A `nonterminal_poll` is a resolved
+wait that observed a running cell. If a tool attempt remains pending,
+unknown or disputed, obtain its result or declare the
 [tool gap](references/ingestion.md#finish-once).
 
 On releases with `report task --members`, [inspect assignments](references/ingestion.md#fixed-members)

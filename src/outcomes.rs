@@ -10,6 +10,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum State {
+    /// A completed Code Mode wait observed a running cell.
+    NonterminalPoll,
     Pending,
     Unknown,
     Succeeded,
@@ -23,6 +25,7 @@ pub enum State {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
+    NonterminalPoll,
     Pending,
     Unknown,
     Succeeded,
@@ -35,7 +38,13 @@ pub enum Outcome {
 
 impl Outcome {
     pub fn confirmed(self) -> bool {
-        !matches!(self, Self::Pending | Self::Unknown | Self::Conflict)
+        !matches!(
+            self,
+            Self::Pending | Self::Unknown | Self::Conflict | Self::NonterminalPoll
+        )
+    }
+    pub(crate) fn resolved_tool(self) -> bool {
+        self.confirmed() || self == Self::NonterminalPoll
     }
 }
 
@@ -58,6 +67,7 @@ impl States {
         let mut terminals = self.0.iter().filter_map(|s| {
             Some(match s {
                 State::Pending | State::Unknown => return None,
+                State::NonterminalPoll => Outcome::NonterminalPoll,
                 State::Succeeded => Outcome::Succeeded,
                 State::Failed => Outcome::Failed,
                 State::Incomplete => Outcome::Incomplete,
@@ -120,6 +130,16 @@ impl From<i32> for Exit {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "observation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Fact {
+    /// A verified prefix or closed root turn. These references never add usage.
+    CodexTurn {
+        subject: PublicAnchor,
+        host_run: PublicAnchor,
+        native_turn: PublicAnchor,
+        first: u64,
+        last: u64,
+        closed: bool,
+        compactions: Vec<PublicAnchor>,
+    },
     RequestResult {
         subject: PublicAnchor,
         basis: Basis,
@@ -162,6 +182,12 @@ pub(crate) const KEYS: &[&str] = &[
     "kind",
     "observation",
     "subject",
+    "host_run",
+    "native_turn",
+    "first",
+    "last",
+    "closed",
+    "compactions",
     "basis",
     "state",
     "exit",
@@ -224,18 +250,48 @@ impl Fact {
             Self::ToolResult {
                 started_at_ms,
                 ended_at_ms,
+                state,
+                exit,
                 ..
             } => {
-                started_at_ms.is_none_or(|s| s >= 0)
+                (*state != State::NonterminalPoll || (exit.is_none() && ended_at_ms.is_none()))
+                    && started_at_ms.is_none_or(|s| s >= 0)
                     && ended_at_ms.is_none_or(|e| e >= 0)
                     && started_at_ms.zip(*ended_at_ms).is_none_or(|(s, e)| s <= e)
             }
+            Self::CodexTurn {
+                first,
+                last,
+                compactions,
+                ..
+            } => first < last && compactions.windows(2).all(|a| a[0] < a[1]),
+            Self::RequestResult {
+                state: State::NonterminalPoll,
+                ..
+            } => false,
             Self::RequestResult { .. }
             | Self::ToolAttempt { .. }
             | Self::CodexToolPosition { .. } => true,
         }
     }
     pub(crate) fn claims(&self) -> Vec<Claim> {
+        if let Self::CodexTurn {
+            host_run,
+            native_turn,
+            ..
+        } = self
+        {
+            return vec![
+                Claim::Message {
+                    source: "art-t3-run".into(),
+                    message: host_run.to_string(),
+                },
+                Claim::Message {
+                    source: "art-codex-turn".into(),
+                    message: native_turn.to_string(),
+                },
+            ];
+        }
         if let Self::CodexToolPosition {
             thread,
             log,
@@ -286,7 +342,7 @@ impl ToolProgress {
     pub fn unresolved(&self) -> bool {
         self.0
             .values()
-            .any(|states| !states.resolve(Outcome::Pending).confirmed())
+            .any(|states| !states.resolve(Outcome::Pending).resolved_tool())
     }
 }
 
@@ -309,6 +365,10 @@ pub(crate) fn check_run(records: &HashMap<String, EventEnvelope>) -> Result<(), 
     let mut requests = HashMap::new();
     let mut scopes = HashMap::new();
     let mut launches = HashMap::new();
+    let mut roots = HashMap::new();
+    let mut turns = HashMap::new();
+    let mut host_runs = HashMap::new();
+    let mut windows = std::collections::BTreeMap::new();
     let mut positions = HashSet::new();
     let mut attempts = HashMap::new();
     let mut calls = HashMap::new();
@@ -320,6 +380,15 @@ pub(crate) fn check_run(records: &HashMap<String, EventEnvelope>) -> Result<(), 
             let thread = key.anchor().ok_or("invalid_outcome_member")?;
             let owner = scope(&m.instance, &m.session, thread);
             if m.runtime_id == CODEX {
+                if m.agent_ref == "root"
+                    && m.history.is_none()
+                    && let RecordKey::CodexDesktop {
+                        record: DesktopRecord::Position(n),
+                        ..
+                    } = &key
+                {
+                    roots.insert(m.subject(), *n);
+                }
                 let log = m.history.as_ref().map(|h| &h.log);
                 launches.insert(
                     (thread.clone(), log),
@@ -349,6 +418,30 @@ pub(crate) fn check_run(records: &HashMap<String, EventEnvelope>) -> Result<(), 
     }
     for f in records.values().filter_map(fact) {
         match f {
+            Fact::CodexTurn {
+                subject,
+                host_run,
+                native_turn,
+                first,
+                last,
+                closed,
+                compactions,
+            } => {
+                let binding = (subject, host_run, first);
+                if !roots.get(subject).is_some_and(|n| first < n && n <= last)
+                    || turns
+                        .insert(native_turn, binding)
+                        .is_some_and(|old| old != binding)
+                    || host_runs
+                        .insert(host_run, native_turn)
+                        .is_some_and(|old| old != native_turn)
+                    || windows
+                        .insert((*first, *last), (native_turn, *closed, compactions))
+                        .is_some()
+                {
+                    return Err("invalid_codex_turn");
+                }
+            }
             Fact::RequestResult { subject, basis, .. } => {
                 let (_, runtime) = requests.get(subject).ok_or("unbound_request_result")?;
                 if !matches!(
@@ -400,6 +493,17 @@ pub(crate) fn check_run(records: &HashMap<String, EventEnvelope>) -> Result<(), 
             Fact::ToolResult { .. } | Fact::CodexToolPosition { .. } => (),
         }
     }
+    let mut previous: Option<(&PublicAnchor, u64, bool, &[PublicAnchor])> = None;
+    for ((first, last), (turn, closed, ids)) in windows {
+        if let Some((old, end, done, markers)) = previous
+            && ((turn != old && first <= end)
+                || (turn == old
+                    && (done || markers.iter().any(|id| ids.binary_search(id).is_err()))))
+        {
+            return Err("invalid_codex_turn");
+        }
+        previous = Some((turn, last, closed, ids));
+    }
     let mut native_calls = HashMap::new();
     for f in records.values().filter_map(fact) {
         if let Fact::CodexToolPosition {
@@ -431,6 +535,19 @@ pub(crate) fn check_run(records: &HashMap<String, EventEnvelope>) -> Result<(), 
             && !attempts.contains_key(attempt)
         {
             return Err("unbound_tool_result");
+        }
+    }
+    for f in records.values().filter_map(fact) {
+        if let Fact::ToolResult {
+            attempt,
+            state: State::NonterminalPoll,
+            ..
+        } = f
+            && !attempts.get(attempt).is_some_and(|call| {
+                native_calls.contains_key(call) && native_attempt(call) == *attempt
+            })
+        {
+            return Err("invalid_tool_attempt");
         }
     }
     // A previously supplied, unrelated attempt label cannot silently turn a

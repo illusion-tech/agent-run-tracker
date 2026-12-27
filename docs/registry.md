@@ -31,7 +31,7 @@ price reaches a consumer through the next ART release that the consumer adopts.
 | `art run start --harness`, `art run restore --harness` | Declared | Rejected before any write unless the harness registry holds the exact ID. |
 | `harness_id` of a Run's `run_started` record | Declared at `run start` | `art validate` fails a Run that names an unregistered harness (`unregistered_harness`). |
 | `art run start --runtime` and `root_runtime_declared` | Declared for the root agent | Both start and validation require an exact runtime ID. |
-| `hosted_member` | An independently recorded launch matched to a native request | The declared engine must match the selected reader and the native key. Only root work is constrained by the root declaration. |
+| `hosted_member` | An independent launch or T3 activity item matched to a native request | The declared engine must match the selected reader and the native key. Only root work is constrained by the root declaration. |
 | `codex_meter` | A verified direct `openai/codex/cli` process running `openai/codex` 0.179.0 | Both native formats can describe one process. Its primary source establishes neither a different entry surface nor a provider model. |
 | `codex_sampling` | Configuration and client selection on a bound Codex 0.179.0 request | Resolve each layer independently. A missing selection stays unknown even if the adapter found a turn model. |
 | `member_change` | Independent evidence for a fixed request or tool attempt | Check the original owner, target Run and declared dataset. Reassignment never substitutes an engine, provider model or commit identity. |
@@ -177,13 +177,15 @@ No web surface is registered for this product. Commit trailers keep their
 existing meaning and spelling.
 
 Check the reader separately with `ingest capabilities`. For this surface
-`guarded_import.launch_versions` advertises versions 1 and 3 for Codex
+`guarded_import.launch_versions` advertises versions 1, 3 and 4 for Codex
 and versions 1 and 2 for Antigravity. The numbers describe private
 launch formats. They are independent of the registry and public event
 schema versions. For mixed Codex ranges check for
 `guarded_import.native_tools = "scoped_attempts"` in addition to the
-launch version. This capability does not imply a T3 export or automatic
-discovery of sessions.
+launch version. For version 4 check `guarded_import.turn_evidence`
+before [selecting a Codex turn](cli-design.md#select-a-codex-turn-from-t3).
+The reader needs a projection of the host activity and an explicit
+native file. Session discovery stays disabled.
 
 ## 3. Model Registry
 

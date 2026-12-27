@@ -55,7 +55,85 @@ pass `--year-month`. Get permission to read the full file including the
 prefix and any later records used to correlate results. T3 enables no
 automatic directory search.
 
-If the advertised scope is `bounded_requests`, use an independent, private
+### Collect a T3 Codex turn
+
+For a T3 Code Desktop task with root runtime `openai/codex`, first
+check for `guarded_import.turn_evidence.schema_version = 4` and the
+advertised runtime version 0.180.0. A new task needs the ordinary
+authorized ART Run with its own task ID, host and runtime. Use the
+returned ART Run ID as `$run`. A single ART Run can span more than one
+T3 Run in that thread. Only select work belonging to the task.
+
+1. In T3 use `t3_thread_read` on the verified thread. Ask for
+   `view: "messages"` and `maxCharsPerItem: 1`. Set `runLimit` and
+   `limit` to include the intended Run and item. Use `view: "activity"`
+   if you need a command or dynamic tool. Work in memory. Do not save
+   the response or print its contents.
+2. Match one entry in `recentRuns` and one completed local item in
+   `items` by the exact same `runId`. For the current task check
+   `thread.activeRunId`. For a past Run verify its ID independently.
+   Do not choose by proximity or assume the most recent Run belongs
+   to this task. Use an `assistant_message`, `command_execution` or
+   `dynamic_tool` with a `turn-item:provider:codex:native-item:` ID.
+   A fabricated or inherited item cannot establish a turn.
+3. Project the minimum input. This JavaScript example takes the
+   structured T3 result as `view`. Supply the observed IDs unchanged.
+   Keep the returned JSON private.
+
+```js
+function turnProof(view, artRun, hostRun, itemId) {
+  const { threadId, activeRunId } = view.thread
+  const runs = view.recentRuns.filter(r => r.runId === hostRun)
+  const items = view.items.filter(i => i.runId === hostRun && i.itemId === itemId)
+  if (runs.length !== 1 || items.length !== 1) throw Error("Ambiguous selection")
+  const { runId, ordinal, providerInstanceId, status } = runs[0]
+  const { type, visibility } = items[0]
+  if (visibility != null && visibility !== "local") throw Error("Nonlocal item")
+  return JSON.stringify({
+    schema_version: 4, run_id: artRun, thread: { threadId, activeRunId },
+    run: { runId, ordinal, providerInstanceId, status },
+    item: { runId, type, itemId, visibility }
+  })
+}
+```
+
+4. Verify the original authorized `$log` by its `session_meta` header.
+   For a current root, check `id` and `session_id` against the observed
+   Codex thread and session. The two must agree. The T3 thread ID is
+   separate. A path or an environment variable alone proves no bounds.
+5. Feed the same private UTF-8 input to both commands on stdin
+   (8192 bytes maximum). Alternatively pass its private local path in
+   place of `-`. Omit ordinal bounds. For an earlier month include
+   `--year-month` twice.
+
+```sh
+art --json --repo "$repo" --data-repo "$data" ingest inspect codex \
+  --run "$run" --harness t3tools/t3code/desktop --runtime openai/codex \
+  --file "$log" --evidence-file -
+# Only after checking the preview and confirming authorization to write
+art --json --repo "$repo" --data-repo "$data" ingest codex \
+  --run "$run" --runtime openai/codex --file "$log" \
+  --evidence-file - --expect-selection "$selection"
+```
+
+Check `binding.basis` for `t3_native_item_and_turn`, the inclusive
+`binding.codex_turn` bounds, `binding.observed_usage`, tool results,
+gaps and redaction. Use the local selection from that exact preview.
+If a match is missing, wait for the completed item and its usage
+to persist or leave a gap. Never guess an ID or supply token amounts.
+
+For `running` select a completed item after a usage row. Expect
+`active_prefix: true` and a projected `uncollected_tail` gap.
+Do not finalize that prefix or add the projected gap to the end by
+hand. Once T3 reports `completed`, obtain fresh metadata for the same
+host Run, repeat the preview and import with its new selection. This
+can be done on a later authorized turn, even after the ART Run ends.
+A missing compaction measurement leaves its own gap. Use the task
+report for deduplicated usage. Never sum successive previews.
+
+### Other hosted launches
+
+For other `bounded_requests` imports, use an independent, private
 launch observation supplied by the operator. For Antigravity tools or
 pending requests, require version 2 in `guarded_import.launch_versions`.
 Verify the host thread, provider instance and native session separately.
@@ -255,7 +333,7 @@ Set `$status` to the actual outcome: `succeeded`, `failed`, `cancelled`,
 | Situation | Arguments after `art --json run end --status "$status"` |
 | --- | --- |
 | Coverage is confirmed | `--completeness complete` |
-| Only the request that ran the import, or the open turn of a cloud session, is still pending | `--completeness partial --gap-reason uncollected_tail` |
+| Only the request that ran a regular import, or the open turn of a cloud session, is still pending | `--completeness partial --gap-reason uncollected_tail` |
 | A guarded tool attempt is pending, unknown or disputed | `--completeness partial --gap-reason unresolved_tool_results` |
 | A regular import still reports pending requests or tools | `--completeness partial --gap-reason missing_response_records` |
 | No reader supports the export | `--completeness partial --gap-reason unsupported_harness_adapter` |

@@ -9,11 +9,15 @@ than `v0.3.0` and does not support this source. It can accept the file and
 import nothing, so update it first.
 
 For T3 Code Desktop use the [hosted procedure](../ingestion.md#hosted-t3-requests)
-with an authorized explicit file. Require native ordinals and a separate
-launch observation. The native version belongs in `identity.runtime_version`.
-Check `guarded_import.native_tools` for mixed ranges. A scoped attempt
-belongs to its initiation range. A statusless output counts as unknown
-on this path. Check `binding.native_tools` and re-preview for late results.
+with an authorized explicit file and native ordinals. On Codex 0.180.0
+check for [T3 turn evidence](../ingestion.md#collect-a-t3-codex-turn)
+before requesting a per-response launch record. The native version
+belongs in `identity.runtime_version`. Check `guarded_import.native_tools`
+for mixed ranges. A scoped attempt belongs to its initiation range.
+With `guarded_import.code_mode`, the reader can confirm script results
+from the runtime header. A wait that saw a running cell is counted in
+`binding.native_tools.nonterminal_polls`. It confirms no script outcome.
+Leave other unsupported results unknown. Re-preview for late results.
 An environment variable or a matching thread alone cannot identify the
 host's individual requests.
 

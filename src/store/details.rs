@@ -406,6 +406,11 @@ impl TelemetryDb {
                         ended_at_ms: row.get(10)?,
                         binding_missing_usage,
                         missing_usage: binding_missing_usage
+                            || (row.get::<_, String>(8)? == crate::identity::T3_DESKTOP
+                                && super::declares_gap(
+                                    gap_reason.as_deref(),
+                                    crate::pending_state::UNCOLLECTED_TAIL,
+                                ))
                             || ["codex_compaction_unverified", "missing_compaction_response"]
                                 .iter()
                                 .any(|reason| super::declares_gap(gap_reason.as_deref(), reason)),

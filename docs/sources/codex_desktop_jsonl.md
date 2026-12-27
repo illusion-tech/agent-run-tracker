@@ -79,8 +79,18 @@ replace a native anchor. Confirm authorization for the prefix and any
 out-of-range results the reader needs. No T3 directory lookup or unbound
 import is supported. The direct CLI format is a different source.
 
-[Guarded T3 imports](../cli-design.md#guarded-t3-imports) require explicit
-ordinals and per-request response evidence. A native child under the same
+[Guarded T3 imports](../cli-design.md#guarded-t3-imports) require native
+ordinals and per-request response IDs. A [T3 activity item](../cli-design.md#select-a-codex-turn-from-t3)
+can identify the root turn in a numbered 0.180.0 log with `source=vscode`,
+`thread_source=user` and identical header session and thread IDs.
+Match `assistant_message` to `AgentMessage`, `command_execution` to
+`CommandExecution` or `dynamic_tool` to `McpToolCall` by exact native ID.
+A host completion alone supplies no token amounts. Require a contiguous
+window, a matching root turn and unique response identities. Import
+only native request deltas. A compaction's `latest_token_usage_record`
+can refer to an earlier request. Never count it as a new response.
+
+A native child under the same
 host thread also needs matching parent and child thread references in an
 independent delegation observation. A rollback marker, a fork or a missing
 initial baseline blocks this write path. Unnumbered files and usage
@@ -138,9 +148,10 @@ even beyond the bound.
   for web search updates. A position alone is insufficient. Preserve
   identified local shell, tool search and image generation attempts as
   unknown where the source lacks a supported result mapping.
-- The invocation status describes generation of the call. An output
-  without a structured execution result is unknown even if its text looks
-  successful. A missing output or an explicit running state is pending
+- The invocation status describes generation of the call. Ordinary
+  output text cannot prove execution. Without an explicit result or
+  the versioned Code Mode header below, an output stays unknown.
+  A missing output or an explicit running state is pending
   until resolved or finalized. Finalization turns remaining pending
   observations into unknowns. Keep contradictory terminals as a conflict.
 - Reuse the original instance, session, thread and call identity.
@@ -152,7 +163,21 @@ even beyond the bound.
   A verified thread can identify the agent even when there is no
   association with an individual response.
 
-The direct reader retains the pending and completion policy below.
+For Codex 0.180.0 Code Mode, require the native custom `exec` or function
+`wait` shapes and a matching output. The runtime [inserts a separate
+header](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/tools/code_mode/output.rs#L20-L70)
+before script content. Read only that exact first text part or the
+header alone. The [runtime state](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/tools/code_mode/mod.rs#L325-L338)
+determines success, failure, termination or a live cell. Do not inspect
+the script body for these strings. Nested commands and MCP calls have
+their own outcomes. A successful script does not certify them.
+
+A yielded script remains pending. A wait that returned a live cell is
+a distinct `nonterminal_poll`. Match a later terminal wait to one earlier
+yield in the same turn by exact cell ID including generation. Retain
+both initiations and resolve the script without deriving an end time
+from the wait. Overlapping or conflicting native identities fail the
+selection. The ordinary direct reader retains the policy below.
 
 ### Pending tools and the last line
 

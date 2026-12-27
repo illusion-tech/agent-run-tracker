@@ -254,9 +254,12 @@ art registry lookup --harness "Codex"
 Development builds with `registry check --runtime` can also record a
 root engine declaration and preview a T3 Code Desktop session. Check
 [the host and source combination](docs/cli-design.md#log-ingestion-art-ingest)
-before reading a file. With independent launch evidence, preview
-[guarded T3 imports](docs/cli-design.md#guarded-t3-imports). For
-Antigravity, launch version 2 can also retain tool attempts awaiting results.
+before reading a file. With Codex 0.180.0, a matching T3 activity item can
+[select one root turn](docs/cli-design.md#select-a-codex-turn-from-t3).
+Preview the observed token counts, collect a running turn through a
+completed item and import the remainder once the turn ends. See
+[guarded T3 imports](docs/cli-design.md#guarded-t3-imports) for other
+launch records. Antigravity version 2 evidence also covers pending tools.
 Compare the work with `report breakdown --by runtime` or `--by agent`.
 If an independent upstream inventory or an OpenAI response receipt is
 available, [preview the evidence](docs/cli-design.md#independent-request-evidence)

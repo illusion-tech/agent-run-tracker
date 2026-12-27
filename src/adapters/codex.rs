@@ -148,6 +148,7 @@ enum ReadMode {
 
 #[derive(Debug, Default)]
 pub struct HostedTools {
+    pub nonterminal_polls: usize,
     pub facts: Vec<crate::outcomes::Fact>,
     pub attempts: usize,
     pub unknown: usize,

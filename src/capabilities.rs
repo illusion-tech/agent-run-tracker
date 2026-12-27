@@ -371,12 +371,18 @@ pub(super) fn execute(
             if harness == T3 {
                 value["guarded_import"] = json!({
                     "scope": "bounded_requests",
-                    "launch_versions": if s.source == ANTIGRAVITY { [1, 2] } else { [1, 3] },
+                    "launch_versions": if s.source == ANTIGRAVITY { json!([1, 2]) } else { json!([1, 3, 4]) },
                     "requires": ["--run", "--runtime", "--evidence-file", "--expect-selection","--repo","--data-repo"],
                     "range": if s.source == CODEX_DESKTOP { "ordinal" } else { "step_index" }
                 });
                 if s.source == CODEX_DESKTOP {
                     value["guarded_import"]["native_tools"] = json!("scoped_attempts");
+                    value["guarded_import"]["code_mode"] = json!({"runtime_version":"0.180.0","results":"script_and_wait","poll":"nonterminal_poll"});
+                    value["guarded_import"]["turn_evidence"] = json!({
+                        "source": "t3_thread_read", "schema_version": 4,
+                        "stdin": true, "bounds": "native_turn_or_active_prefix",
+                        "runtime_version": "0.180.0"
+                    });
                 }
                 value["integration"] = json!(match s.source {
                     CODEX_DESKTOP => "app_server",
