@@ -891,7 +891,7 @@ impl Guard {
                 native_turn: t.native_turn.clone(),
                 first: l.from,
                 last: l.to,
-                closed: !activity.running(),
+                closed: activity.complete(),
                 compactions: t.compactions.clone(),
             };
             facts.push(ExecutionFact::Outcome(Box::new(fact)).event(&target.id, now));
@@ -947,9 +947,13 @@ impl Guard {
             members: records.len(),
             observed_usage: self.activity.as_ref().map(|_|turn::observed(records)).transpose().map_err(|r| r.error(cli))?,
             turn: self.activity.as_ref().map(|a| {
-                json!({
+                let mut summary=json!({
                     "from": l.from, "to": l.to, "active_prefix": a.running()
-                })
+                });
+                if !a.running() && !a.complete() {
+                    summary["interrupted"]=json!(true);
+                }
+                summary
             }),
             native_tools: diagnostics.zip(tools).map(|(d, t)| {
                 let mut counts = json!({

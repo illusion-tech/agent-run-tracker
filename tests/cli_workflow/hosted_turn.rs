@@ -568,3 +568,31 @@ fn a_late_compaction_response_settles_only_its_own_marker_even_after_run_end() {
     );
     assert_eq!(task(&w)["total_tokens"], 800);
 }
+
+#[test]
+fn interrupted_turn_preserves_verified_usage_and_never_claims_a_total() {
+    for (i, status) in ["cancelled", "failed", "interrupted"].iter().enumerate() {
+        let (w, id) = started("turn-interrupted");
+        let mut p = proof(&id, true);
+        p["run"]["status"] = json!(status);
+        let mut raw = rows();
+        if i == 1 {
+            raw.truncate(8);
+        } else {
+            raw[8] = event(8, "turn_aborted", TURN);
+        }
+        source(&w, &raw);
+        let preview = success(read(&w, &id, &p, None, &[]));
+        assert_eq!(preview["binding"]["codex_turn"]["interrupted"], true);
+        assert_eq!(preview["requests"], 2);
+        let token = preview["selection"].as_str();
+        success(read(&w, &id, &p, token, &[]));
+        assert_eq!(success(read(&w, &id, &p, token, &[]))["events_written"], 0);
+        close(&w);
+        rebuild(&w);
+        let report = task(&w);
+        assert_eq!(report["observed_input_tokens"], 600);
+        assert!(report["total_tokens"].is_null());
+        assert_eq!(report["member_work"]["assigned"]["observed_tokens"], 800);
+    }
+}
