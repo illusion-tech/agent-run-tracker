@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use std::path::Path;
 
 impl TelemetryDb {
-    fn meter_facts(&self, run: Option<&str>) -> Result<Vec<(String, Fact)>, String> {
+    pub(super) fn meter_facts(&self, run: Option<&str>) -> Result<Vec<(String, Fact)>, String> {
         let mut stmt = self
             .conn
             .prepare_cached(if run.is_some() {

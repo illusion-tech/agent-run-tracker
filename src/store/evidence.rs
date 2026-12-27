@@ -12,7 +12,11 @@ use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 impl TelemetryDb {
-    fn observations(&self, run: &str, inventory: bool) -> Result<Vec<ExecutionFact>, String> {
+    pub(super) fn observations(
+        &self,
+        run: &str,
+        inventory: bool,
+    ) -> Result<Vec<ExecutionFact>, String> {
         let read = || -> rusqlite::Result<_> {
             let mut stmt = self.conn.prepare_cached(
                 "SELECT fact FROM execution_observations WHERE owner=?1 AND inventory=?2",
@@ -82,6 +86,7 @@ impl TelemetryDb {
                     observation.receipts.push(usage::fields(&r.usage()));
                     observation.models.provider_reported.observe(r.model);
                 }
+                ExecutionFact::Outcome(_) => (),
                 _ => return Err("invalid_execution_evidence".into()),
             }
         }

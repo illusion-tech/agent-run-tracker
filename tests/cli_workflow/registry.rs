@@ -172,6 +172,14 @@ fn runtime_discovery_and_host_capabilities_are_separate_offline_checks() {
         assert_eq!(source["inspect_only"], false);
         assert_eq!(source["guarded_import"]["scope"], "bounded_requests");
         assert_eq!(
+            source["guarded_import"]["launch_versions"],
+            if source["source"] == "codex_desktop_jsonl" {
+                serde_json::json!([1])
+            } else {
+                serde_json::json!([1, 2])
+            }
+        );
+        assert_eq!(
             source["guarded_import"]["requires"][3],
             "--expect-selection"
         );

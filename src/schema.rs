@@ -542,6 +542,8 @@ pub enum ExecutionFact {
     RunInventory(Box<crate::observations::Inventory>),
     /// A generation-bound direct Codex exec or its matched native interval.
     CodexMeter(Box<crate::codex_meter::Fact>),
+    /// Independently observed state, tool attempt or retry edge.
+    Outcome(Box<crate::outcomes::Fact>),
 }
 
 impl ExecutionFact {

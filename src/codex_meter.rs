@@ -251,6 +251,9 @@ pub(crate) fn check_run(records: &HashMap<String, EventEnvelope>) -> Result<(), 
                 }
                 ledger.insert(&event.run_id, f)?;
             }
+            EventPayload::ExecutionEvidence {
+                fact: ExecutionFact::Outcome(_),
+            } => (),
             EventPayload::RequestCompleted { .. }
             | EventPayload::DesktopUsage { .. }
             | EventPayload::ExecutionEvidence { .. } => return Err("conflicting_codex_meter"),

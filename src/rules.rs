@@ -1235,6 +1235,12 @@ impl RunChecker {
         }
         // Validate the complete set, including held members and facts,
         // for every writer and on cold validation.
+        if let Err(code) = crate::outcomes::check_run(&self.identities) {
+            self.violations.push((
+                0,
+                Violation::new(code, "请求或工具结果缺少有效的原始调用或重试前序"),
+            ));
+        }
         if let Err(code) = crate::codex_meter::check_run(&self.identities) {
             self.violations
                 .push((0, Violation::new(code, "Codex 计量范围或进程归属冲突")));

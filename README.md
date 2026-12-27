@@ -254,13 +254,17 @@ art registry lookup --harness "Codex"
 Development builds with `registry check --runtime` can also record a
 root engine declaration and preview a T3 Code Desktop session. Check
 [the host and source combination](docs/cli-design.md#log-ingestion-art-ingest)
-before reading a file. For request-only ranges with separate evidence of
-the launch, see [guarded T3 imports](docs/cli-design.md#guarded-t3-imports).
+before reading a file. With independent launch evidence, preview
+[guarded T3 imports](docs/cli-design.md#guarded-t3-imports). For
+Antigravity, launch version 2 can also retain tool attempts awaiting results.
 Compare the work with `report breakdown --by runtime` or `--by agent`.
 If an independent upstream inventory or an OpenAI response receipt is
 available, [preview the evidence](docs/cli-design.md#independent-request-evidence)
 to check whether any requests are still missing and which model the provider
 reported. The receipt can fill missing usage without counting another call.
+Use `report task` to check [request outcomes and retries](docs/cli-design.md#request-outcomes-and-retries).
+The success rate covers confirmed results only. The report flags incomplete
+coverage and counts unresolved attempts separately.
 Version 0.11.0 lacks this entry surface.
 
 ## Data and privacy

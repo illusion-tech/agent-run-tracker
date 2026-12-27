@@ -22,7 +22,8 @@ enables directory discovery. Direct imports keep their existing interfaces.
 
 The separate [evidence reader](cli-design.md#independent-request-evidence)
 accepts an authorized projection from an independent inventory or a
-matched OpenAI response. It has no locator, network access or ability to
+matched OpenAI response. It can also record [tool attempts and retry edges](cli-design.md#request-outcomes-and-retries)
+within a verified scope. It has no locator, network access or ability to
 create requests. The launch evidence file binds a selection and cannot
 serve as its own complete inventory. Antigravity planner labels remain
 native labels without a provider receipt contract.

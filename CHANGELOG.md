@@ -12,11 +12,11 @@ are described on their GitHub Release pages.
 - **Hosted engines and request coverage** (#188). Look up T3 Code Desktop
   separately from Codex and Antigravity, declare the root agent's engine at
   Run start, and preview an authorized native file against that combination.
-  Import bounded, request-only selections with independent launch and
+  Import bounded native requests with independent launch and
   delegation evidence. Compare the work by runtime or executing agent.
   Reports distinguish observed requests from an independently established
-  total. Files with mixed tools, unresolved overlap or unsupported history
-  still need further evidence and have no guarded write path.
+  total. Codex selections containing tool records, unresolved overlap or
+  unsupported history still have no guarded write path.
 - **Independent evidence for T3 requests** (#188). Preview an upstream
   Run inventory or a minimal OpenAI response receipt with `ingest evidence`.
   Reconcile missing usage on an existing request. Reports distinguish
@@ -28,13 +28,20 @@ are described on their GitHub Release pages.
   primary source. Count later turns as increments and subtract a
   verified resume prefix once. A recovered remote compaction increases
   measured work while preserving the CLI endpoint for the next Run.
+- **Request and tool outcomes** (#188). Record late results for verified
+  calls, including guarded Antigravity planner groups. Task reports show
+  confirmed outcomes, unresolved samples and the overlap between request
+  retries and Run redos. Tool retries count separately.
 
 ### Upgrading
 
 - Upgrade readers, validation and the data repository pin before publishing
   T3 Runs or the new v3 `execution_evidence` records. Rebuild the local
   projection with `art sync rebuild`. Existing Run files and links stay as
-  written. Older Runs have no declared root runtime.
+  written. Older Runs have no declared root runtime. Historical default
+  statuses do not count as confirmation in the new outcome report.
+  The claim catalog refreshes to version 13. Validation and rebuild
+  reject attempts assigned to another Run's logical tool call.
 - T3 request counts now require independent coverage. Cost estimates and
   cost-bearing model groups for bound requests use provider evidence.
   An unconfirmed model can therefore leave a cost unknown. Direct imports

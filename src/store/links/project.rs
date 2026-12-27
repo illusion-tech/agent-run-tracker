@@ -1,7 +1,6 @@
 //! Resolve only explicitly named facts. Labels do not add observations to a Task.
 use rusqlite::OptionalExtension;
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::record::{Kind, Link, Record, Scope, Source};
@@ -71,10 +70,7 @@ impl Evidence {
             let mut units = BTreeMap::new();
             if targets.contains(id.as_str()) {
                 for m in db.binding_measurements(id).map_err(|_| "read_failed")? {
-                    let key = format!(
-                        "q_{:x}",
-                        Sha256::digest(format!("art:103:v1\0{id}\0{}", m.request_id))
-                    );
+                    let key = super::request_ref(id, &m.request_id);
                     let bounds = m.row.usage.unwrap_or_default();
                     let amount = Amount::from_bounds(bounds);
                     let reason = if m.row.scope.is_tree() {
@@ -214,7 +210,39 @@ impl Evidence {
         }
     }
 
-    fn issue(&self, link: &Link) -> Option<&'static str> {
+    /// A whole redo can contribute a subtotal even when its individual
+    /// request members are not comparable with request-level retries.
+    pub(super) fn retry_members(&self, link: &Link) -> Option<BTreeMap<String, u64>> {
+        if self.issue(link).is_some() {
+            return None;
+        }
+        let run = &self.runs[&link.run];
+        match &link.scope {
+            Scope::Requests { refs } => refs
+                .iter()
+                .map(|key| Some((key.clone(), run.units.get(key)?.candidate.amount.tokens?)))
+                .collect(),
+            Scope::Run {} => {
+                if run.info.missing_usage || run.units.is_empty() {
+                    return None;
+                }
+                // A whole Run may also contain verified native request
+                // deltas outside the v1 selectable scope. Require a matching
+                // individually measured amount at the outcome join.
+                run.units
+                    .iter()
+                    .map(|(key, u)| {
+                        if u.tree || u.candidate.kind != RecordKind::Request {
+                            return None;
+                        }
+                        Some((key.clone(), Amount::from_bounds(u.reported()).tokens?))
+                    })
+                    .collect()
+            }
+            Scope::Unmeasured {} => None,
+        }
+    }
+    pub(super) fn issue(&self, link: &Link) -> Option<&'static str> {
         if self.binding(link).ok().as_ref() != link.binding.as_ref() {
             Some("stale_selection")
         } else if self.runs[&link.run].info.row.shared {

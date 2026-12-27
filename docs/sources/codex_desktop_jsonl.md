@@ -95,6 +95,15 @@ The response ID identifies a possible join and says nothing about the
 executing model. See [independent request evidence](../cli-design.md#independent-request-evidence)
 for provider receipts. Direct imports and their native labels are unchanged.
 
+On a verified thread, the separate [outcome evidence procedure](../cli-design.md#request-outcomes-and-retries)
+accepts an authorized projection of a native call and its attempts.
+Use a stable call ID within the original instance, session and thread.
+A rollback can reuse an ordinal and a copied record can move to another
+ordinal. Neither change supplies a new call identity. An absent request
+association stays absent. The native usage row proves no success, even
+if a Run or turn completed. This procedure does not import mixed tool
+batches from the native file or change the direct reader described below.
+
 ### Pending tools and the last line
 
 - A call with a join key is pending until its output states a structured

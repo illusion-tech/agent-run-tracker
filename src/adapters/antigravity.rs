@@ -25,6 +25,7 @@
 //! - 解析期仅提取白名单数值与枚举元数据，立即丢弃 `content` / `thinking` / `tool_calls[].args`，
 //!   确保通过公开数据仓脱敏红线。
 
+pub mod results;
 use std::path::Path;
 
 use serde::Deserialize;
@@ -92,7 +93,7 @@ impl AntigravityFilter {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, serde::Serialize)]
 struct RawTranscriptLine {
     step_index: u64,
     #[serde(rename = "type")]
@@ -117,9 +118,10 @@ struct RawTranscriptLine {
     output_tokens: Option<u64>,
     #[serde(default, alias = "thinking_tokens", alias = "reasoning_tokens")]
     reasoning_output_tokens: Option<u64>,
-    #[serde(default)]
+    // The guarded measurement projection excludes tool payloads.
+    #[serde(default, skip_serializing)]
     tool_calls: Option<Vec<RawToolCall>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     content: Option<String>,
 }
 
@@ -262,16 +264,16 @@ pub fn parse_antigravity_jsonl_with_filter(
                     .collect(),
             },
             "GENERIC" => {
-                let (header_created_at_ms, header_completed_at_ms, command_failed) = parsed
+                let header = parsed
                     .content
                     .as_deref()
                     .map(extract_generic_tool_metadata)
-                    .unwrap_or((None, None, false));
+                    .unwrap_or_default();
                 ParsedStepKind::Generic {
                     status: parsed.status,
-                    header_created_at_ms,
-                    header_completed_at_ms,
-                    command_failed,
+                    header_created_at_ms: header.created_at_ms,
+                    header_completed_at_ms: header.completed_at_ms,
+                    command_failed: header.exit.is_some_and(|code| code != 0),
                 }
             }
             _ => ParsedStepKind::Other,
@@ -640,13 +642,20 @@ fn extract_configured_effort_change(content: &str) -> Option<Option<String>> {
     last_change
 }
 
+#[derive(Default, Clone, Copy)]
+struct ToolHeader {
+    created_at_ms: Option<i64>,
+    completed_at_ms: Option<i64>,
+    exit: Option<i32>,
+}
+
 /// 仅从 `GENERIC` 内容头部提取 `Created At` / `Completed At` 时间戳与命令退出状态，
 /// 绝不保留正文内容。
-fn extract_generic_tool_metadata(content: &str) -> (Option<i64>, Option<i64>, bool) {
+fn extract_generic_tool_metadata(content: &str) -> ToolHeader {
     let mut created_at_ms: Option<i64> = None;
     let mut completed_at_ms: Option<i64> = None;
     let mut saw_completed_header = false;
-    let mut command_failed = false;
+    let mut exit = None;
 
     for line in content.lines().take(16) {
         let trimmed = line.trim();
@@ -669,18 +678,18 @@ fn extract_generic_tool_metadata(content: &str) -> (Option<i64>, Option<i64>, bo
         if saw_completed_header {
             if let Some(code_rest) = trimmed.strip_prefix("Command exited with code ") {
                 let code_str = code_rest.trim_end_matches('.');
-                if let Ok(code) = code_str.parse::<i32>()
-                    && code != 0
-                {
-                    command_failed = true;
-                }
+                exit = code_str.parse::<i32>().ok();
             }
             // 只检查紧邻 Completed At 头部的首条正文行，避免误判 read_file 读取到的代码文本。
             break;
         }
     }
 
-    (created_at_ms, completed_at_ms, command_failed)
+    ToolHeader {
+        created_at_ms,
+        completed_at_ms,
+        exit,
+    }
 }
 
 fn map_run_status(status: Option<&str>) -> RunStatus {

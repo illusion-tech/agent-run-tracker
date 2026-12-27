@@ -35,7 +35,7 @@ Version 0.11.0 cannot validate T3 Code Desktop or read the new
 `execution_evidence` event. Upgrade readers and validators, then move the
 data repository pin before publishing either change. Rebuild the local
 projection for layout 33. Writers refresh the derived claim catalog at
-version 12. Existing v3 events, their identities and v1 link
+version 13. Existing v3 events, their identities and v1 link
 bindings require no migration. A Run without an explicit root declaration
 keeps that field absent. Its models and file formats cannot establish the
 missing declaration.
@@ -61,6 +61,16 @@ previously used the native label can now be unknown. Its original label
 remains in legacy cohort comparisons. Direct imports keep their prior
 pricing rules. The documented [independent evidence procedure](cli-design.md#independent-request-evidence)
 requires a compatible writer, reader and validator.
+
+The development reader also accepts v3 `outcome` facts. Upgrade the
+writer, validator and reporting tools together before appending them.
+The private Antigravity launch schema version 2 leaves version 1
+request-only imports intact. Older status defaults stay on disk.
+Without independent evidence the outcome report treats them as unknown.
+Use the same launch version for replays. A new launch version does not
+authorize changes to an existing request. Keep legacy tool records
+separate when their initiation cannot be verified. The new call
+ownership checks apply only to the new attempt records.
 
 The optional [Codex process meter](cli-design.md#verified-codex-process-metering)
 also uses v3 `execution_evidence`. Upgrade all readers and validators

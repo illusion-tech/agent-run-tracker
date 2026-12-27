@@ -34,6 +34,7 @@ impl Text {
         self.unregistered(&s.unregistered_models);
         self.run_examples(s);
         self.activity(s);
+        self.outcomes(s);
         self.rework(&s.pr_rework);
         self.finish()
     }
@@ -229,6 +230,108 @@ impl Text {
                     gap.as_deref().unwrap_or("n/a")
                 ),
             );
+        }
+    }
+
+    fn outcomes(&mut self, s: &TaskSummary) {
+        let o = &s.outcomes;
+        let r = &o.success_rate;
+        if !o.requests.is_empty() {
+            let fraction = r
+                .rate
+                .map(|v| format!("{:.1}%", v * 100.0))
+                .unwrap_or_else(|| self.unknown());
+            let coverage = if r.sample_only {
+                "outcome-sample"
+            } else {
+                "outcome-complete"
+            };
+            let detail = if self.pretty && r.denominator == 0 {
+                msg!(
+                    self.lang,
+                    "outcome-empty",
+                    pending = self.number(r.pending),
+                    unknown = self.number(r.unknown),
+                    conflicts = self.number(r.conflicts)
+                )
+            } else if self.pretty {
+                msg!(
+                    self.lang,
+                    "outcome-rate",
+                    basis = self.lang.text(coverage),
+                    rate = fraction,
+                    numerator = self.number(r.numerator),
+                    denominator = self.number(r.denominator),
+                    pending = self.number(r.pending),
+                    unknown = self.number(r.unknown),
+                    conflicts = self.number(r.conflicts)
+                )
+            } else {
+                format!(
+                    "succeeded={} confirmed={} rate={fraction} sample_only={} pending={} unknown={} conflicts={}",
+                    r.numerator, r.denominator, r.sample_only, r.pending, r.unknown, r.conflicts
+                )
+            };
+            self.row("Request results", detail);
+        }
+        if o.tools.attempts > 0 {
+            use agent_run_tracker::outcomes::Outcome;
+            let n = |key| self.number(o.tools.results.get(&key).copied().unwrap_or(0));
+            let detail = if self.pretty {
+                msg!(
+                    self.lang,
+                    "outcome-tools",
+                    ok = n(Outcome::Succeeded),
+                    failed = n(Outcome::Failed),
+                    cancelled = n(Outcome::Cancelled),
+                    timeout = n(Outcome::TimedOut),
+                    pending = n(Outcome::Pending),
+                    unknown = n(Outcome::Unknown),
+                    conflicts = n(Outcome::Conflict),
+                    incomplete = n(Outcome::Incomplete)
+                )
+            } else {
+                format!(
+                    "succeeded={} failed={} cancelled={} timed_out={} pending={} unknown={} conflicts={} incomplete={}",
+                    n(Outcome::Succeeded),
+                    n(Outcome::Failed),
+                    n(Outcome::Cancelled),
+                    n(Outcome::TimedOut),
+                    n(Outcome::Pending),
+                    n(Outcome::Unknown),
+                    n(Outcome::Conflict),
+                    n(Outcome::Incomplete)
+                )
+            };
+            self.row("Tool results", detail);
+        }
+        let retries = &o.retries;
+        if retries.run_redos.is_some()
+            || retries.request_retries.is_some()
+            || retries.tool_retries.is_some()
+        {
+            let n = |v: Option<usize>| v.map_or_else(|| self.unknown(), |i| self.number(i));
+            let requests = n(retries.request_retries);
+            let tools = n(retries.tool_retries);
+            let runs = n(retries.run_redos);
+            let overlap = self.optional(retries.intersection_tokens);
+            let union = self.optional(retries.union_tokens);
+            let detail = if self.pretty {
+                msg!(
+                    self.lang,
+                    "outcome-retries",
+                    requests = requests,
+                    tools = tools,
+                    runs = runs,
+                    overlap = overlap,
+                    union = union
+                )
+            } else {
+                format!(
+                    "requests={requests} tools={tools} run_redos={runs} intersection_tokens={overlap} union_tokens={union}"
+                )
+            };
+            self.row("Retries", detail);
         }
     }
 

@@ -272,3 +272,55 @@ impl TelemetryDb {
         })
     }
 }
+
+/// Preserve the exact #103 binding. Outcome updates never change this key.
+pub(super) fn request_ref(id: &str, entity: &str) -> String {
+    format!(
+        "q_{:x}",
+        Sha256::digest(format!("art:103:v1\0{id}\0{entity}"))
+    )
+}
+
+#[derive(Default)]
+pub(super) struct Redo {
+    pub count: usize,
+    pub tokens: Option<u64>,
+    pub members: Option<std::collections::BTreeMap<String, u64>>,
+}
+
+impl TelemetryDb {
+    pub(super) fn redo(&self, task: &str) -> Result<Redo> {
+        let Some(record) = self.link_record(task)? else {
+            return Ok(Redo::default());
+        };
+        let revoked = record.revoked();
+        let links: Vec<_> = record
+            .links
+            .iter()
+            .filter(|l| l.kind == Kind::Retry && !l.revoked(&revoked))
+            .collect();
+        if links.is_empty() {
+            return Ok(Redo::default());
+        }
+        let evidence = Evidence::read(self, &record, None)?;
+        let mut runs = std::collections::BTreeSet::new();
+        let mut members = Some(std::collections::BTreeMap::new());
+        for link in links {
+            if let Some(keys) = evidence.retry_members(link) {
+                if let Some(target) = members.as_mut() {
+                    target.extend(keys);
+                }
+            } else {
+                members = None;
+            }
+            if evidence.issue(link) != Some("stale_selection") {
+                runs.insert((&link.previous_run, &link.run));
+            }
+        }
+        Ok(Redo {
+            count: runs.len(),
+            tokens: evidence.summarize(&record, false).retry.amount.tokens,
+            members,
+        })
+    }
+}

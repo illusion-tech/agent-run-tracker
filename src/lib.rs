@@ -21,6 +21,7 @@ pub mod identity;
 pub mod layout;
 pub mod model;
 pub mod observations;
+pub mod outcomes;
 pub mod pending_state;
 pub mod pin;
 pub mod pricing;
