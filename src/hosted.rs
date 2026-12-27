@@ -1,5 +1,7 @@
 //! Explicit, local T3 launch observations. No directory probing, host database
 //! access, host-provided usage, automatic trust or inferred delegation.
+mod supplement;
+
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -9,11 +11,13 @@ use agent_run_tracker::execution::{self, HostedMember};
 use agent_run_tracker::identity::{
     ANTIGRAVITY, CODEX_CLI, CODEX_DESKTOP, DesktopRecord, PublicAnchor, RecordKey, T3_DESKTOP,
 };
+use agent_run_tracker::observations::{self, Sampling};
 use agent_run_tracker::rules::{RunChecker, record_violations};
 use agent_run_tracker::schema::{EventEnvelope, EventPayload, ExecutionFact, RunStatus};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+pub(super) use supplement::Evidence;
 
 use crate::{
     CliAdapterKind, CliError, CodexUsage, CopilotScope, GlobalOpts, RunTarget, SourceLog,
@@ -98,6 +102,12 @@ struct Witness {
     position: u64,
     response_id: Option<String>,
     created_at_ms: Option<i64>,
+}
+
+// Keep unregistered labels out of previews of private inputs.
+fn preview_model(label: Option<&str>) -> Option<String> {
+    let model = agent_run_tracker::model::canonical(CODEX_DESKTOP, label?);
+    model.registered.then_some(model.id)
 }
 
 fn usable(id: &str) -> bool {
@@ -357,11 +367,10 @@ impl Guard {
                 {
                     return None;
                 }
-                let scoped = serde_json::to_string(&(thread, id)).ok()?;
                 (
                     PublicAnchor::derive(CODEX_DESKTOP, &l.session_id),
                     Some(PublicAnchor::derive(CODEX_CLI, thread)),
-                    Some(PublicAnchor::derive("art-codex-response-v1", &scoped)),
+                    Some(observations::codex_response(thread, id)),
                 )
             }
             RecordKey::Antigravity { anchor, step, .. } => {
@@ -388,10 +397,7 @@ impl Guard {
             runtime_version: selection.version.clone(),
             native_parent: native.map(|n| PublicAnchor::derive(CODEX_DESKTOP, &n.parent_thread_id)),
             agent_ref: l.agent_ref.clone(),
-            instance: PublicAnchor::derive(
-                &format!("art-instance-v1/{}", l.runtime_id),
-                &l.instance_id,
-            ),
+            instance: observations::instance(&l.runtime_id, &l.instance_id),
             session,
             host_thread: host(&l.host_thread_id),
             root_thread: host(d.map_or(&l.host_thread_id, |d| &d.parent_host_thread_id)),
@@ -449,18 +455,43 @@ impl Guard {
             return Err(invalid(cli));
         }
         let mut facts = Vec::new();
+        let mut choices = Vec::new();
         let now = crate::now_ms();
         for (record, witness) in records.iter().zip(&l.requests) {
             let member = self
                 .join(record, witness, &selection)
                 .ok_or_else(|| invalid(cli))?;
-            let mut fact = ExecutionFact::HostedMember(Box::new(member)).event(&target.id, now);
-            // The time of first recording is immutable and is not an input
-            // to the preview token. A replay takes the original envelope.
-            if let Some(old) = known.get(&fact.ingest_event_id) {
-                fact.recorded_at_ms = old.recorded_at_ms;
+            let sampling = diagnostics
+                .and_then(|d| d.sampling.get(&witness.position))
+                .filter(|_| {
+                    member.runtime_version.as_deref() == Some(observations::CODEX_SAMPLING_VERSION)
+                })
+                .map(|s| {
+                    choices.push(json!({
+                        "position": witness.position,
+                        "configured": preview_model(s.configured.as_deref()),
+                        "requested": preview_model(s.requested.as_deref()),
+                        "provider_reported": null,
+                    }));
+                    ExecutionFact::CodexSampling(Sampling {
+                        subject: member.subject(),
+                        configured: s.configured.clone(),
+                        requested: s.requested.clone(),
+                    })
+                });
+            let start = facts.len();
+            for observation in
+                std::iter::once(ExecutionFact::HostedMember(Box::new(member))).chain(sampling)
+            {
+                let mut fact = observation.event(&target.id, now);
+                // The time of first recording is immutable and is not an input
+                // to the preview token. A replay takes the original envelope.
+                if let Some(old) = known.get(&fact.ingest_event_id) {
+                    fact.recorded_at_ms = old.recorded_at_ms;
+                }
+                facts.push(fact);
             }
-            for event in [record, &fact] {
+            for event in std::iter::once(record).chain(&facts[start..]) {
                 if !record_violations(event).is_empty() {
                     return Err(invalid(cli));
                 }
@@ -472,7 +503,6 @@ impl Guard {
                     checker.push(0, event);
                 }
             }
-            facts.push(fact);
         }
         if !checker.finish().is_empty() {
             return Err(invalid(cli));
@@ -492,6 +522,8 @@ impl Guard {
         .expect("serializable selection");
         Ok(Batch {
             selection: format!("sel_{}", crate::bytes_digest(&bytes)),
+            members: records.len(),
+            choices,
             facts,
         })
     }
@@ -505,6 +537,8 @@ struct NativeSelection {
 
 pub(super) struct Batch {
     pub selection: String,
+    members: usize,
+    choices: Vec<Value>,
     facts: Vec<EventEnvelope>,
 }
 
@@ -528,7 +562,8 @@ impl Batch {
             "delegated": delegation.is_some(),
             "delegation_kind": delegation,
             "primary_source": if m.cli_thread.is_some() {CODEX_DESKTOP} else {ANTIGRAVITY},
-            "members": self.facts.len(),
+            "members": self.members,
+            "sampling": self.choices,
             "basis": "local_launch_and_native_request"
         })
     }

@@ -257,6 +257,10 @@ root engine declaration and preview a T3 Code Desktop session. Check
 before reading a file. For request-only ranges with separate evidence of
 the launch, see [guarded T3 imports](docs/cli-design.md#guarded-t3-imports).
 Compare the work with `report breakdown --by runtime` or `--by agent`.
+If an independent upstream inventory or an OpenAI response receipt is
+available, [preview the evidence](docs/cli-design.md#independent-request-evidence)
+to check whether any requests are still missing and which model the provider
+reported. The receipt can fill missing usage without counting another call.
 Version 0.11.0 lacks this entry surface.
 
 ## Data and privacy

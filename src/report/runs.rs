@@ -122,6 +122,7 @@ impl Text {
             );
             self.row("  Declared runtime", value);
         }
+        self.hosted_evidence(&detail.request_coverage, &detail.model_evidence);
         self.scoped_tokens("direct", &detail.direct);
         if let Some(tree) = &detail.tree_records {
             self.scoped_tokens("tree_records", tree);

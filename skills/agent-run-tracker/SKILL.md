@@ -194,6 +194,11 @@ declarations. Report observed requests separately and leave the total unknown wh
 `request_coverage.exact_request_count` is null. Check the data repository
 pin before using any new event kind.
 
+If `ingest evidence --help` is available, [check independent evidence](references/ingestion.md#independent-evidence)
+only for an authorized T3 Run. Never manufacture an inventory from the
+selected file. Keep the configured, requested and provider-reported
+models separate. Report a missing provider model as unknown.
+
 If the file is unknown, check `sources[].locate.supported` for the verified
 surface and format. [Locate the session](references/locating.md) only with
 independent evidence of the session and authorization to read the candidates in

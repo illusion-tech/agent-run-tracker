@@ -54,6 +54,8 @@ pub struct Group {
 
 #[derive(Debug, Serialize, Default)]
 pub struct Slice {
+    #[serde(skip_serializing_if = "super::evidence::ModelEvidence::is_empty")]
+    pub model_evidence: super::evidence::ModelEvidence,
     pub request_coverage: crate::request_coverage::RequestCounts,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub warnings: BTreeSet<&'static str>,

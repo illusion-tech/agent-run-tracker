@@ -32,6 +32,8 @@ price reaches a consumer through the next ART release that the consumer adopts.
 | `harness_id` of a Run's `run_started` record | Declared at `run start` | `art validate` fails a Run that names an unregistered harness (`unregistered_harness`). |
 | `art run start --runtime` and `root_runtime_declared` | Declared for the root agent | Both start and validation require an exact runtime ID. |
 | `hosted_member` | An independently recorded launch matched to a native request | The declared engine must match the selected reader and the native key. Only root work is constrained by the root declaration. |
+| `codex_sampling` | Configuration and client selection on a bound Codex 0.179.0 request | Resolve each layer independently. A missing selection stays unknown even if the adapter found a turn model. |
+| `openai_response` | A provider receipt for one bound response | Canonicalize the reported model through the embedded registry. Different canonical IDs at this layer withhold model attribution and reference pricing for that request. |
 | Model name in a request record (`raw_model_id`) | Observed: what the upstream log wrote | Never rejected. Reports name the model by the registry (architecture section 3.4) and list `unregistered_models`; `art report doctor` lists them as models to register. |
 | A consumer's own value, such as a commit trailer | Declared | Strict lookup: the exact ID, or an error with candidates. Whether to reject is the consumer's decision. |
 

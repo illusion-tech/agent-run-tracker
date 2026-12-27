@@ -605,7 +605,7 @@ Reports estimate the cost of requests that state none from the public
 The computation runs when a report is queried and changes no stored data:
 
 - Published Run files are never rewritten.
-- The projection (`CACHE_SCHEMA_VERSION = 31`) stores only the facts of the
+- The projection (`CACHE_SCHEMA_VERSION = 32`) stores only the facts of the
   records, such as `cost_basis`, `started_at_ms`, `ended_at_ms` and
   `recorded_at_ms`.
 - Version 1 link bindings (`TelemetryDb::binding_measurements`) never read the
@@ -617,6 +617,11 @@ The computation runs when a report is queried and changes no stored data:
   as `sdk_estimated` or `billed_actual`.
 - A `RecordKind::Request` record without a native cost is priced from the
   pricelist. `Snapshot`, `Summary` and `Turn` records without one stay unpriced.
+- A T3-bound request needs one unambiguous provider-reported model to
+  use that pricelist. A missing or conflicting report contributes no
+  estimate, even to the observed amount. Other eligible requests keep
+  their amounts. Cost-bearing model groups follow the same attribution.
+  Native cost and its original basis still take precedence.
 
 Two kinds of historical v3 records read as `cost_basis = "unknown"`:
 
@@ -773,11 +778,21 @@ independent evidence of an empty population establishes zero. A token
 aggregate cannot settle membership and a membership conflict cannot
 invalidate an independent aggregate.
 
-The current file readers supply observations only. A proof reader must
-establish the population, cutoff, included threads and compactions, and
-auxiliary exclusions from an exhaustive upstream list or a source contract
-guaranteeing a gap-free interval. Recompute from active facts for a new
-cutoff. Never turn selected records into their own completeness claim.
+Native log readers supply observations only. The [separate inventory
+reader](cli-design.md#independent-request-evidence) accepts an operator-verified
+upstream list for one closed T3 Run, including child threads and compactions
+and excluding auxiliary calls. The declared upstream contract and exhaustion
+are trust inputs. The reader checks the Run interval, root consistency,
+unique entries and count. It resolves each expected reference only through
+bindings in the same Run. Unseen references stay pending. A selection or
+its launch evidence cannot prove its own completeness.
+
+For a union, each Run needs an unambiguous inventory. Compare sets after
+resolving bindings and deduplicating native keys. Work-item views with a
+shared Run, incomplete cohorts and direct-only slices have no proof of
+their finer population. The repository still counts a shared Run once.
+Recompute for a new cutoff. A comparison against a frozen earlier snapshot
+requires the corresponding earlier files.
 
 ## 4. Redaction Gate (`redaction.rs`)
 
@@ -1048,6 +1063,37 @@ The projection checks each affected Run before rebuilding its member
 index. Reports group the existing measurements by these bindings, never
 their evidence rows. See [guarded T3 imports](cli-design.md#guarded-t3-imports)
 for the private evidence boundary and limitations.
+
+#### Additional observations
+
+The same Run can hold three more kinds of `execution_evidence`. A
+`run_inventory` stores the upstream reference, root, closed interval and
+sorted set of expected subjects. A `codex_sampling` fact records available
+turn and sampling fields from a bound Codex 0.179.0 request. An
+`openai_response` fact supplies the model or individual counters of an
+existing response. Only the inventory may refer to unseen requests.
+The CLI accepts a separate, minimal [private export](cli-design.md#independent-request-evidence).
+For Codex the public subject binds the runtime-scoped provider instance,
+native session and thread-scoped response. For Antigravity it binds
+the instance, session and native planner request key. Raw identifiers
+stay local. Different observations retain separate immutable identities
+and times of first registration.
+
+Layout 32 indexes observations by Run, keeps the native request bounds
+before deduction, and resolves supplements only for reporting. For each
+field, take the one disclosed value if all witnesses agree. Omission
+provides no value. Explicit zero participates. Conflicting values withdraw
+the exact field and retain the largest observed lower bound. Apply subset
+constraints again, then derive totals and reference costs. Cache reads
+belong to input and reasoning belongs to output. A correction to usage
+cannot create a request, change its native counter baseline, rewrite a
+Run status or enter a v1 link digest.
+
+Resolve configured, requested and provider-reported labels separately
+through the embedded registry. A different selection and report for one
+request count as a routing difference. Multiple canonical IDs in a single
+layer of that request mean conflict. Neither condition changes another
+request's attribution or its token count.
 
 ### 6.2 Source Anchor and Record Identity
 

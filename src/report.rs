@@ -483,6 +483,70 @@ impl Text {
         }
     }
 
+    fn hosted_evidence(
+        &mut self,
+        coverage: &agent_run_tracker::request_coverage::RequestCounts,
+        models: &agent_run_tracker::store::evidence::ModelEvidence,
+    ) {
+        if models.is_empty()
+            && coverage
+                .gaps
+                .contains(&agent_run_tracker::request_coverage::RequestGap::MissingManifest)
+        {
+            return;
+        }
+        let exact = coverage
+            .exact_request_count
+            .map(|n| self.number(n))
+            .unwrap_or_else(|| self.unknown());
+        let gaps = serde_json::json!(&coverage.gaps);
+        let observed = coverage.observed_request_count;
+        let proof = if self.pretty {
+            msg!(
+                self.lang,
+                "request-proof",
+                observed = self.number(observed),
+                exact = exact,
+                gaps = gaps.to_string()
+            )
+        } else {
+            format!("observed_request_count={observed} exact_request_count={exact} gaps={gaps}")
+        };
+        self.row("Request proof", proof);
+        for (layer, groups) in [
+            ("Configured", &models.configured),
+            ("Requested", &models.requested),
+            ("Provider reported", &models.provider_reported),
+        ] {
+            for (key, amount) in groups {
+                let model = field(key);
+                let tokens = self.amount("tokens", amount.tokens, amount.observed_tokens);
+                let requests = amount.requests;
+                let row = if self.pretty {
+                    msg!(
+                        self.lang,
+                        "model-layer",
+                        model = model,
+                        requests = self.quantity(requests, "request"),
+                        tokens = tokens
+                    )
+                } else {
+                    format!("model={model} requests={requests} {tokens}")
+                };
+                self.row(layer, row);
+            }
+        }
+        if models.routing_differences > 0 {
+            self.row(
+                "Routing differences",
+                self.number(models.routing_differences),
+            );
+        }
+        for (name, count) in &models.usage_conflicts {
+            self.row("Usage conflicts", format!("{name}={count}"));
+        }
+    }
+
     fn models(&mut self, records: &BTreeMap<String, usize>) {
         let mut rows: Vec<_> = records.iter().collect();
         rows.sort_by_key(|(name, count)| (std::cmp::Reverse(**count), *name));
@@ -844,6 +908,7 @@ impl Text {
                 }
             }
         }
+        self.hosted_evidence(&d.request_coverage, &d.model_evidence);
         self.finish()
     }
 }

@@ -215,6 +215,7 @@ pub(crate) fn check_run(
     let mut delegations = HashMap::new();
     let mut responses = HashSet::new();
     let mut native_root = None;
+    let mut subjects = HashMap::new();
     for event in records.values() {
         if let EventPayload::ExecutionEvidence {
             fact: ExecutionFact::RootRuntimeDeclared(r),
@@ -223,6 +224,9 @@ pub(crate) fn check_run(
             declaration = Some(r.runtime_id.as_str());
         }
         let Some(m) = member(event) else { continue };
+        if subjects.insert(m.subject(), m).is_some() {
+            return Err("duplicate_hosted_subject");
+        }
         let Some(target) = records.get(&m.record_id) else {
             return Err("missing_hosted_member");
         };
@@ -284,6 +288,7 @@ pub(crate) fn check_run(
     {
         return Err("conflicting_native_parent");
     }
+    crate::observations::check_targets(records, &subjects, root)?;
     if records.values().any(|e| {
         e.source()
             .is_some_and(|src| src != crate::identity::ART_CLI)

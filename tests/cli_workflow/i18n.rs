@@ -160,6 +160,11 @@ fn protected_errors_remain_redacted() {
 /// Subcommands added after v0.7.0, each placed after the line it follows.
 const ADDED_SINCE_V070: &[(&str, &str, &str)] = &[
     (
+        "ingest",
+        "Commands:\n",
+        "  evidence  只读预览独立的请求清单或提供方回执。使用 --expect-selection 后才写入。",
+    ),
+    (
         "run",
         "  end          ",
         "  defer        推迟结束当前工作树的活动 Run：写下待收尾记录并释放指针，待会话停止写入后用 run finalize 收尾。

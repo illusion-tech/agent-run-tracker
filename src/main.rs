@@ -537,6 +537,8 @@ enum RunCommand {
 
 #[derive(Subcommand)]
 enum IngestCommand {
+    /// 只读预览独立的请求清单或提供方回执。使用 --expect-selection 后才写入。
+    Evidence(hosted::Evidence),
     /// 在明确授权的本机目录中按原生会话身份只读定位日志。默认不返回路径。
     Locate(locate::Query),
 
@@ -1412,6 +1414,7 @@ fn execute(cli: Cli, lang: Lang) -> Result<(), CliError> {
             if matches!(
                 action.as_ref(),
                 IngestCommand::Capabilities { .. }
+                    | IngestCommand::Evidence(_)
                     | IngestCommand::Inspect { .. }
                     | IngestCommand::Locate(_)
             ) =>
@@ -4568,6 +4571,7 @@ fn handle_ingest(
 ) -> Result<(), CliError> {
     match action {
         IngestCommand::Locate(query) => locate::execute(query, cli),
+        IngestCommand::Evidence(args) => args.execute(cli, cwd, cfg),
         IngestCommand::Capabilities { harness, runtime } => {
             capabilities::execute(&harness, runtime.as_deref(), cli)
         }

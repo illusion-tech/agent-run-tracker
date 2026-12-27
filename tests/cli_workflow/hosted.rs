@@ -3,6 +3,9 @@ use super::{MONTH, Workspace, success, work_item};
 use serde_json::{Value, json};
 use std::{fs, process::Output};
 
+#[path = "hosted_evidence.rs"]
+mod evidence;
+
 const T3: &str = "t3tools/t3code/desktop";
 const CX: &str = "openai/codex";
 const AG: &str = "google/antigravity";
@@ -202,7 +205,7 @@ fn a03_two_native_children_keep_one_root_session_and_disjoint_work() {
         put(&child, &proof);
         assert_eq!(
             success(collect_for(&w, &id, CX, Some(token), Some(alias)))["events_written"],
-            2
+            3
         );
     }
     let mut changed = cx(&id);
@@ -236,7 +239,7 @@ fn a03_two_native_children_keep_one_root_session_and_disjoint_work() {
 }
 
 #[test]
-fn concurrent_replays_keep_one_atomic_pair_and_block_an_alternate_owner() {
+fn concurrent_replays_keep_one_atomic_batch_and_block_an_alternate_owner() {
     let (w, id) = started("hosted-concurrent");
     let token = preview(&w, &id, CX);
     let barrier = std::sync::Barrier::new(2);
@@ -251,7 +254,7 @@ fn concurrent_replays_keep_one_atomic_pair_and_block_an_alternate_owner() {
         [run(), other.join().unwrap()]
     });
     written.sort();
-    assert_eq!(written, [0, 2]);
+    assert_eq!(written, [0, 3]);
     let file = w.runs().join(format!("{id}.jsonl"));
     let original = fs::read(&file).unwrap();
     let mut changed = cx(&id);
@@ -275,21 +278,22 @@ fn a18_hosted_parent_and_child_keep_their_engines_in_either_order() {
         assert_eq!(fs::read(&file).unwrap(), original);
         for (engine, token) in [(order[0], first), (order[1], second)] {
             let written = success(collect(&w, &run, engine, Some(&token)));
-            assert_eq!(written["events_written"], 2);
+            let batch = if engine == CX { 3 } else { 2 };
+            assert_eq!(written["events_written"], batch);
             let replay = success(collect(&w, &run, engine, Some(&token)));
             assert_eq!(replay["events_written"], 0);
-            assert_eq!(replay["events_skipped_duplicate"], 2);
+            assert_eq!(replay["events_skipped_duplicate"], batch);
             assert_eq!(preview(&w, &run, engine), token);
         }
         success(w.run(&w.tree, &["end", "--status", "succeeded"]));
         let published = fs::read_to_string(&file).unwrap();
         assert!(!published.contains("private-"));
         assert!(!published.contains("sel_"));
-        assert_eq!(success(command(&w, &["validate"]))["events_checked"], 8);
+        assert_eq!(success(command(&w, &["validate"]))["events_checked"], 9);
         for _ in 0..2 {
             assert_eq!(
                 success(command(&w, &["sync", "rebuild"]))["events_ingested"],
-                8
+                9
             );
             let task = work_item("one");
             let totals = success(command(&w, &["report", "task", &task]));
@@ -568,7 +572,7 @@ fn bounded_batches_never_write_a_prefix_or_accept_unresolved_history() {
         assert_eq!(fs::read(&file).unwrap(), before);
     }
     fs::write(&log, both).unwrap();
-    assert_eq!(success(batch(Some(token)))["events_written"], 4);
+    assert_eq!(success(batch(Some(token)))["events_written"], 6);
     assert_eq!(success(batch(Some(token)))["events_written"], 0);
     success(command(&w, &["validate"]));
     let totals = success(command(
@@ -652,7 +656,7 @@ fn a07_bound_preview_rejects_changed_input_or_delegation_and_accepts_an_unrelate
     fs::write(&log, format!("{CODEX}{{\"ordinal\":2,\"type\":\"turn_context\",\"payload\":{{\"model\":\"gpt-5.4\"}}}}\n")).unwrap();
     assert_eq!(
         success(collect(&w, &run, CX, Some(&token)))["events_written"],
-        2
+        3
     );
     let mut wrong = ag(&run);
     wrong["delegation"]["parent_host_thread_id"] = json!("private-other");

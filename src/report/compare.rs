@@ -184,6 +184,7 @@ impl Text {
                     self.render_pricing_gaps("", &r.included.cost);
                 }
             }
+            self.hosted_evidence(&r.included.request_coverage, &r.included.model_evidence);
             if !r.warnings.is_empty() {
                 self.row(
                     "Gaps",

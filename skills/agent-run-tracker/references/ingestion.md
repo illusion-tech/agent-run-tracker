@@ -79,6 +79,28 @@ The root has neither. Do not add usage or free text.
    missing, a tool group is involved or another meter overlaps, stop the
    import and retain the gap. Never shorten a group to make it pass.
 
+### Independent evidence
+
+Check `ingest evidence --help` on the installed build. Confirm the target
+and permission to read each separate export. Keep it outside the data
+repository. Accept only a verified complete upstream inventory for a closed
+T3 Run, or a minimal OpenAI response receipt matched by instance, session,
+thread and response. No full response, message text or account details.
+Never derive a list from the selected rows or type in a missing counter.
+
+```sh
+art --json --repo "$repo" --data-repo "$data" ingest evidence \
+  --run "$run" --evidence-file "$export"
+```
+
+Check `dry_run`, `observation`, `projected_run.request_coverage`,
+`provider_conflicts` and `usage_conflicts` before writing. An inventory
+can arrive before the requests. A receipt must wait for its bound request.
+For an authorized write repeat the command with the exact
+`--expect-selection "$selection"` from this preview. A stale selection
+needs a fresh preview. Validate and re-read the reports. Do not publish
+the file or the selection token.
+
 ## Inspect before writing
 
 1. Get permission to read the selected session and file. Verify the starting

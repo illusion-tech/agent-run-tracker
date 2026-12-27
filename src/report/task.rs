@@ -356,6 +356,7 @@ impl Text {
             }
         }
         self.models(&s.effort_distribution);
+        self.hosted_evidence(&s.request_coverage, &s.model_evidence);
         let cumulative = self.number(s.tool_cumulative_time_ms);
         let active = self.number(s.tool_active_time_ms);
         if self.pretty {

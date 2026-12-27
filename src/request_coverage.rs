@@ -64,11 +64,29 @@ impl Default for RequestCounts {
     }
 }
 
+impl RequestCounts {
+    pub(crate) fn mark_incomplete(&mut self) {
+        self.request_count_known = false;
+        self.exact_request_count = None;
+        if !self.gaps.contains(&RequestGap::MissingManifest) {
+            self.gaps.insert(0, RequestGap::MissingManifest);
+        }
+    }
+}
+
 /// Independently witnessed occurrences in one selected population.
 #[derive(Debug, Default)]
 pub struct RequestCoverage {
     seen: BTreeSet<String>,
     unresolved: bool,
+}
+
+/// One closed Run. Expected members are translated to native record
+/// identities only through bindings in that same Run. Absent members
+/// remain opaque references and cannot equal a native record key.
+#[derive(Debug, Default)]
+pub(crate) struct RunProof {
+    pub manifests: Vec<BTreeSet<String>>,
 }
 
 impl RequestCoverage {
@@ -116,6 +134,46 @@ impl RequestCoverage {
     /// The result when the reader has no independent proof.
     pub fn resolve(&self) -> RequestCounts {
         self.counts(vec![RequestGap::MissingManifest])
+    }
+
+    /// Close a union only if every included population has its own
+    /// unambiguous enumeration. Never pool conflicting inventories or
+    /// let a matching sibling supply the missing proof of another Run.
+    pub(crate) fn for_runs<'a>(
+        &self,
+        runs: impl IntoIterator<Item = &'a RunProof>,
+    ) -> RequestCounts {
+        let mut complete = true;
+        let mut any = false;
+        let mut expected = BTreeSet::new();
+        let mut conflict = false;
+        for run in runs {
+            let Some((first, rest)) = run.manifests.split_first() else {
+                complete = false;
+                continue;
+            };
+            any = true;
+            conflict |= rest.iter().any(|other| first != other);
+            expected.extend(first.iter().map(String::as_str));
+        }
+        if !any {
+            return self.resolve();
+        }
+        let mut gaps = Vec::new();
+        if !complete {
+            gaps.push(RequestGap::MissingManifest);
+        }
+        if conflict {
+            gaps.push(RequestGap::ConflictingManifests);
+        } else {
+            if expected.iter().any(|name| !self.seen.contains(*name)) {
+                gaps.push(RequestGap::MissingMembers);
+            }
+            if complete && self.seen.iter().any(|id| !expected.contains(id.as_str())) {
+                gaps.push(RequestGap::UnexpectedMembers);
+            }
+        }
+        self.counts(gaps)
     }
 
     /// Compare every active claim at the selected cutoff before comparing

@@ -508,7 +508,7 @@ bypass a check.
 | [Setup and validation](#top-level-setup--validation) | `init`, `new-id`, `validate`, `version` |
 | [`registry`](#registry) | `lookup`, `check`, `pricelist` |
 | [`run`](#run-lifecycle-art-run) | `start`, `status`, `link-task`, `link-commit`, `end`, `defer`, `finalize`, `deferred`, `clear-ended`, `restore`, `list` |
-| [`ingest`](#log-ingestion-art-ingest) | `capabilities`, `locate`, `inspect`, `codex`, `claude-code`, `claude-code-otel`, `claude-code-events`, `antigravity`, `mcode`, `zcode`, `opencode`, `copilot-otel`, `copilot-session` |
+| [`ingest`](#log-ingestion-art-ingest) | `capabilities`, `locate`, `inspect`, `evidence`, `codex`, `claude-code`, `claude-code-otel`, `claude-code-events`, `antigravity`, `mcode`, `zcode`, `opencode`, `copilot-otel`, `copilot-session` |
 | [`copilot`](#copilot-sources) | `watch`, `install-hooks` |
 | [`sync`](#synchronization-art-sync) | `pr`, `task`, `links`, `rebuild` |
 | [`report`](#reporting--diagnostics-art-report) | `task`, `runs`, `links`, `breakdown`, `compare`, `summary`, `doctor` |
@@ -1447,6 +1447,116 @@ Run is linked by these flags. The binding establishes execution and
 measured usage only. In particular, a Codex usage record and its adapter
 status do not prove a successful response, delivery or acceptance.
 
+#### Independent request evidence
+
+On builds with `ingest evidence --help`, supply one authorized local export
+for an existing T3 Run. Keep the export outside the data repository. Use an
+explicit dataset, data repository and Run. For a different UTC month add
+the same `--year-month YYYY-MM` to both commands.
+
+```sh
+art --json --repo "$repo" --data-repo "$data" ingest evidence \
+  --run "$run" --evidence-file "$export"
+# Review the observation, projected_run and local selection before appending.
+art --json --repo "$repo" --data-repo "$data" ingest evidence \
+  --run "$run" --evidence-file "$export" --expect-selection "$selection"
+```
+
+The first command is read-only. `projected_run` predicts the Run's
+membership, routing differences, provider conflicts and disputed usage
+fields after the proposed observation. It excludes other Runs and any
+allocation across work items. The writer checks the export, destination
+and held records again under the ingest lock. A changed selection needs a
+new preview. Replaying the same observation preserves the first registration
+time. Keep the selection token local.
+
+**Complete inventory.** This synthetic example continues the two launch
+examples above. The source must independently enumerate the entire closed
+Run across all agents and compactions, excluding auxiliary calls such as
+title generation. Verify the provenance, scope and exhaustion upstream.
+ART cannot authenticate the supplier or extract a complete list from T3.
+Never copy the selected usage rows into an inventory. Without such a source,
+leave the exact count unknown.
+
+```json
+{
+  "schema_version": 1,
+  "run_id": "run_01k6z8f7q2w9x4m3n5p6q7r8s9",
+  "observation": {
+    "source": "upstream_run_inventory",
+    "inventory_id": "ledger-1",
+    "root_host_thread_id": "host-A",
+    "started_at_ms": 1796351900000,
+    "ended_at_ms": 1796352000000,
+    "scope": "all_agents_and_compactions_without_auxiliary",
+    "total_requests": 2,
+    "exhausted": true,
+    "entries": [
+      {"runtime_id":"openai/codex","instance_id":"provider-A",
+       "session_id":"session-A","thread_id":"session-A","response_id":"response-A"},
+      {"runtime_id":"google/antigravity","instance_id":"provider-B",
+       "session_id":"transcript-B","step_index":3}
+    ]
+  }
+}
+```
+
+Supply exact Run start and end times. The root must agree with other
+evidence. Entries must be unique and match `total_requests`. The list
+can arrive before the native records. It never creates a request or usage.
+Only matching sets prove the exact count. An explicit empty inventory
+proves zero until a new request contradicts it. Incompatible inventories
+retain a conflict. A matching count alone cannot close the gap.
+
+**Response receipt.** Use only the allowlisted fields below from an
+independently obtained [OpenAI response object](https://developers.openai.com/api/reference/resources/responses/methods/retrieve).
+Do not supply a full API response. Verify the provider instance and native
+session and thread from the associated execution. The receipt must match
+an existing bound Codex response on all four identifiers. A missing member
+must be imported first. There is no equivalent Antigravity receipt reader.
+
+```json
+{
+  "schema_version": 1,
+  "run_id": "run_01k6z8f7q2w9x4m3n5p6q7r8s9",
+  "observation": {
+    "source": "openai_responses",
+    "instance_id": "provider-A",
+    "session_id": "session-A",
+    "thread_id": "session-A",
+    "response": {
+      "object": "response",
+      "id": "response-A",
+      "model": "gpt-6.2-astra",
+      "usage": {
+        "input_tokens": 300, "output_tokens": 100, "total_tokens": 400,
+        "input_tokens_details": {"cached_tokens": 80},
+        "output_tokens_details": {"reasoning_tokens": 20}
+      }
+    }
+  }
+}
+```
+
+Include a model or at least one usage field. Omit unavailable fields.
+An optional total requires both input and output and must equal their
+sum. A repeated value counts once. Explicit zero is evidence. Conflicts
+withdraw only affected exact values and their dependents. A receipt
+cannot change the number of requests or justify a second meter.
+
+For bound requests, `model_evidence` in task, runs, breakdown, compare
+and doctor reports groups the same calls separately by `configured`,
+`requested` and `provider_reported`. Never add the three views together.
+The [Codex reader](sources/codex_desktop_jsonl.md) identifies the first
+two layers on version 0.179.0. `binding.sampling` in a guarded preview
+shows registered names only. A difference between the requested and
+reported names after canonicalization counts toward `routing_differences`.
+The provider report cannot establish internal service routing. A missing
+or conflicting report keeps the model cost group unassigned and blocks
+reference pricing for that call. Check `usage_conflicts` by field.
+The original request labels remain available in `effort_distribution`,
+`observed` and `plan_deviation`. Compare older cutoffs with frozen files.
+
 #### Preview identity and selection
 
 ```sh
@@ -2002,8 +2112,10 @@ Run.
 - Unknown token totals are `null` in JSON and `unknown` in text.
 - Keep request records, turn records, cumulative snapshots and Run summaries
   apart. `turn_usage_records` counts the usage of one model in one turn.
-  `single_model_requests` and the top-level `request_count_known` retain their
-  previous record-based meaning. Use `request_coverage` for distinct requests
+  `single_model_requests` remains a record count. For tasks with T3 Runs,
+  top-level `request_count_known` follows the independent proof. Other
+  tasks keep its legacy record-based meaning. A shared Run inventory
+  cannot close an individual task. Use `request_coverage` for distinct requests
   in task and breakdown totals, individual Run details, comparison slices,
   repository summary and doctor reports, and Codex, Antigravity or explicitly
   contextualized previews. Its `observed_request_count` counts

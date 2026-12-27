@@ -26,6 +26,8 @@ pub enum By {
 
 #[derive(Debug, Serialize)]
 pub struct Breakdown {
+    #[serde(skip_serializing_if = "super::evidence::ModelEvidence::is_empty")]
+    pub model_evidence: super::evidence::ModelEvidence,
     pub task_id: String,
     pub request_coverage: crate::request_coverage::RequestCounts,
     pub runs: usize,
@@ -160,9 +162,11 @@ impl TelemetryDb {
             }
         }
         let mut observations = groups::Observations::default();
+        let mut model_evidence = super::evidence::ModelEvidence::default();
         let mut members = crate::request_coverage::RequestCoverage::default();
         let coverage = self.task_coverage(&runs, |run, record| {
             record.observe_request(&mut members);
+            model_evidence.observe(record);
             if record.missing_baseline {
                 warnings.insert("missing_initial_baseline".to_owned());
             }
@@ -192,7 +196,8 @@ impl TelemetryDb {
         }
         Ok(Breakdown {
             task_id: task_id.to_owned(),
-            request_coverage: members.resolve(),
+            model_evidence,
+            request_coverage: members.for_runs(runs.iter().map(|r| &r.proof)),
             runs: runs.len(),
             shared_runs: shared,
             no_commit_runs: no_commit,
