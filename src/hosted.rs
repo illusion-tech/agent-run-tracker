@@ -1054,10 +1054,16 @@ impl Batch {
         &self,
         target: &RunTarget,
         events: &[EventEnvelope],
+        desktop: Option<(codex::DesktopFilter, &codex::Diagnostics)>,
         cli: &GlobalOpts,
     ) -> Result<(), CliError> {
-        execution::check_other_claims(&target.root, &target.id, events.iter().chain(&self.facts))
-            .map_err(|e| Reason::claim(e).error(cli))
+        execution::check_other_claims_with_desktop(
+            &target.root,
+            &target.id,
+            events.iter().chain(&self.facts),
+            desktop.as_slice(),
+        )
+        .map_err(|e| Reason::claim(e).error(cli))
     }
 }
 
