@@ -1066,6 +1066,42 @@ index. Reports group the existing measurements by these bindings, never
 their evidence rows. See [guarded T3 imports](cli-design.md#guarded-t3-imports)
 for the private evidence boundary and limitations.
 
+#### Revert history and measurement revisions
+
+For a verified Codex revert, keep the original thread and session and
+give the suffix an opaque log, predecessor and inheritance boundary.
+The boundary binds the source instance, predecessor log and exclusive
+ordinal and byte positions. Reserve each log position and reject cycles
+and inconsistent origins within a Run. The new request key uses the scoped
+response. The older ordinal key remains valid for its original request.
+Never carry a cumulative endpoint across that branch. The exact native
+evidence required is in [the Codex source contract](sources/codex_desktop_jsonl.md#reverted-threads).
+
+A `planner_usage` observation carries the subject and six nullable
+counters in [usage field order](../src/usage.rs). Fold active observations
+field by field, including the original unless explicitly superseded.
+An upstream revision references the original or a specific observation on
+the same subject. Require a positive, increasing sequence and retain every
+field disclosed by its predecessor. Competing successors both contribute
+evidence. A disagreement withdraws the corresponding exact amount and
+dependent estimates. It cannot undo the request. Replaying the original
+file preserves its identity and the first registration time.
+
+An inventory has one immutable identity in a closed Run. Resolve explicit
+supersessions within that Run before comparing every remaining list.
+Records targeted by earlier revisions stay in the log and earlier
+snapshots. Unknown predecessors, cycles and reused IDs with different
+contents invalidate the revision.
+
+For an independently verified aggregate, constrain the same population
+and cutoff. Add disjoint main and descendant contributions once and
+compare them with the whole tree. Equal amounts cannot establish common
+scope. A contradiction retains the maximum proven lower bound and leaves
+the exact amount open. Unallocated tokens cannot supply a model, cost,
+latency, completion state or request count. The
+[coverage reader](../src/request_coverage/tokens.rs) accepts these constraints
+from trusted Rust callers. ART exposes no T3 aggregate import.
+
 #### Fixed members and changes
 
 `member_change` is one immutable `execution_evidence` fact per batch.
@@ -1163,6 +1199,12 @@ have one Run owner. A separate tool retry edge can arrive later. Until
 then the attempt counts without an inferred predecessor. Require
 matching predecessors and an acyclic graph. Request retry edges connect
 separate requests. They cannot supply a missing request or a tool result.
+
+When writing a new end, resolve observed tool attempts under the Run
+lock. Require an explicit partial end with `unresolved_tool_results`
+for pending, unknown or conflicting attempts. Preserve the original end
+when late evidence changes the current report. A tool-only gap cannot
+withdraw independent usage evidence.
 
 Resolve distinct confirmed states before computing rates. Identical
 evidence is idempotent. A terminal supersedes pending and unknown

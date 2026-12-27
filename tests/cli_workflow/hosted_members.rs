@@ -671,6 +671,8 @@ fn tool_member_assignment_survives_late_completion_without_moving_the_request() 
 
 pub(super) fn ingest_child(w: &Workspace, run: &str, actor: &str, proof: Value) {
     fs::write(w.tree.join("ag.json"), proof.to_string()).unwrap();
+    let from = proof["from"].to_string();
+    let to = proof["to"].to_string();
     let args = [
         "antigravity",
         "--file",
@@ -678,9 +680,9 @@ pub(super) fn ingest_child(w: &Workspace, run: &str, actor: &str, proof: Value) 
         "--evidence-file",
         "ag.json",
         "--from-step",
-        "3",
+        &from,
         "--to-step",
-        "3",
+        &to,
         "--agent-ref",
         actor,
         "--source-anchor",
@@ -696,15 +698,19 @@ pub(super) fn ingest_child(w: &Workspace, run: &str, actor: &str, proof: Value) 
         w,
         &[&["ingest", "inspect"][..], &args, &["--harness", T3]].concat(),
     ));
-    success(command(
-        w,
-        &[
-            &["ingest"][..],
-            &args,
-            &["--expect-selection", dry["selection"].as_str().unwrap()],
-        ]
-        .concat(),
-    ));
+    let commit = || {
+        success(command(
+            w,
+            &[
+                &["ingest"][..],
+                &args,
+                &["--expect-selection", dry["selection"].as_str().unwrap()],
+            ]
+            .concat(),
+        ))
+    };
+    commit();
+    assert_eq!(commit()["events_written"], 0);
 }
 
 #[test]

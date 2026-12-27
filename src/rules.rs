@@ -529,6 +529,12 @@ fn record_kind(event: &EventEnvelope, key: Option<&RecordKey>, out: &mut Vec<Vio
             DesktopRecord::Revision { ordinal, revision } => {
                 revision > ordinal && matches!(payload, EventPayload::RequestCompleted { .. })
             }
+            DesktopRecord::Response(_) => matches!(
+                payload,
+                EventPayload::RequestCompleted { provenance, .. }
+                    if provenance.scope == MetricScope::Request
+                        && provenance.metric_mode == MetricMode::Delta
+            ),
             DesktopRecord::Position(_) => matches!(
                 payload,
                 EventPayload::RequestCompleted { .. } | EventPayload::ToolCallCompleted { .. }
@@ -1135,7 +1141,17 @@ impl RunChecker {
             && provenance.scope == MetricScope::Request
             && provenance.source == crate::identity::CODEX_DESKTOP
         {
-            let consistent = desktop_request_identity(event).is_some()
+            let branch = self.t3
+                && RecordKey::decode(&event.ingest_event_id).is_ok_and(|key| {
+                    matches!(
+                        &key,
+                        RecordKey::CodexDesktop {
+                            record: DesktopRecord::Response(_),
+                            ..
+                        }
+                    ) && key.entity(&event.run_id) == *request_id
+                });
+            let consistent = (branch || desktop_request_identity(event).is_some())
                 && self.desktop_requests.get(request_id).is_none_or(|old| {
                     desktop_request_with_metadata(old, event)
                         .is_some_and(|merged| merged.same_record(event))

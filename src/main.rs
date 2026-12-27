@@ -5051,7 +5051,7 @@ fn handle_ingest(
             };
             let SourceOutput {
                 preview,
-                events,
+                mut events,
                 codex: diagnostics,
                 pending,
                 otel,
@@ -5102,7 +5102,7 @@ fn handle_ingest(
                     &target,
                     &target.contents()?,
                     &log,
-                    &events,
+                    &mut events,
                     diagnostics.as_ref(),
                     cli,
                 )?;

@@ -6,10 +6,14 @@ use super::{
 use serde_json::{Value, json};
 use std::{fs, process::Output};
 
+#[path = "hosted_history.rs"]
+mod history;
 #[path = "hosted_members.rs"]
 mod members;
 #[path = "hosted_outcomes.rs"]
 mod outcomes;
+#[path = "hosted_revisions.rs"]
+mod revisions;
 #[path = "hosted_work.rs"]
 mod work;
 
@@ -286,6 +290,9 @@ fn configured(w: &Workspace, requested: bool, with_output: bool) {
 }
 
 fn ingest_configured(w: &Workspace, run: &str) -> Value {
+    import_model(w, run, "openai/gpt-6.2-astra")
+}
+fn import_model(w: &Workspace, run: &str, model: &str) -> Value {
     let cmd = |token: Option<&str>| {
         let mut args = vec!["ingest"];
         if token.is_none() {
@@ -317,11 +324,48 @@ fn ingest_configured(w: &Workspace, run: &str) -> Value {
     };
     let inspected = cmd(None);
     assert_eq!(inspected["binding"]["sampling"][0]["position"], 2);
-    assert_eq!(
-        inspected["binding"]["sampling"][0]["configured"],
-        "openai/gpt-6.2-astra"
-    );
+    assert_eq!(inspected["binding"]["sampling"][0]["configured"], model);
     cmd(inspected["selection"].as_str())
+}
+
+#[test]
+fn r02_model_choice_is_not_a_provider_report_and_the_engines_remain_disjoint() {
+    for with_selection in [false, true] {
+        let (w, run) = started("r02-choice");
+        configured(&w, with_selection, true);
+        let log = super::meter::ROLLOUT;
+        let log = if with_selection {
+            log.to_owned()
+        } else {
+            log.replace(
+                ",\"model\":\"gpt-6.3-astra\",\"thread_id\"",
+                ",\"thread_id\"",
+            )
+        };
+        fs::write(w.tree.join("cx.jsonl"), log).unwrap();
+        import_model(&w, &run, "openai/gpt-6.3-astra");
+        ingest(&w, &run, AG);
+        close(&w);
+        let early = task(&w);
+        assert_eq!(early["total_tokens"], 1000);
+        assert!(early["request_coverage"]["exact_request_count"].is_null());
+        append(&w, &run, &inventory(&w, &run, vec![root(), child()]));
+        rebuild(&w);
+        let result = task(&w);
+        let models = &result["model_evidence"];
+        let key = "openai/gpt-6.3-astra";
+        assert_eq!(models["configured"][key]["tokens"], 400);
+        assert_eq!(
+            models["requested"]["unknown"]["tokens"],
+            if with_selection { 600 } else { 1000 }
+        );
+        assert_eq!(models["provider_reported"]["unknown"]["tokens"], 1000);
+        assert_eq!(result["request_coverage"]["exact_request_count"], 2);
+        assert_eq!(result["total_tokens"], 1000);
+        assert_eq!(result["member_work"]["by_runtime"][CX]["tokens"], 400);
+        assert_eq!(result["member_work"]["by_runtime"][AG]["tokens"], 600);
+        assert!(result["observed_estimated_cost_usd"].is_null());
+    }
 }
 
 #[test]

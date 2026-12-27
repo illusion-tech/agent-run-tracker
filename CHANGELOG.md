@@ -36,6 +36,11 @@ are described on their GitHub Release pages.
   to each item separately from whole linked Runs. Count shared members
   once across a selection. Resolve delegated work or correct fixed members
   after a Run ends without changing native records or old links.
+- **Reverts and late evidence** (#188). Keep separate Codex responses
+  across a verified revert. Reconcile later Antigravity usage and upstream
+  inventory revisions without rewriting history. Closing a Run with
+  unresolved observed tool attempts now requires a partial declaration
+  naming `unresolved_tool_results`. Upgrade readers before sharing data.
 - **AI work and results** (#188). Trace handoffs, deliveries, adoption and
   independent reviews to specific members. Compare repair work and retries
   by agent. Check how often a request matches a complete planned strategy.

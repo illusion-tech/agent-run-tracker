@@ -174,7 +174,7 @@ fn runtime_discovery_and_host_capabilities_are_separate_offline_checks() {
         assert_eq!(
             source["guarded_import"]["launch_versions"],
             if source["source"] == "codex_desktop_jsonl" {
-                serde_json::json!([1])
+                serde_json::json!([1, 3])
             } else {
                 serde_json::json!([1, 2])
             }

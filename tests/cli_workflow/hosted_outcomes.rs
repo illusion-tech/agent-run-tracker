@@ -3,7 +3,7 @@
 use super::super::{ANTI, ag};
 use super::*;
 
-fn planner(
+pub(super) fn planner(
     w: &Workspace,
     run: &str,
     status: Option<&str>,
@@ -38,11 +38,11 @@ fn planner(
     fs::write(w.tree.join("ag.jsonl"), file).unwrap();
 }
 
-fn generic(status: &str) -> Value {
+pub(super) fn generic(status: &str) -> Value {
     json!({"status":status,"created_at":"2026-12-04T02:39:31Z","completed_at":"2026-12-04T02:39:31.010Z","content":"private-output"})
 }
 
-fn submit(w: &Workspace, run: &str, observation: &Value, n: usize) {
+pub(super) fn submit(w: &Workspace, run: &str, observation: &Value, n: usize) {
     let dry = success(evidence(w, run, observation, None));
     let sel = dry["selection"].as_str().unwrap();
     let wrote = success(evidence(w, run, observation, Some(sel)));
@@ -53,11 +53,38 @@ fn submit(w: &Workspace, run: &str, observation: &Value, n: usize) {
     assert_eq!(again["projected_run"], dry["projected_run"]);
 }
 
+pub(super) fn partial_end(w: &Workspace) {
+    let status = w.run(&w.tree, &["end", "--status", "succeeded"]);
+    assert!(
+        String::from_utf8_lossy(&status.stdout).contains("unresolved_tools_at_end")
+            || String::from_utf8_lossy(&status.stderr).contains("unresolved_tools_at_end"),
+        "{status:?}"
+    );
+    reject(status);
+    success(w.run(
+        &w.tree,
+        &[
+            "end",
+            "--status",
+            "succeeded",
+            "--completeness",
+            "partial",
+            "--gap-reason",
+            "unresolved_tool_results",
+        ],
+    ));
+}
+
 fn terminal(status: &str) -> Value {
     receipt(json!({"object":"response","id":"private-response","status":status}))
 }
 
-fn tool(call: &str, attempt: &str, previous: Option<&str>, status: Option<&str>) -> Value {
+pub(super) fn tool(
+    call: &str,
+    attempt: &str,
+    previous: Option<&str>,
+    status: Option<&str>,
+) -> Value {
     let result = status.map(|s| json!({"status":s,"started_at_ms":100,"ended_at_ms":110}));
     json!({"source":"codex_tool","instance_id":"private-openai","session_id":SESSION,"thread_id":SESSION,
         "tool":{"call_id":call,"attempt_id":attempt,"previous_attempt_id":previous,"result":result}})
@@ -86,7 +113,7 @@ fn a06_pending_late_failure_and_conflict_are_one_timed_attempt() {
         "{before}"
     );
     assert_eq!(before["outcomes"]["success_rate"]["pending"], 1);
-    close(&w);
+    partial_end(&w);
     let old = preview(&w, &run, AG);
     planner(&w, &run, Some("DONE"), 1, &[generic("ERROR")], false);
     reject(collect(&w, &run, AG, Some(&old)));
@@ -146,6 +173,35 @@ fn a12_late_response_changes_only_the_partition_of_observed_work() {
     assert_eq!(conflict["outcomes"]["success_rate"]["conflicts"], 1);
     assert_eq!(conflict["outcomes"]["requests"]["conflict"]["tokens"], 400);
     assert_eq!(conflict["total_tokens"], 1000);
+}
+
+#[test]
+fn pending_or_ambiguous_native_result_needs_a_tool_gap_until_confirmed() {
+    let (w, id) = started("hosted-close");
+    ingest(&w, &id, CX);
+    let call = |state| tool("private-call", "private-attempt", None, state);
+    append(&w, &id, &call(None));
+    reject(w.run(
+        &w.tree,
+        &[
+            "end",
+            "--status",
+            "succeeded",
+            "--completeness",
+            "partial",
+            "--gap-reason",
+            "missing_response_records",
+        ],
+    ));
+    submit(&w, &id, &call(Some("other")), 1);
+    reject(w.run(&w.tree, &["end", "--status", "succeeded"]));
+    submit(&w, &id, &call(Some("success")), 1);
+    close(&w);
+    rebuild(&w);
+    assert_eq!(
+        task(&w)["outcomes"]["tools"]["results"],
+        json!({"succeeded":1})
+    );
 }
 
 #[test]
@@ -232,7 +288,7 @@ fn a20_finalize_then_fill_second_generic_beyond_the_end_once() {
         task(&w)["outcomes"]["tools"]["results"],
         json!({"succeeded":1,"pending":1})
     );
-    close(&w);
+    partial_end(&w);
     finalize(&w, &run);
     let after = task(&w);
     assert_eq!(
@@ -579,7 +635,7 @@ fn a06_keyed_status_revisions_in_an_appended_tail_are_one_attempt() {
     let mut rows = vec![revision("RUNNING")];
     planner(&w, &run, Some("DONE"), 1, &rows, false);
     ingest(&w, &run, AG);
-    close(&w);
+    partial_end(&w);
     rows.extend([revision("ERROR"), revision("ERROR")]);
     planner(&w, &run, Some("DONE"), 1, &rows, false);
     ingest(&w, &run, AG);

@@ -27,6 +27,7 @@ pub(crate) const MEMBER_KEYS: &[&str] = &[
     "delegation",
     "cli_thread",
     "response",
+    "history",
 ];
 
 /// Evidence for exactly one request kept in this Run. All references other
@@ -50,6 +51,20 @@ pub struct HostedMember {
     pub delegation: Option<PublicAnchor>,
     pub cli_thread: Option<PublicAnchor>,
     pub response: Option<PublicAnchor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<History>,
+}
+
+/// A suffix after a verified Codex revert. Neither file names nor native
+/// identifiers are part of the exported representation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct History {
+    pub log: PublicAnchor,
+    pub predecessor: PublicAnchor,
+    pub boundary: PublicAnchor,
+    pub first: u64,
+    pub ordinal: u64,
 }
 
 /// Do not let a different importing machine alter the observed fact.
@@ -92,15 +107,24 @@ impl HostedMember {
         };
         actor
             && match key {
-                RecordKey::CodexDesktop {
-                    record: DesktopRecord::Position(_),
-                    anchor,
-                } => {
+                RecordKey::CodexDesktop { record, anchor } => {
+                    let identified = match (record, &self.history) {
+                        (DesktopRecord::Position(_), None) => true,
+                        (DesktopRecord::Response(key), Some(h)) => {
+                            key == self.subject()
+                                && self.runtime_version.as_deref()
+                                    == Some(crate::observations::CODEX_SAMPLING_VERSION)
+                                && h.log != h.predecessor
+                                && h.first < h.ordinal
+                        }
+                        _ => false,
+                    };
                     let valid_parent = match &self.native_parent {
                         Some(parent) => parent == &self.session && &anchor != parent,
                         None => self.session == anchor,
                     };
                     self.runtime_id == CODEX
+                        && identified
                         && valid_parent
                         && self.cli_thread.is_some()
                         && self.response.is_some()
@@ -111,6 +135,7 @@ impl HostedMember {
                     ..
                 } => {
                     self.runtime_id == ANTIGRAVITY_RUNTIME
+                        && self.history.is_none()
                         && self.native_parent.is_none()
                         && self.session == anchor
                         && self.cli_thread.is_none()
@@ -233,6 +258,8 @@ pub(crate) fn check_run(
     let mut delegations = HashMap::new();
     let mut responses = HashSet::new();
     let mut native_root = None;
+    let mut branches = HashMap::new();
+    let mut positions = HashSet::new();
     let mut subjects = HashMap::new();
     for event in records.values() {
         if let EventPayload::ExecutionEvidence {
@@ -252,6 +279,16 @@ pub(crate) fn check_run(
             return Err("invalid_hosted_member");
         }
         let anchor = target.source_anchor().ok_or("missing_hosted_anchor")?;
+        if let Some(h) = &m.history {
+            let origin = (&h.predecessor, &h.boundary, h.first, anchor, &m.instance);
+            if branches
+                .insert(&h.log, origin)
+                .is_some_and(|previous| previous != origin)
+                || !positions.insert((&h.log, h.ordinal))
+            {
+                return Err("conflicting_history");
+            }
+        }
         // Unknown actors have no shared identity. Keep each disjoint
         // thread separate until a verified delegation resolves it.
         let agent = if m.agent_ref == "unassigned" {
@@ -311,6 +348,27 @@ pub(crate) fn check_run(
                 .is_some_and(|root| root.0 != CODEX || root.1 != instance || root.3 != session))
     {
         return Err("conflicting_native_parent");
+    }
+    let mut done = HashSet::new();
+    for log in branches.keys() {
+        let mut path = HashSet::new();
+        let mut cursor = *log;
+        while let Some((previous, _, _, thread, instance)) = branches.get(cursor) {
+            if branches
+                .get(previous)
+                .is_some_and(|(_, _, _, parent, source)| thread != parent || instance != source)
+            {
+                return Err("conflicting_history");
+            }
+            if done.contains(cursor) {
+                break;
+            }
+            if !path.insert(cursor) {
+                return Err("cyclic_history");
+            }
+            cursor = previous;
+        }
+        done.extend(path);
     }
     crate::observations::check_targets(records, &subjects, root)?;
     if records.values().any(|e| {

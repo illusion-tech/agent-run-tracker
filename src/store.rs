@@ -2942,7 +2942,7 @@ impl TelemetryDb {
                 delete(marker(ordinal), "更新 Codex Desktop 用量覆盖")?;
                 Ok(false)
             }
-            DesktopRecord::Usage { .. } => Ok(false),
+            DesktopRecord::Response(_) | DesktopRecord::Usage { .. } => Ok(false),
         }
     }
 

@@ -76,6 +76,18 @@ impl Terminal {
 }
 
 impl Outcome {
+    fn check_tools(&self, cli: &GlobalOpts, unresolved: bool) -> Result<(), CliError> {
+        if unresolved
+            && (self.completeness != Completeness::Partial
+                || !pending_state::names(self.gap_reason.as_deref(), "unresolved_tool_results"))
+        {
+            return Err(CliError::Validation(cli.error_text(
+                "unresolved-tools-at-end",
+                "工具尝试仍有待定、未知或冲突的结果。请补导结果，或以 --completeness partial --gap-reason unresolved_tool_results 收尾 (unresolved_tools_at_end)。",
+            )));
+        }
+        Ok(())
+    }
     fn event(
         self,
         cli: &GlobalOpts,
@@ -242,7 +254,7 @@ fn finish(
     if cli.json {
         require_utf8_path(&path, "Run 记录")?;
     }
-    let (started_at_ms, saved) = recorded_lifecycle(&txn, id, &pointer)?;
+    let (started_at_ms, saved, unresolved) = recorded_lifecycle(&txn, id, &pointer)?;
     let already_ended = saved.is_some();
     // Taken under the Run file lock, so a deferral that committed before it
     // is seen; never waited for, so the order against `finalize`, which
@@ -292,6 +304,7 @@ fn finish(
                     "Run `{id}` 已推迟收尾，只有 art run finalize 能以 complete 结束它；请用 art run finalize --run {id}，或以 partial 或 unknown 结束 (deferred_run_needs_finalize)"
                 )));
             }
+            outcome.check_tools(cli, unresolved)?;
             let outcome = super::check_pending_at_end(git_dir, id, outcome)?;
             let (terminal, event) = outcome.event(cli, id, started_at_ms)?;
             txn.stage(&[event])?;
@@ -376,7 +389,7 @@ pub(super) fn stage_end(
     id: &str,
     outcome: Outcome,
 ) -> Result<Terminal, CliError> {
-    let (started_at_ms, saved) = recorded_lifecycle(txn, id, &Pointer::Keep(None))?;
+    let (started_at_ms, saved, unresolved) = recorded_lifecycle(txn, id, &Pointer::Keep(None))?;
     if saved.is_some() {
         return Err(CliError::Validation(cli.error_message(
             format!(
@@ -385,6 +398,7 @@ pub(super) fn stage_end(
             |lang| msg!(lang, "exists-end", id = id),
         )));
     }
+    outcome.check_tools(cli, unresolved)?;
     let (terminal, event) = outcome.event(cli, id, started_at_ms)?;
     txn.stage(&[event])?;
     Ok(terminal)
@@ -394,7 +408,7 @@ fn recorded_lifecycle(
     txn: &RunTxn<'_>,
     id: &str,
     pointer: &Pointer<'_>,
-) -> Result<(i64, Option<Terminal>), CliError> {
+) -> Result<(i64, Option<Terminal>, bool), CliError> {
     let active = match *pointer {
         Pointer::Keep(active) => active,
         Pointer::Clear(_, active) => Some(active),
@@ -413,6 +427,7 @@ fn recorded_lifecycle(
     let path = txn.path();
     let mut start = None;
     let mut declared_root_runtime = None;
+    let mut progress = agent_run_tracker::outcomes::ToolProgress::default();
     let mut end = None;
     for (idx, line) in txn.contents().lines().enumerate() {
         if line.trim().is_empty() {
@@ -430,6 +445,7 @@ fn recorded_lifecycle(
         if event.run_id != id || event.schema_version != EVENT_SCHEMA_VERSION {
             return Err(invalid("Run ID 或 schema_version 不符"));
         }
+        progress.observe(&event);
         let from_cli = |key: &str, timestamp: i64, provenance: &Provenance| {
             event.ingest_event_id == key
                 && event.recorded_at_ms == Some(timestamp)
@@ -502,5 +518,5 @@ fn recorded_lifecycle(
             "{id} 根主体的引擎声明与活动指针不符，保留指针"
         )));
     }
-    Ok((start, end))
+    Ok((start, end, progress.unresolved()))
 }

@@ -120,7 +120,7 @@ impl Drop for Stage {
 /// The existence of the lock file keeps out releases up to 0.10.0 and
 /// processes on another system. Its holder also holds a guard, an
 /// operating-system file lock that ends with the process. A lock file left by
-/// a killed process is therefore taken over: its [`LockMark`] names the guard,
+/// a killed process is therefore taken over: its `LockMark` names the guard,
 /// and whoever holds that guard on the same system knows that no process holds
 /// the lock. Any other lock file is never taken over.
 #[derive(Debug)]

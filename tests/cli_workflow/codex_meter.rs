@@ -222,6 +222,36 @@ fn a09_unproven_first_turn_never_enters_lower_bound() {
     reject(y.call(&w, None));
 }
 
+// #188 section 7. Only the private identifiers have been changed.
+pub(super) const ROLLOUT: &str = r#"{"ordinal":0,"type":"session_meta","payload":{"id":"private-session","cli_version":"0.179.0","session_id":"private-session"}}
+{"ordinal":1,"type":"turn_context","payload":{"model":"gpt-6.3-astra","turn_id":"t1"}}
+{"ordinal":2,"type":"token_usage_record","timestamp_ms":1797242722799,"payload":{"response_id":"private-response","session_id":"private-session","usage":{"input_tokens":300,"output_tokens":100,"cached_input_tokens":20,"reasoning_output_tokens":30},"model":"gpt-6.3-astra","thread_id":"private-session","turn_id":"t1","root_turn_id":"t1"}}"#;
+
+#[test]
+fn r02_one_meter_for_the_native_and_exec_samples() {
+    let w = Workspace::new("r02-pair");
+    let run = closed(&w, "one");
+    let mut cli = exec(&run, "private-A", fresh(), &[(300, 100)]);
+    cli.log=r#"{"type":"thread.started","thread_id":"private-session"}
+{"type":"turn.started"}
+{"type":"turn.completed","usage":{"input_tokens":300,"cached_input_tokens":20,"output_tokens":100,"reasoning_output_tokens":30}}"#.into();
+    let mut native = rollout(&w, &run, &[(300, 100, false)]);
+    native.log = ROLLOUT.into();
+    let steps = &mut native.proof["evidence"];
+    steps["to"] = json!(2);
+    steps["requests"][0]["position"] = json!(2);
+    steps["requests"][0]["response_id"] = json!("private-response");
+    steps["run_inventory"]["response_ids"] = json!(["private-response"]);
+    cli.append(&w);
+    assert!(amount(&w, "one", 400)["request_coverage"]["exact_request_count"].is_null());
+    native.append(&w);
+    success(command(&w, &["validate"]));
+    success(command(&w, &["sync", "rebuild"]));
+    let result = amount(&w, "one", 400);
+    assert_eq!(result["total_tokens"], 400);
+    assert_eq!(result["request_coverage"]["exact_request_count"], 1);
+}
+
 #[test]
 fn a04_one_primary_source_in_both_orders() {
     for primary in [CLI, NATIVE] {

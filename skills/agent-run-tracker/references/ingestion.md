@@ -74,6 +74,21 @@ For Antigravity check `position` and `created_at_ms`. A host child needs
 with `delegation_id`, `parent_thread_id` and `child_thread_id` instead.
 The root has neither. Do not add usage or free text.
 
+For a Codex 0.179.0 revert, require version 3 in the advertised list.
+Use it only with a separately verified new `history.rollout_id`.
+Compare `history.base` to the native header's `history_base`, including
+the predecessor log in `thread_id` and both exclusive positions.
+Keep the original session and native thread. Select only explicit
+responses after the suffix header. Do not read the predecessor without
+separate authorization. If the boundary is uncertain, leave the gap.
+
+For a version 2 planner snapshot with changed usage, review
+`binding.usage_observations`. Keep the same step, model and timestamp.
+Never add an amount manually. Omit `usage_revision` unless the source
+provides an explicit correction and sequence. In that case check its
+`replaces` target against `native` or the exact prior observation ID.
+Ordinary conflicting readings should remain visible.
+
 1. Run `ingest inspect` with the T3 harness, exact runtime, explicit
    file, inclusive ordinal or step bounds and `--evidence-file`. For a
    child pass its `--agent-ref`. Check `binding`, request identities,
@@ -95,6 +110,9 @@ Check `ingest evidence --help` on the installed build. Confirm the target
 and permission to read each separate export. Keep it outside the data
 repository. Verify a complete inventory against the closed T3 Run, or
 match an OpenAI response receipt by instance, session, thread and response.
+Only an upstream correction can name a previous inventory with
+`supersedes`. Verify both inventories cover the same closed Run and
+the replacement has its own ID. Do not retire a list just to match a count.
 For Gemini, require a separate verified join from the Antigravity instance,
 session and planner step to the provider's response ID. Supply only
 `binding` and the matching `responseId` and `modelVersion` in `response`
@@ -218,12 +236,17 @@ Set `$status` to the actual outcome: `succeeded`, `failed`, `cancelled`,
 | --- | --- |
 | Coverage is confirmed | `--completeness complete` |
 | Only the request that ran the import, or the open turn of a cloud session, is still pending | `--completeness partial --gap-reason uncollected_tail` |
-| Any other request or tool is still pending | `--completeness partial --gap-reason missing_response_records` |
+| A guarded tool attempt is pending, unknown or disputed | `--completeness partial --gap-reason unresolved_tool_results` |
+| A regular import still reports pending requests or tools | `--completeness partial --gap-reason missing_response_records` |
 | No reader supports the export | `--completeness partial --gap-reason unsupported_harness_adapter` |
 | Another known gap | `--completeness partial` with a specific code, such as `missing_usage` or `uncertain_run_boundary` |
 | Coverage cannot be assessed | `--completeness unknown` with a reason |
 
-Always pass `--completeness`: the default is `complete`, even when no usage was
+If both gaps exist, include both codes in one comma-separated
+`--gap-reason`. Import late results against the original attempt in its
+owning Run. Preserve the first end declaration.
+
+Always pass `--completeness`. The default is `complete`, even when no usage was
 imported. Leave unknown counts and costs `null`. For an unsupported export, keep
 the Run and any real commit links.
 

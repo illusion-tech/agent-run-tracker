@@ -20,6 +20,122 @@ fn manifest<'a>(members: &'a [&'a str]) -> VerifiedManifest<'a> {
     }
 }
 
+use agent_run_tracker::request_coverage::tokens::{
+    Part::{self, *},
+    VerifiedSummary, reconcile,
+};
+
+fn summary(part: Option<Part>, tokens: u64) -> VerifiedSummary<'static> {
+    VerifiedSummary {
+        scope: TREE,
+        part,
+        tokens,
+    }
+}
+
+#[test]
+fn s01_s04_detail_breaks_down_both_summaries_and_disagreement_keeps_the_bound() {
+    let details = [
+        ("a", Main, Some(600)),
+        ("b", Main, Some(400)),
+        ("c", Descendants, Some(200)),
+    ];
+    let book = manifest(&["a", "b", "c"]);
+    let main = summary(Some(Main), 1000);
+    let tree = summary(None, 1200);
+    for order in [[main, tree], [tree, main]] {
+        let r = reconcile(TREE, details, &[], &order).unwrap();
+        assert_eq!(
+            (
+                r.requests.observed_request_count,
+                r.requests.exact_request_count
+            ),
+            (3, None)
+        );
+        assert_eq!(
+            (r.lower, r.exact, r.unassigned, r.conflict),
+            (Some(1200), Some(1200), Some(0), false)
+        );
+        let full = reconcile(TREE, details, &[book], &order).unwrap();
+        assert_eq!(full.requests.exact_request_count, Some(3));
+        assert_eq!(
+            full,
+            reconcile(TREE, details.into_iter().rev(), &[book], &[]).unwrap()
+        );
+    }
+    let bad = summary(None, 1100);
+    for claims in [vec![bad], vec![bad, tree], vec![tree, bad, tree]] {
+        let r = reconcile(TREE, details, &[book], &claims).unwrap();
+        assert_eq!(r.requests.exact_request_count, Some(3));
+        assert_eq!((r.lower, r.exact, r.conflict), (Some(1200), None, true));
+    }
+}
+
+#[test]
+fn s02_s03_s05_s07_absence_is_unknown_and_mixed_summaries_do_not_count() {
+    let mut other = summary(None, 8000);
+    other.scope.population = "context-and-auxiliary";
+    let no_calls = reconcile(TREE, [], &[], &[other]).unwrap();
+    assert_eq!((no_calls.lower, no_calls.exact), (None, None));
+    let only = reconcile(TREE, [], &[], &[summary(None, 1200)]).unwrap();
+    assert_eq!(only.requests, no_calls.requests);
+    assert_eq!(only.requests.observed_request_count, 0);
+    assert_eq!(only.requests.exact_request_count, None);
+    assert_eq!((only.exact, only.unassigned), (Some(1200), Some(1200)));
+    let r = reconcile(
+        TREE,
+        [("a", Main, Some(1000)), ("b", Descendants, None)],
+        &[manifest(&["a", "b"])],
+        &[summary(Some(Main), 1000), other],
+    )
+    .unwrap();
+    assert_eq!(r.requests.exact_request_count, Some(2));
+    assert_eq!((r.lower, r.exact, r.unassigned), (Some(1000), None, None));
+    let r = reconcile(TREE, [("a", Main, None)], &[manifest(&["a"])], &[]).unwrap();
+    assert_eq!((r.lower, r.exact), (None, None));
+    let r = reconcile(TREE, [], &[manifest(&[])], &[]).unwrap();
+    assert_eq!((r.lower, r.exact), (Some(0), Some(0)));
+}
+
+#[test]
+fn s06_s08_reconnect_retry_unallocated_work_and_late_zero() {
+    let child = ("c", Descendants, Some(200));
+    let sdk = summary(None, 1200);
+    let r = reconcile(TREE, [child, child], &[], &[sdk, sdk]).unwrap();
+    assert_eq!((r.exact, r.unassigned), (Some(1200), Some(1000)));
+    assert_eq!(
+        (
+            r.requests.observed_request_count,
+            r.requests.exact_request_count
+        ),
+        (1, None)
+    );
+    let retry = ("retry", Descendants, Some(200));
+    let book = manifest(&["c", "retry"]);
+    let r = reconcile(TREE, [child, retry, child], &[book], &[]).unwrap();
+    assert_eq!(
+        (r.exact, r.requests.exact_request_count),
+        (Some(400), Some(2))
+    );
+    for (rows, proofs, count) in [
+        (vec![child], vec![], None),
+        (vec![child], vec![book], None),
+        (
+            vec![child, ("retry", Descendants, Some(0))],
+            vec![book],
+            Some(2),
+        ),
+    ] {
+        let r = reconcile(TREE, rows.clone(), &proofs, &[summary(None, 200)]).unwrap();
+        assert_eq!(r.requests.observed_request_count, rows.len());
+        assert_eq!(r.requests.exact_request_count, count);
+        assert_eq!((r.lower, r.exact), (Some(200), Some(200)));
+    }
+    let changed = ("c", Main, Some(200));
+    assert!(reconcile(TREE, [child, changed], &[], &[]).is_err());
+    assert!(reconcile(TREE, [child, ("b", Main, Some(u64::MAX))], &[], &[]).is_err());
+}
+
 #[test]
 fn a_matching_manifest_does_not_hide_another_active_manifest() {
     let ab = manifest(&["a", "b"]);

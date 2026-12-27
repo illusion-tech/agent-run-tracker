@@ -74,6 +74,7 @@ enum Observation {
     },
     UpstreamRunInventory {
         inventory_id: String,
+        supersedes: Option<String>,
         root_host_thread_id: String,
         started_at_ms: i64,
         ended_at_ms: i64,
@@ -393,6 +394,7 @@ impl Observation {
             }
             Self::UpstreamRunInventory {
                 inventory_id,
+                supersedes,
                 root_host_thread_id,
                 started_at_ms,
                 ended_at_ms,
@@ -404,6 +406,7 @@ impl Observation {
                 if !exhausted
                     || total_requests != entries.len()
                     || !usable(&inventory_id)
+                    || supersedes.as_ref().is_some_and(|s| !usable(s))
                     || !usable(&root_host_thread_id)
                 {
                     return None;
@@ -415,6 +418,9 @@ impl Observation {
                 members.sort_unstable();
                 Some(vec![ExecutionFact::RunInventory(Box::new(Inventory {
                     inventory: PublicAnchor::derive("art-upstream-inventory-v1", &inventory_id),
+                    supersedes: supersedes
+                        .as_deref()
+                        .map(|id| PublicAnchor::derive("art-upstream-inventory-v1", id)),
                     root_thread: PublicAnchor::derive("art-t3-thread-v1", &root_host_thread_id),
                     started_at_ms,
                     ended_at_ms,
@@ -653,7 +659,7 @@ fn check(target: &RunTarget, held: &str, raw: &str) -> Option<Checked> {
     for fact in facts {
         let summary = match &fact {
             ExecutionFact::RunInventory(i) => {
-                json!({"source":"upstream_run_inventory","expected_requests":i.members.len()})
+                json!({"source":"upstream_run_inventory","expected_requests":i.members.len(),"supersedes":i.supersedes})
             }
             ExecutionFact::OpenaiResponse(r) => {
                 let model = super::preview_model(r.model.as_deref());

@@ -45,6 +45,15 @@ impl States {
     pub fn observe(&mut self, s: State) {
         self.0.insert(s);
     }
+    pub fn observe_tool(&mut self, state: State, exit: Option<Exit>) {
+        self.observe(state);
+        match (state, exit) {
+            // A timeout or cancellation can itself cause a nonzero exit.
+            (State::TimedOut | State::Cancelled, Some(Exit::Nonzero)) | (_, None) => (),
+            (_, Some(Exit::Zero)) => self.observe(State::Succeeded),
+            (_, Some(Exit::Nonzero)) => self.observe(State::Failed),
+        }
+    }
     pub fn resolve(&self, missing: Outcome) -> Outcome {
         let mut terminals = self.0.iter().filter_map(|s| {
             Some(match s {
@@ -207,6 +216,38 @@ impl Fact {
                 message: call.to_string(),
             },
         ]
+    }
+}
+
+/// Check new completion declarations using the same results as reports.
+/// No dependence on an importer cache or on the order of receipt arrival.
+#[derive(Default)]
+pub struct ToolProgress(HashMap<PublicAnchor, States>);
+
+impl ToolProgress {
+    pub fn observe(&mut self, event: &EventEnvelope) {
+        match fact(event) {
+            Some(Fact::ToolAttempt { attempt, .. }) => {
+                self.0.entry(attempt.clone()).or_default();
+            }
+            Some(Fact::ToolResult {
+                attempt,
+                state,
+                exit,
+                ..
+            }) => {
+                self.0
+                    .entry(attempt.clone())
+                    .or_default()
+                    .observe_tool(*state, *exit);
+            }
+            _ => {}
+        }
+    }
+    pub fn unresolved(&self) -> bool {
+        self.0
+            .values()
+            .any(|states| !states.resolve(Outcome::Pending).confirmed())
     }
 }
 

@@ -1,0 +1,131 @@
+//! Synthetic versioned Codex revert logs. No predecessor file is read.
+use super::super::{T3, cx};
+use super::*;
+
+fn take(w: &Workspace, id: &str, selection: Option<&str>) -> Output {
+    let mut args = vec!["ingest"];
+    if selection.is_none() {
+        args.push("inspect");
+    }
+    args.extend([
+        "codex",
+        "--file",
+        "cx.jsonl",
+        "--evidence-file",
+        "cx.json",
+        "--from-ordinal",
+        "3",
+        "--to-ordinal",
+        "3",
+        "--run",
+        id,
+        "--year-month",
+        MONTH,
+        "--runtime",
+        CX,
+    ]);
+    if let Some(token) = selection {
+        args.extend(["--expect-selection", token]);
+    } else {
+        args.extend(["--harness", T3]);
+    }
+    command(w, &args)
+}
+
+fn log(w: &Workspace, run: &str, branch: bool, later: bool) -> Value {
+    let mut launch = cx(run);
+    launch["from"] = json!(3);
+    launch["to"] = json!(3);
+    launch["requests"][0]["position"] = json!(3);
+    let mut native = CODEX
+        .lines()
+        .map(|s| serde_json::from_str::<Value>(s).unwrap());
+    let mut meta = native.next().unwrap();
+    let mut response = native.next().unwrap();
+    response["ordinal"] = json!(3);
+    response["timestamp"] = json!(if later {
+        "2026-12-04T02:39:31Z"
+    } else {
+        "2026-12-04T02:39:30Z"
+    });
+    if branch {
+        let base = json!({"thread_id":SESSION,"end_ordinal_exclusive":2,"end_byte_offset":120});
+        meta["ordinal"] = json!(2);
+        meta["payload"]["history_base"] = base.clone();
+        launch["schema_version"] = json!(3);
+        launch["history"] = json!({"rollout_id":"private-second-log","base":base});
+        response["payload"]["response_id"] = json!("private-new-response");
+        launch["requests"][0]["response_id"] = json!("private-new-response");
+    }
+    fs::write(w.tree.join("cx.jsonl"), format!("{meta}\n{response}\n")).unwrap();
+    fs::write(w.tree.join("cx.json"), launch.to_string()).unwrap();
+    launch
+}
+
+#[test]
+fn a13_revert_reuses_ordinal_and_keeps_distinct_responses_in_either_order() {
+    for later in [false, true] {
+        let (w, run) = started("hosted-revert");
+        for branch in [later, !later] {
+            log(&w, &run, branch, branch && later);
+            let inspect = success(take(&w, &run, None));
+            let selected = inspect["selection"].as_str();
+            success(take(&w, &run, selected));
+            assert_eq!(success(take(&w, &run, selected))["events_written"], 0);
+        }
+        close(&w);
+        let mut second = root();
+        second["response_id"] = json!("private-new-response");
+        append(&w, &run, &inventory(&w, &run, vec![root(), second]));
+        rebuild(&w);
+        let result = task(&w);
+        assert_eq!(result["total_tokens"], 800, "{result}");
+        assert_eq!(result["request_coverage"]["exact_request_count"], 2);
+    }
+}
+
+#[test]
+fn a13_an_inherited_response_does_not_become_a_second_charge() {
+    let (w, id) = started("hosted-inherited");
+    log(&w, &id, false, false);
+    let p = success(take(&w, &id, None));
+    success(take(&w, &id, p["selection"].as_str()));
+    log(&w, &id, true, false);
+    for name in ["cx.json", "cx.jsonl"] {
+        let path = w.tree.join(name);
+        let copy = fs::read_to_string(&path)
+            .unwrap()
+            .replace("private-new-response", "private-response");
+        fs::write(path, copy).unwrap();
+    }
+    reject(take(&w, &id, None));
+    close(&w);
+    rebuild(&w);
+    assert_eq!(task(&w)["total_tokens"], 400);
+}
+
+#[test]
+fn a13_invalid_history_and_changed_prefix_are_rejected_atomically() {
+    let (w, run) = started("hosted-history");
+    let good = log(&w, &run, true, false);
+    let inspect = success(take(&w, &run, None));
+    let before = fs::read(w.runs().join(format!("{run}.jsonl"))).unwrap();
+    for (key, val) in [
+        ("/schema_version", json!(1)),
+        ("/history", Value::Null),
+        ("/history/base/end_ordinal_exclusive", json!(1)),
+        ("/history/base/end_byte_offset", json!(101)),
+        ("/history/rollout_id", json!(SESSION)),
+    ] {
+        let mut bad = good.clone();
+        *bad.pointer_mut(key).unwrap() = val;
+        fs::write(w.tree.join("cx.json"), bad.to_string()).unwrap();
+        reject(take(&w, &run, None));
+    }
+    log(&w, &run, true, true);
+    reject(take(&w, &run, inspect["selection"].as_str()));
+    assert_eq!(
+        before,
+        fs::read(w.runs().join(format!("{run}.jsonl"))).unwrap()
+    );
+}

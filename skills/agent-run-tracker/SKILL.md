@@ -205,6 +205,11 @@ refer to a verified direct Codex process. Keep pending, unknown and
 conflicting results separate. Never manufacture an inventory from the
 selected file. Keep the configured, requested and provider-reported
 models separate. Report a missing provider model as unknown.
+On builds supporting guarded corrections, check the [versioned import
+rules](references/ingestion.md#hosted-t3-requests) for a Codex revert
+or a revised planner measurement. If a recorded tool attempt has no
+confirmed outcome, obtain its result or declare the
+[tool gap](references/ingestion.md#finish-once).
 
 On releases with `report task --members`, [inspect assignments](references/ingestion.md#fixed-members)
 before attributing work to an agent or item. Keep the storing Run intact.
