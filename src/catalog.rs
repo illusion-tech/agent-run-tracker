@@ -649,7 +649,13 @@ impl StreamView {
             };
             match found {
                 Ok(found) => view.add(file, found),
-                Err(reason) => unreadable.push(format!("{}: {reason}", file.display())),
+                Err(reason) => {
+                    // Keep the gap, but inspect the readable prefix just as a
+                    // direct scan does. It may contain a predecessor or a
+                    // timestamp relevant to a comparison cutoff.
+                    unreadable.push(format!("{}: {reason}", file.display()));
+                    view.add(file, HashSet::from([SUSPECT_STREAM.to_owned()]));
+                }
             }
         }
         Ok((view, unreadable))

@@ -638,11 +638,11 @@ fn unmetered_items_do_not_change_resumed_output_or_invalidate_old_links() {
         fs::write(d.join("counter.jsonl"), lines).unwrap();
         ingest_counter(&d);
         let task = read(&d, &["report", "task", TASK]);
-        assert_eq!(task["observed_output_tokens"], 3);
+        assert_eq!(task["observed_output_tokens"], 2);
         assert!(task["output_tokens"].is_null());
         assert!(task["reasoning_output_tokens"].is_null());
         assert!(task["total_tokens"].is_null());
-        check_v1_binding(&d, repair(B), binding, "observed_tokens", 9);
+        check_v1_binding(&d, repair(B), binding, "observed_tokens", 2);
     }
 }
 
@@ -663,22 +663,22 @@ fn repeated_output_without_reasoning_preserves_the_first_growth_after_rebuild() 
     ).unwrap();
     ingest_counter(&d);
     let task = read(&d, &["report", "task", TASK]);
-    assert_eq!(task["observed_output_tokens"], 3);
+    assert_eq!(task["observed_output_tokens"], 2);
     assert!(task["output_tokens"].is_null());
     assert!(task["total_tokens"].is_null());
     assert!(task["reasoning_output_tokens"].is_null());
     let runs = read(&d, &["report", "runs", TASK, "--run", B]);
     let observed = &runs["runs"][0]["direct"]["tokens"]["observed"];
-    assert_eq!(observed["output_tokens"], 3);
-    assert_eq!(observed["total_tokens"], 9);
-    assert_eq!(observed["reasoning_output_tokens"], 1);
+    assert_eq!(observed["output_tokens"], 2);
+    assert_eq!(observed["total_tokens"], 2);
+    assert_eq!(observed["reasoning_output_tokens"], 0);
     // dd9661d bound the original three readings. This also rebuilds proof.db.
     check_v1_binding(
         &d,
         repair(B),
         "55705f2de0d7433fee700c857609350ac66c9f12b4c8db7aede805a0b2f0fb35",
         "observed_tokens",
-        9,
+        2,
     );
     // check_v1_binding added a repair link over cumulative counters.
     // It is valid at its original scope and cannot be split into requests.
@@ -700,7 +700,7 @@ fn repeated_output_without_reasoning_preserves_the_first_growth_after_rebuild() 
 }
 
 #[test]
-fn v1_binding_keeps_the_projection_when_the_first_counter_share_becomes_exact() {
+fn v1_binding_survives_withholding_the_unproven_counter_prefix() {
     let d = pr_fixture();
     restore_as(&d, TASK, B, "openai/codex/cli");
     fs::write(
@@ -717,12 +717,16 @@ fn v1_binding_keeps_the_projection_when_the_first_counter_share_becomes_exact() 
         repair(B),
         "1635c5e47a7e5cae1af6fafa2ad766cc74c6395b6b78089b41c8b0071d6b79cf",
         "observed_tokens",
-        9,
+        2,
     );
     let report = read(&d, &["report", "links", TASK, "--run", B]);
     let candidates = report["candidates"].as_array().unwrap();
     assert_eq!(candidates.len(), 2);
-    assert!(candidates.iter().any(|c| c["tokens"] == 7));
+    assert!(
+        candidates
+            .iter()
+            .any(|c| c["tokens"].is_null() && c["observed_tokens"] == 0)
+    );
     assert!(candidates.iter().any(|c| c["tokens"] == 2));
     assert!(
         candidates
@@ -797,7 +801,7 @@ fn v1_bindings_distinguish_disclosed_and_inferred_reasoning_zeros() {
         ),
     ] {
         set_reading(value);
-        check_v1_binding(&d, repair(IMPL), binding, "observed_tokens", 1200);
+        check_v1_binding(&d, repair(IMPL), binding, "observed_tokens", 0);
         assert_eq!(
             read(&d, &["report", "runs", TASK, "--run", IMPL])["runs"][0]["direct"]["tokens"]["observed"]
                 ["reasoning_output_tokens"],

@@ -91,6 +91,21 @@ fn a_truncated_context_file_reads_the_same_with_or_without_the_catalog() {
     let scanned = report(&root);
     assert_eq!(with_catalog, scanned);
     assert_eq!((scanned.input_tokens, scanned.output_tokens), (None, None));
+    // The readable prefix contains an earlier reading. The damaged tail
+    // prevents claiming its growth, but the local value is not the first.
+    assert_eq!(
+        (
+            scanned.observed_input_tokens,
+            scanned.observed_output_tokens
+        ),
+        (Some(0), Some(0))
+    );
+    assert!(
+        !scanned
+            .coverage_warnings
+            .iter()
+            .any(|w| w.contains("missing_initial_baseline"))
+    );
     assert!(
         scanned
             .coverage_warnings

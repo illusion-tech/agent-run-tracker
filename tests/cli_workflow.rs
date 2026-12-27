@@ -402,8 +402,8 @@ fn full_art_cli_workflow_with_active_run_and_json_output() {
     let task_json: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(task_json["total_runs"], 1);
     assert!(task_json["total_tokens"].is_null());
-    assert_eq!(task_json["observed_input_tokens"], 1000);
-    assert_eq!(task_json["observed_output_tokens"], 300);
+    assert_eq!(task_json["observed_input_tokens"], 0);
+    assert_eq!(task_json["observed_output_tokens"], 0);
     assert_eq!(task_json["tool_logical_calls"], 1);
     assert_eq!(task_json["effort_distribution"]["openai/gpt-5.4[high]"], 1);
 
@@ -416,9 +416,9 @@ fn full_art_cli_workflow_with_active_run_and_json_output() {
     assert!(out.status.success());
     let task_text = String::from_utf8_lossy(&out.stdout);
     assert!(task_text.starts_with("Task       | id=gh:illusion-tech/demo#42"));
-    assert!(task_text.contains("input_tokens=1000 output_tokens=300"));
+    assert!(task_text.contains("input_tokens=0 output_tokens=0"));
     assert!(
-        task_text.contains("coverage=partial gap=codex_compaction_unverified,missing_timestamp")
+        task_text.contains("coverage=partial gap=codex_compaction_unverified,missing_initial_baseline,missing_timestamp")
     );
 
     let out = run_art(&git_repo, &config_path, &["--json", "report", "summary"]);
@@ -438,7 +438,7 @@ fn full_art_cli_workflow_with_active_run_and_json_output() {
     );
     assert_eq!(
         doctor_json["completeness_gaps"][0]["gap_reason"],
-        "codex_compaction_unverified,missing_timestamp"
+        "codex_compaction_unverified,missing_initial_baseline,missing_timestamp"
     );
     assert_eq!(summary_json["complete_runs"], task_json["complete_runs"]);
     assert_eq!(
@@ -649,8 +649,8 @@ fn counter_stream_baselines_persist_across_sqlite_reopen() {
         .unwrap();
     let rebuilt_summary = fresh.task_summary(&task).unwrap();
 
-    assert_eq!(incremental_summary.observed_input_tokens, Some(1_600));
-    assert_eq!(incremental_summary.observed_output_tokens, Some(450));
+    assert_eq!(incremental_summary.observed_input_tokens, Some(600));
+    assert_eq!(incremental_summary.observed_output_tokens, Some(250));
     assert_eq!(incremental_summary, rebuilt_summary);
 }
 
@@ -914,8 +914,9 @@ fn default_codex_ingest_is_isolated_across_runs_and_idempotent_on_reimport() {
     assert!(out.status.success());
     let task_json: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(task_json["total_runs"], 2);
-    // 120 (run 1) + 165 (run 2); the explicit producer re-import adds nothing.
-    assert_eq!(task_json["observed_input_tokens"], 285);
+    // Two unrelated first readings. Re-import adds neither a reading nor an origin.
+    assert_eq!(task_json["observed_input_tokens"], 0);
+    assert_eq!(task_json["cumulative_turn_snapshots"], 2);
 }
 
 #[test]
@@ -1087,7 +1088,7 @@ fn same_run_multiple_ingests_preserve_both_reimport_is_noop_and_conflict_fails()
         assert_eq!(fs::read(&run_file).unwrap(), bytes_after_two);
     }
 
-    // 3. Validate & rebuild: both 120 and 165 are preserved (total 285).
+    // Validate both readings and preserve their unknown baselines on rebuild.
     let out = run_art(&git_repo, &config_path, &["--json", "validate"]);
     assert_eq!(out.status.code(), Some(0));
 
@@ -1102,7 +1103,8 @@ fn same_run_multiple_ingests_preserve_both_reimport_is_noop_and_conflict_fails()
     assert!(out.status.success());
     let task_json: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(task_json["total_runs"], 1);
-    assert_eq!(task_json["observed_input_tokens"], 285);
+    assert_eq!(task_json["observed_input_tokens"], 0);
+    assert_eq!(task_json["cumulative_turn_snapshots"], 2);
 
     // 4. The producer never enters identity: reusing prod_a for log_165 replays
     //    log_165's own records as duplicates.
@@ -1337,7 +1339,7 @@ fn unwritable_config_dir_aborts_before_writing_jsonl_and_retry_does_not_double_c
     );
     assert!(out.status.success());
 
-    // Validate & rebuild: exactly 165 tokens (never double-counted to 330).
+    // Validate one surviving reading with no proven initial baseline.
     let out = run_art(
         &git_repo,
         &config_path,
@@ -1386,7 +1388,8 @@ fn unwritable_config_dir_aborts_before_writing_jsonl_and_retry_does_not_double_c
     assert!(out.status.success());
     let task_json: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(task_json["total_runs"], 1);
-    assert_eq!(task_json["observed_input_tokens"], 165);
+    assert_eq!(task_json["observed_input_tokens"], 0);
+    assert_eq!(task_json["cumulative_turn_snapshots"], 1);
 }
 
 #[test]

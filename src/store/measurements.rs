@@ -433,7 +433,67 @@ impl TelemetryDb {
 
     /// Keep the v1 projection separate from deductions used in reports.
     pub(super) fn binding_measurements(&self, run_id: &str) -> Result<Vec<Measurement>, String> {
-        self.read_measurements(run_id, false)
+        let mut measurements = self.read_measurements(run_id, false)?;
+        // #103 hashes the original counter shares, including the old implicit
+        // zero. Recover those only for the digest. Link subtotals and every
+        // other reader use the same conservative shares as the task report.
+        let mut cli = measurements
+            .iter_mut()
+            .filter(|m| {
+                m.pricing_source == crate::identity::CODEX_CLI && m.kind == RecordKind::Snapshot
+            })
+            .map(|m| (m.request_id.clone(), m))
+            .collect::<HashMap<_, _>>();
+        if cli.is_empty() {
+            return Ok(measurements);
+        }
+        let unseen =
+            self.state(UNAVAILABLE_CONTEXT)?.is_some() || self.state(INVALID_CONTEXT)?.is_some();
+        let read_error = |e| format!("读取历史计数绑定失败: {e}");
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT DISTINCT c.stream_key_json
+             FROM counter_observations c JOIN requests r ON r.request_id = c.request_id
+             WHERE c.run_id = ?1 AND r.source = ?2",
+            )
+            .map_err(read_error)?;
+        let streams = stmt
+            .query_map(params![run_id, crate::identity::CODEX_CLI], |r| {
+                r.get::<_, String>(0)
+            })
+            .map_err(read_error)?;
+        for key in streams {
+            let key = key.map_err(read_error)?;
+            let semantics = Self::stream_semantics(&key)?;
+            let rows = self.counter_observations(&key)?;
+            let readings = rows
+                .iter()
+                .map(|row| counter::Reading {
+                    fresh: !row.gap_reason.as_deref().is_some_and(super::lacks_baseline),
+                    ..row.reading()
+                })
+                .collect::<Vec<_>>();
+            for (row, share) in rows.iter().zip(counter::attribute(&readings, unseen)) {
+                let Some(item) = row.request_id.as_ref().and_then(|id| cli.remove(id)) else {
+                    continue;
+                };
+                let mut frozen = share.bounds().project(semantics).0;
+                // The v1 projector wrote five fields. An inferred zero in the
+                // sixth (uncached input) was never materialized in that row.
+                if let Some(current) = item.row.usage {
+                    frozen.exact[usage::UNCACHED] = current.exact[usage::UNCACHED];
+                    frozen.lower[usage::UNCACHED] = current.lower[usage::UNCACHED];
+                }
+                if let Some(current) = item.row.usage.replace(frozen)
+                    && current != frozen
+                    && item.reported.is_none()
+                {
+                    item.reported = Some(Box::new(current));
+                }
+            }
+        }
+        Ok(measurements)
     }
 
     fn read_measurements(

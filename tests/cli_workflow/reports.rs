@@ -37,6 +37,38 @@ fn sample(id: &str) -> String {
     fs::read_to_string(Path::new(DEMO).join(DIR).join(format!("{id}.jsonl"))).unwrap()
 }
 
+/// Give tests of role shares and display limits an observed zero. Leave
+/// the published example and frozen v1 link fixtures untouched.
+fn implementation_with_origin() -> String {
+    let mut rows = String::new();
+    for line in sample(IMPL).lines() {
+        let mut event: Value = serde_json::from_str(line).unwrap();
+        if event["event_type"] == "request_completed" {
+            for key in ["request_id", "ingest_event_id"] {
+                let id = event[key].as_str().unwrap().strip_suffix(":rec:4").unwrap();
+                event[key] = json!(format!("{id}:rec:1"));
+            }
+            for field in ["usage", "raw_usage"] {
+                for count in event[field]
+                    .as_object_mut()
+                    .unwrap()
+                    .values_mut()
+                    .filter(|n| n.is_number())
+                {
+                    *count = json!(0);
+                }
+            }
+            for field in ["ended_at_ms", "recorded_at_ms"] {
+                event[field] = event["started_at_ms"].clone();
+            }
+            event["request_latency_ms"] = json!(0);
+            rows.push_str(&format!("{event}\n"));
+        }
+        rows.push_str(&format!("{line}\n"));
+    }
+    rows
+}
+
 fn put(d: &Path, id: &str, text: &str) {
     fs::write(d.join(DIR).join(format!("{id}.jsonl")), text).unwrap();
 }
@@ -93,13 +125,14 @@ fn partial_coverage_keeps_observations_and_actual_request_count_unknown() {
     let (j, c, p) = views(&d, "task");
     assert_eq!(j["total_tokens"], Value::Null);
     assert_eq!(j["request_count_known"], false);
-    assert_eq!(j["observed_input_tokens"], 1200);
+    assert_eq!(j["observed_input_tokens"], 0);
+    assert!(j.to_string().contains("missing_initial_baseline"));
     assert!(
         c.contains("complete_runs=0/2 uncertain=true")
             && c.contains("total=unknown input=unknown output=unknown")
     );
     assert!(
-        c.contains("input_tokens=1200 output_tokens=300")
+        c.contains("input_tokens=0 output_tokens=0")
             && c.contains("count=unknown per_request_latency=unknown")
     );
     assert!(c.contains("single_request=0 snapshots=1 turns=0 run_level=0"));
@@ -108,9 +141,7 @@ fn partial_coverage_keeps_observations_and_actual_request_count_unknown() {
             "role=review status=succeeded coverage=partial gap=missing_response_records"
         )));
     assert!(
-        p.contains("1,200 input tokens")
-            && p.contains("300 output tokens")
-            && p.contains("[UNCERTAIN]")
+        p.contains("0 input tokens") && p.contains("0 output tokens") && p.contains("[UNCERTAIN]")
     );
     assert!(p.contains("succeeded / partial") && p.contains("└─ missing_response_records"));
     for text in [&c, &p] {
@@ -122,10 +153,16 @@ fn partial_coverage_keeps_observations_and_actual_request_count_unknown() {
     assert!(c.contains("model_records=1 (may include snapshots)"));
     assert!(p.contains("may include snapshots"));
     let (j, c, p) = views(&d, "doctor");
-    assert_eq!(j["lower_bound_runs"][0]["run_id"], IMPL);
+    assert_eq!(j["lower_bound_runs"], json!([]));
+    let gap = j["completeness_gaps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["run_id"] == IMPL)
+        .unwrap();
     assert_eq!(
-        j["lower_bound_runs"][0]["gap_reason"],
-        "codex_compaction_unverified"
+        gap["gap_reason"],
+        "codex_compaction_unverified,missing_initial_baseline"
     );
     assert!(j["unresolved_commits"][0]["unresolved_reason"].is_null());
     assert!(c.contains("reason=unknown") && p.contains("reason unknown"));
@@ -209,7 +246,7 @@ fn folded_run_keeps_its_unique_gap_in_both_text_reports() {
 #[test]
 fn a_run_without_an_end_is_a_doctor_item() {
     let d = fixture();
-    put(&d, IMPL, &sample(IMPL));
+    put(&d, IMPL, &implementation_with_origin());
     let open: String = sample(REVIEW)
         .lines()
         .filter(|line| !line.contains(r#""event_type":"run_ended""#))
@@ -229,7 +266,7 @@ fn a_run_without_an_end_is_a_doctor_item() {
 #[test]
 fn rare_failure_survives_limits_and_both_hints_recover_every_row() {
     let d = fixture();
-    put(&d, IMPL, &sample(IMPL));
+    put(&d, IMPL, &implementation_with_origin());
     let review = sample(REVIEW);
     for i in 0..99 {
         let id = format!("run_01m9t077rddcfmcdtb0r{i:06}");

@@ -119,9 +119,8 @@ fn zero_duration_incomplete_intervals_and_conflicting_wall_are_distinct() {
 #[test]
 fn default_role_all_views_and_projected_partial_evidence() {
     let d = fixture();
-    for id in [IMPL, REVIEW] {
-        put(&d, id, &sample(id));
-    }
+    put(&d, IMPL, &super::implementation_with_origin());
+    put(&d, REVIEW, &sample(REVIEW));
     let args = ["report", "breakdown", TASK];
     let pretty = output(&d, &args);
     let view = |flags: &[&str]| output(&d, &[&args[..], flags].concat());
@@ -183,7 +182,7 @@ fn pr_only_failure_and_review_do_not_price_repairs_or_retries() {
         "observed_rounds":2,"rework_tokens":null,"rework_wall_ms":null})
     );
     for outcome in ["failed", "cancelled", "aborted"] {
-        let lines: Vec<_> = sample(IMPL)
+        let lines: Vec<_> = super::implementation_with_origin()
             .lines()
             .map(|s| {
                 if s.contains("run_ended") {
