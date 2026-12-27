@@ -745,15 +745,26 @@ fn only_a_terminal_claude_tail_is_settled_by_a_closed_host() {
 
 #[test]
 fn desktop_totals_overlap_fails_preflight_including_a_later_target() {
-    offline_overlap(false, "ambiguous_usage_overlap");
+    offline_overlap(DesktopCase::Summary, "ambiguous_usage_overlap");
 }
 
 #[test]
 fn desktop_reconnect_cannot_hide_an_ordinal_owned_by_a_different_run() {
-    offline_overlap(true, "conflicting_host_claim");
+    offline_overlap(DesktopCase::Reconnect, "conflicting_host_claim");
 }
 
-fn offline_overlap(reconnect: bool, conflict: &str) {
+#[test]
+fn offline_revert_suffix_cannot_duplicate_an_earlier_hosted_response() {
+    offline_overlap(DesktopCase::Suffix, "ambiguous_usage_overlap");
+}
+
+enum DesktopCase {
+    Summary,
+    Reconnect,
+    Suffix,
+}
+
+fn offline_overlap(case: DesktopCase, conflict: &str) {
     let (w, runs, proof) = fixture("timeline-summary");
     let good = success(ingest(&w, &runs, &proof, &FILES, None));
     success(w.run(&w.tree, &["end", "--status", "succeeded"]));
@@ -773,7 +784,16 @@ fn offline_overlap(reconnect: bool, conflict: &str) {
     let summary = json!({"ordinal":2,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":300,"output_tokens":100}}}});
     let native = codex_log(4);
     let short = native.lines().take(2).collect::<Vec<_>>().join("\n");
-    let log = if reconnect {
+    let log = if matches!(case, DesktopCase::Suffix) {
+        let mut meta: Value = serde_json::from_str(native.lines().next().unwrap()).unwrap();
+        meta["ordinal"] = json!(5);
+        meta["payload"]["history_base"] = json!({
+            "thread_id":"private-session-4","end_ordinal_exclusive":5,"end_byte_offset":native.len()
+        });
+        let mut response: Value = serde_json::from_str(native.lines().nth(2).unwrap()).unwrap();
+        response["ordinal"] = json!(6);
+        format!("{meta}\n{response}\n")
+    } else if matches!(case, DesktopCase::Reconnect) {
         let mut response: Value = serde_json::from_str(native.lines().nth(2).unwrap()).unwrap();
         let later = response.clone();
         response["payload"].as_object_mut().unwrap().remove("model");
@@ -785,19 +805,20 @@ fn offline_overlap(reconnect: bool, conflict: &str) {
         format!("{short}\n{summary}\n")
     };
     fs::write(w.tree.join("summary.jsonl"), log).unwrap();
-    success(command(
-        &w,
-        &[
-            "ingest",
-            "codex",
-            "--run",
-            key,
-            "--year-month",
-            MONTH,
-            "--file",
-            "summary.jsonl",
-        ],
-    ));
+    let mut args = vec![
+        "ingest",
+        "codex",
+        "--run",
+        key,
+        "--year-month",
+        MONTH,
+        "--file",
+        "summary.jsonl",
+    ];
+    if matches!(case, DesktopCase::Suffix) {
+        args.extend(["--from-ordinal", "6", "--to-ordinal", "6"]);
+    }
+    success(command(&w, &args));
     let held = snapshot(&w, &runs);
     for sel in [None, good["selection"].as_str()] {
         reject(ingest(&w, &runs, &proof, &FILES, sel), conflict);

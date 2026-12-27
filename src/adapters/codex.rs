@@ -209,12 +209,21 @@ impl Diagnostics {
         let Some(audit) = &self.snapshot_audit else {
             return Ok(());
         };
-        let events = projection::read_run(existing)?;
+        self.check_usage_records(replay, &projection::read_run(existing)?, anchor, audit)
+    }
+
+    fn check_usage_records(
+        &self,
+        replay: bool,
+        events: &[EventEnvelope],
+        anchor: &str,
+        audit: &totals::SnapshotAudit,
+    ) -> Result<(), String> {
         let revised = events.iter().any(|event| {
             matches!(&event.payload, EventPayload::DesktopUsage { provenance, .. }
                 if provenance.source == DESKTOP_SOURCE && source_anchor(provenance) == anchor)
         });
-        for event in &events {
+        for event in events {
             let EventPayload::RequestCompleted {
                 usage, provenance, ..
             } = &event.payload
