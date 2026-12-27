@@ -177,6 +177,10 @@ pub struct Diagnostics {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_anchor: Option<String>,
     #[serde(skip)]
+    pub cli_thread: Option<PublicAnchor>,
+    #[serde(skip)]
+    reverted: bool,
+    #[serde(skip)]
     producer_instance_id: String,
     #[serde(skip)]
     snapshot_audit: Option<totals::SnapshotAudit>,
@@ -431,6 +435,7 @@ fn read_jsonl(
         ReadMode::Hosted(scope) => Some(scope),
         _ => None,
     };
+    diagnostics.reverted = hosted.as_ref().is_some_and(|h| h.log.is_some());
     let mut desktop =
         desktop::Rollout::new(run_id, producer_instance_id, source_anchor, filter, hosted);
     let mut anchor = AnchorResolver::new(SOURCE_NAME, source_anchor);
@@ -531,6 +536,7 @@ fn read_jsonl(
                 turn_started_ms = ts;
             }
             "turn.completed" => {
+                let desktop_thread = anchor.alias(DESKTOP_SOURCE);
                 let anchor = anchor.public()?;
                 let key = RecordKey::CodexCli {
                     anchor: anchor.clone(),
@@ -557,6 +563,7 @@ fn read_jsonl(
                 usage.validate_subset_invariants()?;
 
                 let stream_key = CounterStreamKey {
+                    desktop_thread,
                     source: SOURCE_NAME.to_string(),
                     source_anchor: anchor.to_string(),
                     scope: "session_total".to_string(),

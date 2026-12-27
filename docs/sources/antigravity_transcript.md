@@ -183,6 +183,13 @@ remain disputed. A tool outcome is independent of the planner
 outcome. The first start across all paired
 tools can bound planner latency. Replaying a result adds no time.
 
+A T3 match by ACP binds the blinded planner response to its session and
+step. Each selected launch requires a distinct send. Check every matching
+native tool against the selected response interval. A contradictory tool
+match blocks the import. A missing tool match supplies no positive link.
+Reuse of a response on a different step or a send on another launch is
+rejected even across imports. The model still requires separate evidence.
+
 ## Later planner usage
 
 For guarded version 2 imports, a new native snapshot may supply missing

@@ -905,3 +905,26 @@ fn a10_reassignment_preserves_v1_request_bindings_and_frozen_group_totals() {
         format!("{c}:root")
     );
 }
+
+#[test]
+fn an_existing_delegation_refuses_the_entire_incompatible_timeline_before_writing() {
+    use super::super::timeline::{FILES, fixture, ingest as timeline, snapshot};
+    let (w, mut runs, projection) = fixture("delegation-preflight");
+    close(&w);
+    let parent = &runs[0];
+    ingest(&w, parent, AG);
+    let child = register(&w, parent);
+    let member = &rows(&w)[0];
+    write(&w, parent, &transfer(member, &child, "prior"));
+    // The third target has already accepted work on a different host
+    // thread. All earlier targets must remain unchanged on this error.
+    runs[2] = child;
+    let before = snapshot(&w, &runs);
+    for selection in [None, Some("sel_unrelated")] {
+        reject(
+            timeline(&w, &runs, &projection, &FILES, selection),
+            "invalid_member_endpoint",
+        );
+        assert_eq!(snapshot(&w, &runs), before);
+    }
+}

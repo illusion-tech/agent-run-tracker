@@ -180,8 +180,17 @@ impl Plan {
                 || r.driver_kind
                     .as_deref()
                     .is_some_and(|d| !usable(d) || (runtime(provider).is_some() && d != provider))
-                || (r.status == "running")
-                    != (self.thread.active_run_id.as_ref() == Some(&r.run_id))
+                || (r.status == "running" && self.thread.active_run_id.as_ref() != Some(&r.run_id))
+                || (self.thread.active_run_id.as_ref() == Some(&r.run_id)
+                    && !matches!(
+                        r.status.as_str(),
+                        "starting" | "preparing" | "running" | "waiting" | "queued" | "pending"
+                    ))
+                || (r.file_index.is_some()
+                    && matches!(
+                        r.status.as_str(),
+                        "rolled_back" | "queued" | "preparing" | "starting"
+                    ))
                 || !matches!(
                     r.status.as_str(),
                     "completed"
@@ -191,6 +200,10 @@ impl Plan {
                         | "interrupted"
                         | "waiting"
                         | "pending"
+                        | "rolled_back"
+                        | "queued"
+                        | "starting"
+                        | "preparing"
                 )
             {
                 return Err(Reason::Activity);
@@ -236,6 +249,10 @@ impl Plan {
     ) -> Result<Vec<Self>, CliError> {
         self.validate(&targets[0], files.len())
             .map_err(|r| r.error(cli))?;
+        if self.recent_runs.is_empty() && targets.len() == 1 {
+            self.task_interval = [self.from_ordinal, self.to_ordinal];
+            return Ok(vec![self]);
+        }
         self.recent_runs.sort_by_key(|r| r.ordinal);
         let mut segments: Vec<Self> = Vec::new();
         let mut items: HashMap<String, Vec<Item>> = HashMap::new();
@@ -333,6 +350,7 @@ impl Plan {
             snapshot: raw.to_owned(),
             planners: BTreeMap::new(),
             planner_digest: None,
+            acp_send: None,
         })
     }
 
@@ -342,6 +360,7 @@ impl Plan {
         items: &[&Item],
         raw: &str,
         producer: &str,
+        held: &HashMap<String, EventEnvelope>,
     ) -> Result<(Vec<EventEnvelope>, usize), Reason> {
         let ended = matches!(
             r.status.as_str(),
@@ -365,7 +384,7 @@ impl Plan {
             *request_id = key.entity(&self.run_id);
             *raw_usage = None;
             event.ingest_event_id = key.encode();
-            let member = HostedMember {
+            let mut member = HostedMember {
                 record_id: event.ingest_event_id.clone(),
                 record_digest: execution::record_digest(event),
                 session: PublicAnchor::parse(event.source_anchor().ok_or(Reason::Session)?)
@@ -382,9 +401,14 @@ impl Plan {
                 response: None,
                 history: None,
             };
+            let prior = held.get(&event.ingest_event_id);
+            let update = super::native_update(event, prior, &mut member, None)?;
             facts.push(
                 ExecutionFact::HostedMember(Box::new(member)).event(&self.run_id, crate::now_ms()),
             );
+            if let Some(usage) = update {
+                facts.push(usage.event(&self.run_id, crate::now_ms()));
+            }
         }
         events.extend(facts);
         Ok((events, pending))
@@ -422,12 +446,14 @@ impl Plan {
             snapshot: String::new(),
             planners: BTreeMap::new(),
             planner_digest: None,
+            acp_send: None,
         }
     }
 }
 
 #[derive(Default)]
 struct Checked {
+    held: HashMap<String, EventEnvelope>,
     tasks: std::collections::BTreeSet<String>,
     events: Vec<EventEnvelope>,
     turns: Vec<Value>,
@@ -536,16 +562,22 @@ impl Reader<'_> {
                 details = self.native(file, producer, &guard, checked)?;
             }
             Some(CLAUDE) => {
-                let (events, pending) = self.plan.claude(r, items, raw, producer).map_err(err)?;
+                let (events, pending) = self
+                    .plan
+                    .claude(r, items, raw, producer, &checked.held)
+                    .map_err(err)?;
                 details["pending_requests"] = json!(pending);
                 checked.events.extend(events);
             }
             Some(ANTIGRAVITY_RUNTIME) => {
                 let provider = &r.provider_instance_id;
+                let mut acp_send = None;
                 let (session, steps) = if let Some(log) = diagnostic {
-                    let verified = antigravity::from_acp(raw, items, provider, log).map_err(err)?;
+                    let (session, steps, send) =
+                        antigravity::from_acp(raw, items, provider, log).map_err(err)?;
+                    acp_send = Some(send);
                     checked.bindings.push(crate::content_digest(log));
-                    verified
+                    (session, steps)
                 } else if r.steps.is_empty() {
                     antigravity::select(raw, items, provider).map_err(err)?
                 } else {
@@ -567,6 +599,7 @@ impl Reader<'_> {
                 }
                 for (position, created) in steps {
                     let mut g = self.plan.planner(r, &session, position, created);
+                    g.acp_send.clone_from(&acp_send);
                     g.refresh(raw.to_owned(), false, cli)?;
                     self.native(file, producer, &g, checked)?;
                 }
@@ -587,6 +620,19 @@ impl Reader<'_> {
         }
         let mut logs = HashMap::new();
         let mut checked = Checked::default();
+        for line in self.held.lines().filter(|line| !line.trim().is_empty()) {
+            let event: EventEnvelope =
+                serde_json::from_str(line).map_err(|_| Reason::Held.error(self.cli))?;
+            if matches!(
+                event.payload,
+                EventPayload::RequestCompleted { .. }
+                    | EventPayload::ExecutionEvidence {
+                        fact: ExecutionFact::PlannerUsage(_)
+                    }
+            ) {
+                checked.held.insert(event.ingest_event_id.clone(), event);
+            }
+        }
         for ordinal in p.from_ordinal..=p.to_ordinal {
             let start = checked.events.len();
             let r = runs.get(&ordinal).copied();
@@ -625,7 +671,7 @@ impl Reader<'_> {
                 "partial"
             };
             let observed = (requests > 0)
-                .then(|| turn::observed(rows))
+                .then(|| turn::observed(rows, &[], checked.held.values()))
                 .transpose()
                 .map_err(|r| r.error(self.cli))?;
             details["ordinal"] = json!(ordinal);
@@ -636,7 +682,9 @@ impl Reader<'_> {
             details["run_id"] = json!(r.map(|_| &self.target.id));
             checked.turns.push(details);
             // Codex v4 and the timeline share the exact same launch receipt.
-            if r.is_some() && (requests == 0 || engine.map(|e| e.0) != Some(CODEX)) {
+            if (r.is_some() && (requests == 0 || engine.map(|e| e.0) != Some(CODEX)))
+                || (runs.is_empty() && ordinal == p.from_ordinal)
+            {
                 let row = launch_event(
                     &self.target.id,
                     &p.thread.thread_id,
@@ -657,18 +705,25 @@ impl Reader<'_> {
             }
         }
         checked
-            .verify(self.target, self.held, proof)
+            .verify(self.target, self.held, proof, runs.is_empty())
             .map_err(|r| r.error(self.cli))?;
         Ok(checked)
     }
 }
 
 impl Checked {
-    fn verify(&mut self, target: &RunTarget, held: &str, proof: &str) -> Result<(), Reason> {
+    fn verify(
+        &mut self,
+        target: &RunTarget,
+        held: &str,
+        proof: &str,
+        no_metadata: bool,
+    ) -> Result<(), Reason> {
         let mut checker = RunChecker::new(&target.id);
         let mut known = HashMap::new();
         let mut started = false;
         let mut lifecycle = Vec::new();
+        let mut history = Vec::new();
         for (i, line) in held.lines().filter(|s| !s.trim().is_empty()).enumerate() {
             let e: EventEnvelope = serde_json::from_str(line).map_err(|_| Reason::Held)?;
             checker.push(i + 1, &e);
@@ -687,10 +742,31 @@ impl Checked {
                 | EventPayload::RunEnded { .. } => lifecycle.push(line),
                 _ => (),
             }
+            history.push(e.clone());
             known.insert(e.ingest_event_id.clone(), e);
         }
         if !started {
             return Err(Reason::Harness);
+        }
+        // A range with no launch metadata can extend a known thread only.
+        if no_metadata {
+            let Some(Fact::T3Run(gap)) = self
+                .events
+                .first()
+                .and_then(agent_run_tracker::outcomes::fact)
+            else {
+                return Err(Reason::Segment);
+            };
+            let prior = known
+                .values()
+                .filter_map(agent_run_tracker::outcomes::fact)
+                .any(|f| {
+                    matches!(f, Fact::T3Run(r)
+                    if r.root_thread == gap.root_thread && r.instance.is_some())
+                });
+            if !prior {
+                return Err(Reason::Segment);
+            }
         }
         let mut proposed = HashMap::new();
         for e in &mut self.events {
@@ -712,6 +788,18 @@ impl Checked {
             crate::check_public_redaction(e).map_err(|_| Reason::Redaction)?;
         }
         check_run(checker)?;
+        let new = self
+            .events
+            .iter()
+            .filter(|e| !known.contains_key(&e.ingest_event_id));
+        agent_run_tracker::attribution::preflight_append(
+            &target.root,
+            &target.repo,
+            &target.id,
+            &history,
+            new,
+        )
+        .map_err(Reason::Rule)?;
         let payloads: Vec<_> = self.events.iter().map(|e| &e.payload).collect();
         let key = serde_json::to_vec(&(
             "art-t3-timeline-v1",
@@ -854,6 +942,12 @@ impl Input {
                                 return Err(stale(cli));
                             }
                             let locked = collect(i, txn.contents())?;
+                            execution::check_other_claims(
+                                &target.root,
+                                &target.id,
+                                locked.events.iter(),
+                            )
+                            .map_err(|e| Reason::claim(e).error(cli))?;
                             if locked.selection != choices[i] {
                                 return Err(stale(cli));
                             }

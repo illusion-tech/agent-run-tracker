@@ -52,17 +52,20 @@ pub(super) fn validate(
     let mut ordinals = HashMap::new();
     let mut owners = HashMap::new();
 
-    let mut turns = HashMap::new();
+    let mut snapshots = HashSet::new();
+    let mut launches = HashSet::new();
     let mut requests = HashMap::new();
     for event in records.values() {
         if let Some(m) = member(event) {
             requests.insert(m.subject(), m);
         }
         if let Some(Fact::CodexTurn {
-            host_run, subject, ..
+            host_run, members, ..
         }) = fact(event)
         {
-            turns.insert(host_run, subject);
+            let mut ids = members.clone();
+            ids.sort();
+            snapshots.insert((host_run, ids));
         }
     }
     for row in records.values().filter_map(fact) {
@@ -96,13 +99,8 @@ pub(super) fn validate(
             }
             *entry = r;
         }
-        if r.runtime_id.as_deref() == Some(CODEX)
-            && !r.subjects.is_empty()
-            && !turns
-                .get(&r.host_run)
-                .is_some_and(|s| r.subjects.contains(s))
-        {
-            return Err(INVALID);
+        if r.runtime_id.as_deref() == Some(CODEX) && !r.subjects.is_empty() {
+            launches.insert((&r.host_run, r.subjects.clone()));
         }
         for id in &r.subjects {
             let m = requests.get(id).ok_or(INVALID)?;
@@ -117,12 +115,10 @@ pub(super) fn validate(
             timeline.assigned.insert(id);
         }
     }
-    for (host, subject) in turns {
-        if let Some(n) = ordinals.get(host)
-            && (owners.get(subject) != Some(n) || runs[n].runtime_id.as_deref() != Some(CODEX))
-        {
-            return Err(INVALID);
-        }
+    // The ordered turn and its interval receipt must describe the
+    // same snapshots, even when ledger files were combined offline.
+    if snapshots != launches {
+        return Err(INVALID);
     }
     Ok(timeline)
 }

@@ -1503,6 +1503,12 @@ The T3 thread and launch identifiers are independent of ART Run IDs.
   Supply `--run` in chronological segment order. A single `--year-month`
   applies to all targets, or repeat it once per target. The default is
   the current UTC month. Supply only local items from the selected Runs.
+- **Missing launches.** Keep `queued`, `starting`, `preparing` and
+  `rolled_back` launches without a file. They preserve a gap and add no
+  requests. A rollback does not remove usage observed earlier. If an
+  entire interval has no launch metadata, use empty `recentRuns` and
+  `items` on one target already associated with that thread. Re-preview
+  when the native logs arrive. A restarted session needs its own target.
 - **Files.** Reference repeatable `--file` arguments by zero-based
   `fileIndex`. A file may serve several turns. No path is read from the
   projection. Omit the index when the source or link is unavailable.
@@ -1545,7 +1551,8 @@ prevent exact accounting. `partial` includes running prefixes and matched
 Claude or Antigravity requests. `missing` has no selected requests.
 Inspect the individual files and re-run the same command with the same
 projection and `--expect-selection "$selection"` to write. The CLI
-previews every target first and rechecks each segment under its write
+checks all targets and existing cross-Run delegations before writing
+and rechecks each segment under its write
 lock. Each ART Run file commits separately. If interrupted, re-preview
 the full interval and replay it. Stored requests remain deduplicated.
 

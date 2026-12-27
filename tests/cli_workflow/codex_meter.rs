@@ -813,3 +813,212 @@ fn a23_known_codex_work_can_gain_a_root_without_a_provider_model_or_more_usage()
     assert_eq!(after["total_tokens"], 400);
     assert_eq!(initial["model_evidence"], after["model_evidence"]);
 }
+
+#[test]
+fn cli_only_subsets_are_not_another_request_or_more_tokens() {
+    for reverse in [false, true] {
+        let w = Workspace::new("meter-subset-only");
+        let a = closed(&w, "one");
+        let mut cli = exec(&a, "private-A", fresh(), &[(300, 100)]);
+        let header = cli.log.lines().next().unwrap();
+        cli.log = format!(
+            "{header}\n{}",
+            json!({"type":"turn.completed","usage":{"input_tokens":300,"output_tokens":100,"cached_input_tokens":200,"reasoning_output_tokens":60}})
+        );
+        let mut native = rollout(&w, &a, &[(200, 60, false), (100, 40, false)]);
+        if reverse {
+            native.primary = NATIVE;
+            cli.primary = NATIVE;
+        }
+        let pair = if reverse {
+            [native, cli]
+        } else {
+            [cli, native]
+        };
+        for entry in pair {
+            entry.append(&w);
+        }
+        for rebuild in [false, true] {
+            if rebuild {
+                success(command(&w, &["sync", "rebuild"]));
+            }
+            let result = amount(&w, "one", 400);
+            assert_eq!(result["total_tokens"], 400);
+            assert!(!result.to_string().contains("usage_field_conflict"));
+        }
+    }
+}
+
+#[test]
+fn codex_subsets_larger_than_their_parent_are_rejected_before_write() {
+    let w = Workspace::new("invalid-meter-subsets");
+    let run = closed(&w, "one");
+    let file = w.runs().join(format!("{run}.jsonl"));
+    let original = fs::read(&file).unwrap();
+    for (cache, reasoning) in [(301, 60), (200, 101)] {
+        let mut s = exec(&run, "private-A", fresh(), &[(300, 100)]);
+        let header = s.log.lines().next().unwrap();
+        s.log = format!(
+            "{header}\n{}",
+            json!({"type":"turn.completed","usage":{
+                "input_tokens":300,"output_tokens":100,"cached_input_tokens":cache,"reasoning_output_tokens":reasoning
+            }})
+        );
+        assert_eq!(s.call(&w, None).status.code(), Some(2));
+        assert_eq!(fs::read(&file).unwrap(), original);
+    }
+}
+
+fn ordinary_pair(w: &Workspace) -> (String, String) {
+    let cli = closed(w, "one");
+    let desktop = success(w.run(
+        &w.tree,
+        &[
+            "start",
+            "--harness",
+            "openai/codex/desktop",
+            "--year-month",
+            MONTH,
+            "--task",
+            &work_item("one"),
+        ],
+    ))["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    success(w.run(&w.tree, &["end", "--status", "succeeded"]));
+    fs::write(w.tree.join("native.jsonl"), ROLLOUT).unwrap();
+    fs::write(
+        w.tree.join("exec.jsonl"),
+        concat!(
+            r#"{"type":"thread.started","thread_id":"private-session"}"#,
+            "
+",
+            r#"{"type":"turn.completed","usage":{"input_tokens":300,"output_tokens":100}}"#,
+            "
+"
+        ),
+    )
+    .unwrap();
+    (cli, desktop)
+}
+
+fn ordinary(w: &Workspace, run: &str, cli: bool) -> Output {
+    let mut args = vec![
+        "ingest",
+        "codex",
+        "--year-month",
+        MONTH,
+        "--run",
+        run,
+        "--file",
+        if cli { "exec.jsonl" } else { "native.jsonl" },
+    ];
+    if cli {
+        args.extend(["--execution-id", "private-execution"]);
+    }
+    command(w, &args)
+}
+
+#[test]
+fn ordinary_codex_sources_share_a_thread_claim_in_both_orders() {
+    for first in [false, true] {
+        let w = Workspace::new("direct-thread");
+        let (cli, desktop) = ordinary_pair(&w);
+        let import = |is_cli: bool| ordinary(&w, if is_cli { &cli } else { &desktop }, is_cli);
+        success(import(first));
+        reject_other(import(!first), "anchor_source_conflict");
+        success(command(&w, &["validate"]));
+        success(command(&w, &["sync", "rebuild"]));
+        amount(&w, "one", 400);
+    }
+}
+
+#[test]
+fn historical_cli_without_an_alias_does_not_inflate_desktop_usage() {
+    let w = Workspace::new("legacy-thread");
+    let (cli, desktop) = ordinary_pair(&w);
+    let file = w.runs().join(format!("{cli}.jsonl"));
+    let before = fs::read(&file).unwrap();
+    success(ordinary(&w, &cli, true));
+    let mut old = String::new();
+    for line in fs::read_to_string(&file).unwrap().lines() {
+        let mut event: Value = serde_json::from_str(line).unwrap();
+        if let Some(key) = event
+            .get_mut("counter_stream")
+            .and_then(Value::as_object_mut)
+        {
+            assert!(key.remove("desktop_thread").is_some());
+        }
+        old += &format!("{event}\n");
+    }
+    fs::write(&file, &old).unwrap();
+    reject_other(ordinary(&w, &desktop, false), "anchor_source_conflict");
+    fs::write(&file, before).unwrap();
+    success(ordinary(&w, &desktop, false));
+    fs::write(&file, &old).unwrap();
+    success(command(&w, &["validate"]));
+    success(command(&w, &["sync", "rebuild"]));
+    let report = amount(&w, "one", 400);
+    assert!(report["total_tokens"].is_null());
+    assert!(
+        report.to_string().contains("ambiguous_usage_overlap"),
+        "{report}"
+    );
+    assert_eq!(fs::read_to_string(file).unwrap(), old);
+}
+
+#[test]
+fn matching_root_declaration_allows_a_codex_meter() {
+    let w = Workspace::new("declared-meter");
+    w.declare(&w.tree);
+    let run = success(w.run(
+        &w.tree,
+        &[
+            "start",
+            "--harness",
+            "openai/codex/cli",
+            "--runtime",
+            CX,
+            "--task",
+            &work_item("one"),
+            "--year-month",
+            MONTH,
+        ],
+    ))["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    success(w.run(&w.tree, &["end", "--status", "succeeded"]));
+    exec(&run, "private-A", fresh(), &[(300, 100)]).append(&w);
+    rollout(&w, &run, &[(300, 100, false)]).append(&w);
+    success(command(&w, &["sync", "rebuild"]));
+    amount(&w, "one", 400);
+}
+
+#[test]
+fn outcome_selection_accounts_for_a_predecessor_in_another_run() {
+    let w = Workspace::new("resumed-receipt");
+    let a = closed(&w, "one");
+    let b = closed(&w, "two");
+    exec(&b, "private-B", resume(), &[(525, 175)]).append(&w);
+    let mut native = rollout(&w, &b, &[(200, 75, false)]);
+    native.proof["launch_id"] = json!("private-B");
+    native.append(&w);
+    let fact = json!({"source":"openai_responses","instance_id":"private-engine","session_id":SESSION,
+        "thread_id":SESSION,"response":{"object":"response","id":"private-response-0","status":"completed"}});
+    let offer = |sel: Option<&str>| super::evidence::evidence(&w, &b, &fact, sel);
+    let old = success(offer(None));
+    exec(&a, "private-A", fresh(), &[(300, 100)]).append(&w);
+    let path = w.runs().join(format!("{b}.jsonl"));
+    let before = fs::read(&path).unwrap();
+    reject(offer(old["selection"].as_str()), "stale_selection");
+    assert_eq!(fs::read(path).unwrap(), before);
+    let now = success(offer(None));
+    let written = success(offer(now["selection"].as_str()));
+    assert_ne!(now["selection"], old["selection"]);
+    assert_eq!(written["projected_run"], now["projected_run"]);
+    success(command(&w, &["sync", "rebuild"]));
+    let r = task(&w, "two");
+    assert!(r["total_tokens"].is_null(), "{r}");
+}

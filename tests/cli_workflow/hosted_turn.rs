@@ -237,8 +237,18 @@ fn a_missing_compaction_is_a_gap_beside_the_turn_not_an_extra_request() {
     success(read(&w, &id, &done, dry["selection"].as_str(), &[]));
     close(&w);
     rebuild(&w);
+    let mut present = root();
+    present["response_id"] = json!("private-first");
+    append(&w, &id, &inventory(&w, &id, vec![present]));
+    append(
+        &w,
+        &id,
+        &receipt(json!({"object":"response","id":"private-first","status":"completed"})),
+    );
     let report = task(&w);
     assert_eq!(report["request_coverage"]["observed_request_count"], 1);
+    assert!(report["request_coverage"]["exact_request_count"].is_null());
+    assert_eq!(report["outcomes"]["success_rate"]["sample_only"], true);
     assert!(report["total_tokens"].is_null());
     assert!(report["member_work"]["total_tokens"].is_null());
     let comparison = super::work::declared(
@@ -306,8 +316,12 @@ fn no_turn_write_for_an_ambiguous_item_wrong_attempt_or_cross_turn_response() {
         ),
         (
             7,
-            usage(7, TURN, "private-first"),
-            "evidence_response_mismatch",
+            {
+                let mut contradictory = usage(7, TURN, "private-first");
+                contradictory["payload"]["usage"]["input_tokens"] = json!(999);
+                contradictory
+            },
+            "invalid_native_input",
         ),
         (
             4,
@@ -625,4 +639,131 @@ fn numbered_turn_distinguishes_client_sampling_and_serving_model() {
     assert_eq!(summary["configured"]["openai/gpt-6.2-astra"]["tokens"], 400);
     assert_eq!(summary["requested"]["openai/gpt-5.4"]["tokens"], 400);
     assert_eq!(summary["provider_reported"]["unknown"]["tokens"], 400);
+}
+
+#[test]
+fn closed_turn_cannot_replace_a_later_response_at_a_different_position() {
+    for reversed in [false, true] {
+        let (w, id) = started("turn-mutual-exclusion");
+        let original = rows();
+        let mut replaced = original.clone();
+        replaced[6] = usage(6, TURN, "private-replacement");
+        replaced[7] = message(7, ITEM);
+        let (first, second) = if reversed {
+            (&replaced, &original)
+        } else {
+            (&original, &replaced)
+        };
+        source(&w, first);
+        let done = proof(&id, true);
+        let dry = success(read(&w, &id, &done, None, &[]));
+        success(read(&w, &id, &done, dry["selection"].as_str(), &[]));
+        source(&w, second);
+        let file = w.runs().join(format!("{id}.jsonl"));
+        let before = fs::read(&file).unwrap();
+        reject(read(&w, &id, &done, None, &[]), "invalid_codex_turn");
+        assert_eq!(before, fs::read(file).unwrap());
+        close(&w);
+        rebuild(&w);
+        assert_eq!(task(&w)["total_tokens"], 800);
+    }
+}
+
+fn single_launch(w: &Workspace, task_key: &str, ordinal: u64, open: bool) -> String {
+    let id = success(w.run(
+        &w.tree,
+        &[
+            "start",
+            "--harness",
+            T3,
+            "--runtime",
+            CX,
+            "--task",
+            &work_item(task_key),
+            "--year-month",
+            MONTH,
+        ],
+    ))["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let session = format!("private-session-{ordinal}");
+    let mut log = rows();
+    log[7] = message(7, "msg_private-other-00002");
+    let serialized = serde_json::to_string(&log)
+        .unwrap()
+        .replace(SESSION, &session);
+    source(w, &serde_json::from_str::<Vec<Value>>(&serialized).unwrap());
+    let mut p = proof(&id, true);
+    p["run"]["ordinal"] = json!(ordinal);
+    p["run"]["runId"] = json!(format!("run:thread:{ROOT}:ordinal:{ordinal}"));
+    p["item"]["runId"] = p["run"]["runId"].clone();
+    let dry = success(read(w, &id, &p, None, &[]));
+    success(read(w, &id, &p, dry["selection"].as_str(), &[]));
+    if !open {
+        close(w);
+        let mut req = root();
+        req["response_id"] = json!("private-first");
+        req["session_id"] = json!(session);
+        req["thread_id"] = json!(session);
+        append(w, &id, &inventory(w, &id, vec![req]));
+    }
+    id
+}
+
+#[test]
+fn corrected_contributors_preserve_launch_holes_and_unfinished_runs() {
+    for open in [true, false] {
+        let w = Workspace::new("corrected-spans");
+        w.declare(&w.tree);
+        if !open {
+            single_launch(&w, "one", 1, false);
+        }
+        let run = single_launch(&w, "two", 3, open);
+        let row = &members::report(&w, "two")["member_work"]["members"][0];
+        let edit = members::edit(
+            row,
+            "tasks",
+            json!({"axis":"tasks","tasks":[work_item("one")],"shared":false}),
+        );
+        members::write(&w, &run, &members::change("assign", "correct", vec![edit]));
+        rebuild(&w);
+        let compare = || {
+            work::declared(
+                &w,
+                json!([{"role":"implementation","runtime_id":CX,"harness":T3}]),
+            )
+        };
+        let c = compare();
+        assert_eq!(c["all"]["per_accepted"]["lower_bound"], true, "{c}");
+        if open {
+            assert!(c.to_string().contains("unfinished_run"), "{c}");
+            close(&w);
+            assert!(!compare().to_string().contains("unfinished_run"));
+        } else {
+            let r = task(&w);
+            assert_eq!(c["all"]["per_accepted"]["numerator"], 800);
+            assert!(r["member_work"]["total_tokens"].is_null(), "{r}");
+            assert!(r.to_string().contains("missing_t3_turn"));
+            single_launch(&w, "one", 2, false);
+            rebuild(&w);
+            assert_eq!(task(&w)["member_work"]["total_tokens"], 1200);
+        }
+    }
+}
+
+#[test]
+fn a_missing_launch_keeps_success_sample_only_until_another_task_explains_it() {
+    let w = Workspace::new("inventory-span");
+    w.declare(&w.tree);
+    single_launch(&w, "one", 1, false);
+    single_launch(&w, "one", 3, false);
+    let r = task(&w);
+    assert!(r["request_coverage"]["exact_request_count"].is_null());
+    assert_eq!(r["outcomes"]["success_rate"]["sample_only"], true);
+    single_launch(&w, "two", 2, false);
+    rebuild(&w);
+    let r = task(&w);
+    assert_eq!(r["request_coverage"]["exact_request_count"], 2, "{r}");
+    assert_eq!(r["total_tokens"], 800);
 }

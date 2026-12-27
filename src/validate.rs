@@ -117,6 +117,7 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
         }
     };
     let mut work_items = WorkItems::load(root, &mut report);
+    let mut ownership = crate::execution::Ownership::default();
     let mut claims = ClaimRegistry::default();
     let mut ledger = crate::codex_meter::Ledger::default();
     let mut graphs = std::collections::BTreeMap::<String, crate::attribution::Graph>::new();
@@ -217,6 +218,11 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
                 *retired.entry(source).or_default() += 1;
             }
             let mut found = record_violations(&event);
+            if let Err(err) = ownership.observe(&event) {
+                report
+                    .errors
+                    .push(format!("{}:{line_no}: {err}", file.display()));
+            }
             if let Some(f) = crate::codex_meter::fact(&event)
                 && let Err(code) = ledger.insert(&event.run_id, f)
             {
@@ -227,7 +233,7 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
             found.extend(claims.insert(&identity::claims(&event), &file));
             if identity::retired_source(&event.ingest_event_id).is_none() {
                 for (source, anchor) in crate::execution::meter_anchors(&event) {
-                    found.extend(anchors.insert(source, anchor, &file));
+                    found.extend(anchors.insert(source, &anchor, &file));
                 }
             }
             if let (Some(key), EventPayload::TaskLinked { task_id }) = (&dataset, &event.payload) {
@@ -300,6 +306,9 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
         if let Err(code) = graph.check() {
             report.errors.push(code.into());
         }
+    }
+    if let Err(code) = ownership.check() {
+        report.errors.push(code.to_owned());
     }
     if let Err(code) = ledger.project() {
         report.errors.push(code.to_owned());

@@ -390,12 +390,15 @@ pub struct TelemetryDb {
     dirty_streams: HashSet<String>,
     /// Rebuilds recompute every stream once, after all files are loaded.
     defer_recompute: bool,
+    // Same dataset root for later incremental meter reconciliation.
+    meter_context: Option<PathBuf>,
 }
 
 /// SQLite cache layout version, tied to the run event schema.
 // Layout 37 keeps hosted turn coverage separate from request measurements.
 // Layout 38 replays observed T3 launch coverage and missing ordinals.
-const CACHE_SCHEMA_VERSION: u32 = 38;
+// Layout 39 reconciles hosted request gaps and tool retry attribution.
+const CACHE_SCHEMA_VERSION: u32 = 39;
 
 /// The fewest hexadecimal digits by which the cache resolves an abbreviated
 /// commit link: Git's shortest default abbreviation.
@@ -421,6 +424,8 @@ const INVALID_CONTEXT: &str = "invalid_context";
 /// Derived tables, cleared when a business repo is loaded again.
 const DERIVED_TABLES: &[&str] = &[
     "codex_meter_facts",
+    "settled_usage",
+    "codex_cli_threads",
     "codex_meter_rows",
     "execution_observations",
     "member_scopes",
@@ -523,6 +528,7 @@ impl TelemetryDb {
                 conn: Connection::open(path)?,
                 dirty_streams: HashSet::new(),
                 defer_recompute: false,
+                meter_context: None,
             };
             Ok(db.init_schema()?.then_some(db))
         };
@@ -546,12 +552,21 @@ impl TelemetryDb {
         }
     }
 
+    /// Isolated projection for a single-Run preview. Other Runs may
+    /// supply predecessor endpoints but contribute no local work.
+    pub fn preview_in(repos: &Path) -> Result<Self, String> {
+        let mut db = Self::open_in_memory()?;
+        db.meter_context = Some(repos.to_path_buf());
+        Ok(db)
+    }
+
     pub fn open_in_memory() -> Result<Self, String> {
         let conn = Connection::open_in_memory().map_err(|err| format!("创建内存库失败: {err}"))?;
         let db = Self {
             conn,
             dirty_streams: HashSet::new(),
             defer_recompute: false,
+            meter_context: None,
         };
         db.init_schema()
             .map_err(|err| format!("初始化 SQLite schema 失败: {err}"))?;
@@ -622,6 +637,7 @@ impl TelemetryDb {
                     owner TEXT NOT NULL, fact TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_meter_run ON codex_meter_facts(owner);
+                CREATE TABLE IF NOT EXISTS settled_usage (entity TEXT PRIMARY KEY);
                 CREATE TABLE IF NOT EXISTS codex_meter_rows (entity TEXT PRIMARY KEY);
                 CREATE TABLE IF NOT EXISTS execution_observations (
                     owner TEXT NOT NULL,
@@ -705,6 +721,9 @@ impl TelemetryDb {
                 CREATE TABLE IF NOT EXISTS projection_state (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS codex_cli_threads (
+                    anchor TEXT PRIMARY KEY
                 );
                 CREATE TABLE IF NOT EXISTS counter_observations (
                     ingest_event_id TEXT PRIMARY KEY,
@@ -1215,14 +1234,50 @@ impl TelemetryDb {
                     SELECT run_id, 'engine_unverified' FROM main
                     GROUP BY run_id
                     HAVING COALESCE(MAX(engine_verified = 1), 0) = 0;
+                -- Older CLI identities are blinded in a separate namespace.
+                -- On a shared task retain the direct Desktop measurement and
+                -- keep the unpaired CLI readings out of the additive report.
+                -- A verified process meter and a hosted member carry their
+                -- own cross-source claims, including the CLI identity.
+                CREATE TEMP VIEW IF NOT EXISTS unpaired_codex AS
+                    SELECT c.run_id, c.request_id FROM requests c
+                    WHERE c.source='codex_cli_jsonl'
+                      AND NOT EXISTS (SELECT 1 FROM codex_cli_threads WHERE anchor=c.source_anchor)
+                      AND NOT EXISTS (SELECT 1 FROM codex_meter_rows WHERE entity=c.request_id)
+                      AND EXISTS (
+                        SELECT 1 FROM projected_requests d
+                        WHERE d.source='codex_desktop_jsonl'
+                          AND NOT EXISTS (SELECT 1 FROM hosted_members WHERE entity=d.request_id)
+                          AND NOT EXISTS (SELECT 1 FROM codex_meter_rows WHERE entity=d.request_id)
+                          AND (d.run_id=c.run_id OR EXISTS (
+                              SELECT 1 FROM run_tasks a JOIN run_tasks b USING(task_id)
+                              WHERE a.run_id=c.run_id AND b.run_id=d.run_id
+                          ))
+                      );
                 CREATE TEMP VIEW IF NOT EXISTS run_gaps AS
-                        SELECT run_id, COALESCE(gap_reason, 'request_' || completeness) AS reason, request_id
-                        FROM projected_requests WHERE completeness != 'complete'
+                        SELECT run_id, 'ambiguous_usage_overlap' AS reason, request_id
+                        FROM unpaired_codex
+                        UNION ALL
+                        SELECT run_id, reason, request_id FROM (
+                            SELECT run_id, request_id,
+                                CASE WHEN settled.entity IS NOT NULL THEN
+                                    NULLIF(trim(replace(',' || gap_reason || ',', ',missing_usage,', ','), ','), '')
+                                ELSE COALESCE(gap_reason, 'request_' || completeness) END AS reason
+                            FROM projected_requests
+                            LEFT JOIN settled_usage settled ON settled.entity=request_id
+                            WHERE completeness != 'complete'
+                        ) WHERE reason IS NOT NULL
                         UNION ALL
                         -- An explicitly observed launch can be filled later. A jump
                         -- between snapshots also leaves a gap until every turn arrives.
-                        SELECT owner, 'missing_t3_turn', NULL FROM t3_runs
-                        GROUP BY owner, ordinal HAVING MAX(measured) = 0
+                        SELECT DISTINCT g.owner, 'missing_t3_turn', NULL FROM t3_runs g
+                        WHERE NOT g.measured AND NOT EXISTS (
+                            SELECT 1 FROM t3_runs x WHERE x.thread=g.thread AND x.ordinal=g.ordinal AND x.measured
+                            AND (x.owner=g.owner OR EXISTS (
+                              SELECT 1 FROM run_tasks a JOIN run_tasks b USING(task_id)
+                              WHERE a.run_id=g.owner AND b.run_id=x.owner
+                            ))
+                        )
                         UNION ALL
                         SELECT DISTINCT r.owner, 'missing_t3_turn', NULL FROM t3_runs r
                         JOIN run_tasks t ON t.run_id=r.owner
@@ -1240,7 +1295,7 @@ impl TelemetryDb {
                             )
                             SELECT s.task_id,s.thread FROM spans s
                             JOIN linked k ON k.thread=s.thread AND k.ordinal BETWEEN s.lo AND s.hi
-                            WHERE k.task_id=s.task_id OR (k.measured AND NOT EXISTS (
+                            WHERE k.measured AND (k.task_id=s.task_id OR NOT EXISTS (
                                 SELECT 1 FROM linked e WHERE e.thread=s.thread
                                 AND e.task_id=s.task_id AND k.ordinal BETWEEN e.first AND e.last
                             ))
@@ -1355,8 +1410,9 @@ impl TelemetryDb {
         else {
             return Ok(());
         };
-        let key_json =
-            serde_json::to_string(key).map_err(|err| format!("序列化计数流键失败: {err}"))?;
+        let key_json = key
+            .stream_json()
+            .map_err(|err| format!("序列化计数流键失败: {err}"))?;
         let fresh = !provenance.gap_reason.as_deref().is_some_and(lacks_baseline);
         let changed = self
             .conn
@@ -1680,6 +1736,7 @@ impl TelemetryDb {
         apply: impl FnOnce(&mut Self) -> Result<T, String>,
     ) -> Result<T, String> {
         let dirty = self.dirty_streams.clone();
+        let previous_context = self.meter_context.clone();
         let outermost = self.conn.is_autocommit();
         let (begin, commit) = if outermost {
             ("BEGIN IMMEDIATE", "COMMIT")
@@ -1697,6 +1754,7 @@ impl TelemetryDb {
         });
         if let Err(err) = result {
             self.dirty_streams = dirty;
+            self.meter_context = previous_context;
             let rollback = if outermost {
                 // A failed COMMIT leaves the transaction open.
                 if self.conn.is_autocommit() {
@@ -1767,12 +1825,15 @@ impl TelemetryDb {
         }
         for (owner, scope) in scopes {
             self.save_scope(&owner, &scope)?;
+            if scope.has_execution_context() {
+                self.refresh_usage_gaps(&owner)?;
+            }
         }
         if !self.defer_recompute {
             self.check_member_graph()?;
             self.recompute_dirty_streams()?;
             if events.iter().any(|e| crate::codex_meter::fact(e).is_some()) {
-                self.recompute_meters(None)?;
+                self.recompute_meters(self.meter_context.as_deref())?;
             }
         }
         self.apply_copilot_field_refinement(&affected)?;
@@ -1978,6 +2039,17 @@ impl TelemetryDb {
                     return Ok(());
                 }
                 let metric = Metric::of(provenance, counter_stream.as_deref())?;
+                if let Some(stream) = counter_stream.as_deref()
+                    && provenance.source == crate::identity::CODEX_CLI
+                    && stream.desktop_thread.is_some()
+                {
+                    self.conn
+                        .execute(
+                            "INSERT OR IGNORE INTO codex_cli_threads VALUES (?1)",
+                            [&stream.source_anchor],
+                        )
+                        .map_err(|e| e.to_string())?;
+                }
                 // A record first written without an anchor takes the anchor
                 // its evidence carries, whichever arrives first.
                 let source_anchor = match &provenance.source_anchor {
@@ -2318,8 +2390,12 @@ impl TelemetryDb {
     fn upsert_request(&self, fact: &RequestFact) -> Result<(), String> {
         // Reconcile supplements against the disclosed values, before a zero
         // total can imply an otherwise unstated subset.
-        let native_bounds = (fact.source == DESKTOP_SOURCE && fact.scope == "request")
-            .then(|| serde_json::to_string(&fact.bounds).expect("six scalar ranges"));
+        let native_bounds = ((fact.source == DESKTOP_SOURCE && fact.scope == "request")
+            || matches!(
+                fact.source.as_str(),
+                crate::identity::CLAUDE_TRANSCRIPT | crate::identity::ANTIGRAVITY
+            ))
+        .then(|| serde_json::to_string(&fact.bounds).expect("six scalar ranges"));
         let mut fact = fact.clone();
         let (bounds, conflicts) = fact.bounds.project(Semantics::of(&fact.source));
         if !conflicts.is_empty() {
@@ -2327,7 +2403,14 @@ impl TelemetryDb {
             fact.mark("usage_field_conflict");
         }
         fact.bounds = bounds;
-        let fact = &fact;
+        self.store_projected_request(&fact, native_bounds)
+    }
+
+    fn store_projected_request(
+        &self,
+        fact: &RequestFact,
+        native_bounds: Option<String>,
+    ) -> Result<(), String> {
         let missing_initial_baseline = fact.gap_reason.as_deref().is_some_and(lacks_baseline);
         let usage = &fact.bounds.exact_usage();
         let lower = &fact.bounds.lower_usage();
@@ -3222,6 +3305,7 @@ impl TelemetryDb {
     ) -> Result<usize, String> {
         let mut total = 0;
         let mut meters = crate::rules::AnchorRegistry::default();
+        let mut ownership = crate::execution::Ownership::default();
         let mut tools = crate::rules::ClaimRegistry::default();
         for file in files {
             let text = fs::read_to_string(file)
@@ -3235,6 +3319,7 @@ impl TelemetryDb {
                     format!("{} 第 {} 行 JSON 解析失败: {err}", file.display(), idx + 1)
                 })?;
                 require_event_version(&ev, file, idx + 1)?;
+                ownership.observe(&ev)?;
                 if matches!(
                     ev.source(),
                     Some(crate::identity::CODEX_CLI | crate::identity::CODEX_DESKTOP)
@@ -3242,13 +3327,15 @@ impl TelemetryDb {
                     || crate::codex_meter::fact(&ev).is_some()
                 {
                     for (src, anchor) in crate::execution::meter_anchors(&ev) {
-                        if let Some(violation) = meters.insert(src, anchor, file) {
+                        if let Some(violation) = meters.insert(src, &anchor, file) {
                             return Err(violation.to_string());
                         }
                     }
                 }
-                if let Some(fact) = crate::outcomes::fact(&ev)
-                    && let Some(problem) = tools.insert(&fact.claims(), file).first()
+                if (crate::outcomes::fact(&ev).is_some()
+                    || crate::observations::planner::binding(&ev).is_some()
+                    || crate::execution::member(&ev).is_some())
+                    && let Some(problem) = tools.insert(&crate::identity::claims(&ev), file).first()
                 {
                     return Err(problem.to_string());
                 }
@@ -3290,6 +3377,7 @@ impl TelemetryDb {
             }
             total += self.ingest_events(&events)?;
         }
+        ownership.check()?;
         Ok(total)
     }
 
@@ -3407,6 +3495,7 @@ impl TelemetryDb {
         }
         self.dirty_streams.clear();
         let (repos, key) = repo_location(repo_data_dir)?;
+        self.meter_context = Some(repos.to_path_buf());
         let repo_data_dir = repos.join(&key);
         if !repo_data_dir
             .try_exists()

@@ -571,6 +571,7 @@ fn counter_stream_baselines_persist_across_sqlite_reopen() {
                 cost_usd: None,
                 cost_basis: None,
                 counter_stream: Some(Box::new(CounterStreamKey {
+                    desktop_thread: None,
                     source: "codex_cli_jsonl".to_string(),
                     source_anchor: anchor.to_string(),
                     scope: "session_total".to_string(),

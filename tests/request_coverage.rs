@@ -311,3 +311,22 @@ fn cumulative_readings_never_create_request_members() {
         report.request_coverage
     );
 }
+
+#[test]
+fn conflicting_parts_cannot_restore_a_disputed_tree_total() {
+    let tree = summary(None, 300);
+    let main = summary(Some(Main), 200);
+    for summaries in [vec![tree], vec![tree, main], vec![main, tree]] {
+        let r = reconcile(
+            TREE,
+            [("a", Main, Some(100))],
+            &[manifest(&["a"])],
+            &summaries,
+        )
+        .unwrap();
+        assert_eq!(
+            (r.lower, r.exact, r.unassigned, r.conflict),
+            (Some(300), None, None, true)
+        );
+    }
+}

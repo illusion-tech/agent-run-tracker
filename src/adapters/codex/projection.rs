@@ -466,6 +466,30 @@ impl Diagnostics {
         let first = self.first_ordinal.unwrap_or(0);
         let source_last = self.last_ordinal.unwrap_or(0);
         let events = read_run(existing)?;
+        // Two independently guarded branches may reuse an ordinal.
+        // Hosted ownership already checks the response and log identities.
+        // Never relax the ordinal check on unbound legacy observations.
+        if self.hosted_tools.is_some() {
+            let held: Vec<_> = events
+                .iter()
+                .filter_map(crate::execution::member)
+                .filter(|m| {
+                    RecordKey::decode(&m.record_id)
+                        .is_ok_and(|k| k.anchor().is_some_and(|a| a.as_str() == target))
+                })
+                .collect();
+            if !held.is_empty()
+                && (self.reverted || held.iter().any(|m| m.history.is_some()))
+                && events
+                    .iter()
+                    .filter(|e| {
+                        e.source() == Some(DESKTOP_SOURCE) && e.source_anchor() == Some(target)
+                    })
+                    .all(|e| held.iter().any(|m| m.record_id == e.ingest_event_id))
+            {
+                return Ok(());
+            }
+        }
         let request_anchors = check_published_responses(source, &events, |id| id == target)?;
         let declared_gap = events.iter().any(|event| {
             matches!(&event.payload, EventPayload::RunEnded { provenance, .. }

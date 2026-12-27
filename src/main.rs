@@ -3420,6 +3420,28 @@ fn ingest_log_inner(
                 {
                     events.push(projection);
                 }
+                // Old CLI rows only have their original anchor. Resolve
+                // the counterpart while the native identity is available.
+                if let Some(alias) = &diagnostics.cli_thread
+                    && events.iter().any(EventEnvelope::is_codex_measurement)
+                {
+                    let prior = txn.records_with_anchor(codex::SOURCE_NAME, alias.as_str())?;
+                    if std::iter::once(txn.contents())
+                        .chain(prior.iter().map(String::as_str))
+                        .flat_map(str::lines)
+                        .any(|l| {
+                            serde_json::from_str::<EventEnvelope>(l).is_ok_and(|e| {
+                                e.source() == Some(codex::SOURCE_NAME)
+                                    && e.source_anchor() == Some(alias.as_str())
+                                    && e.is_codex_measurement()
+                            })
+                        })
+                    {
+                        return Err(CliError::Validation(
+                            "Codex CLI 与 Desktop 计量范围重叠 (anchor_source_conflict)".into(),
+                        ));
+                    }
+                }
                 // Records of the same upstream session share one source anchor,
                 // whatever path, machine or producer imported them.
                 if let Some(anchor) = diagnostics.source_anchor.clone() {

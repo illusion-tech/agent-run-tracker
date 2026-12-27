@@ -32,6 +32,7 @@ impl Lang {
         let (message, code) = raw.strip_suffix(')')?.rsplit_once(" (")?;
         let mut fields = message.split('`').skip(1).step_by(2);
         let detail = match code {
+            "anchor_source_conflict" => self.text("anchor-source-conflict"),
             "dataset_undeclared" => msg!(self, "missing-data-config", dataset = fields.next()?),
             "work_item_elsewhere" => msg!(
                 self,

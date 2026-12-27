@@ -104,6 +104,10 @@ struct RawTranscriptLine {
     created_at: Option<String>,
     #[serde(default)]
     model: Option<String>,
+    // Retained in the local guarded measurement only. The public request
+    // and direct adapter never emit the upstream identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    response_id: Option<String>,
     #[serde(default)]
     input_tokens: Option<u64>,
     #[serde(default, alias = "cache_read_input_tokens")]

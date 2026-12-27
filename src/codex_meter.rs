@@ -257,6 +257,10 @@ pub(crate) fn check_run(records: &HashMap<String, EventEnvelope>) -> Result<(), 
                     | ExecutionFact::MemberChange(_)
                     | ExecutionFact::WorkResult(_),
             } => (),
+            EventPayload::ExecutionEvidence {
+                fact: ExecutionFact::RootRuntimeDeclared(root),
+            } if root.runtime_id == crate::execution::CODEX
+                && root.runtime_version.as_deref().is_none_or(|v| v == VERSION) => {}
             EventPayload::RequestCompleted { .. }
             | EventPayload::DesktopUsage { .. }
             | EventPayload::ExecutionEvidence { .. } => return Err("conflicting_codex_meter"),
@@ -508,10 +512,10 @@ impl Process {
                     end[subset] = None;
                 }
             }
-            let mut work = disclosed(delta);
+            let mut work = disclosed(delta).project(usage::Semantics::ANY).0;
             let mut endpoint = disclosed(end);
             for t in &turns[1..] {
-                work = sum(work, disclosed(t.fields))?;
+                work = sum(work, disclosed(t.fields).project(usage::Semantics::ANY).0)?;
                 endpoint = sum(endpoint, disclosed(t.fields))?;
             }
             row.endpoint = endpoint.exact;
@@ -538,7 +542,7 @@ impl Process {
             let mut omitted = Bounds::zero();
             let mut all = Bounds::zero();
             for req in requests {
-                let b = disclosed(req.fields);
+                let b = disclosed(req.fields).project(usage::Semantics::ANY).0;
                 all = sum(all, b)?;
                 if req.remote_compaction {
                     omitted = sum(omitted, b)?;
@@ -582,6 +586,9 @@ impl Process {
                     }
                 }
                 if extra.lower.iter().any(Option::is_some) {
+                    // Only disjoint token growth is additive. A residual cache
+                    // or reasoning count refines the same process totals.
+                    // The residual itself is not an independent usage record.
                     row.rows.push((cli_key.ok_or("missing_exec")?, extra));
                 }
             }

@@ -1,7 +1,7 @@
 //! T3 ACP tool IDs can identify individual native planner requests. A
 //! provider turn number or a text segment alone only identifies a session.
 use super::{Item, Reason};
-use agent_run_tracker::adapters::parse_rfc3339_to_epoch_ms;
+use agent_run_tracker::{adapters::parse_rfc3339_to_epoch_ms, identity::PublicAnchor};
 use serde::Deserialize;
 use std::collections::HashSet;
 
@@ -211,9 +211,11 @@ pub(super) fn from_acp(
     items: &[&Item],
     instance: &str,
     log: &str,
-) -> Result<(String, Steps), Reason> {
+) -> Result<(String, Steps, PublicAnchor), Reason> {
     let Evidence {
-        session, anchors, ..
+        session,
+        anchors,
+        calls,
     } = identify(items, instance)?;
     let last = *anchors.iter().max().ok_or(Reason::Activity)?;
     let rows: Vec<Step> = raw
@@ -245,12 +247,35 @@ pub(super) fn from_acp(
     {
         return Err(Reason::Activity);
     }
+    // A server receipt is a fallback, not authority to disregard a
+    // positively identified tool in a different native user interval.
+    let mut seen_calls = HashSet::new();
     let mut seen = HashSet::new();
+    let mut foreign = HashSet::new();
+    let mut interval = None;
     for row in &rows {
-        if let Some(id) = row.response_id.as_deref()
-            && !seen.insert(id)
-        {
-            return Err(Reason::Response);
+        if row.kind == "USER_INPUT" {
+            interval = Some(row.step_index);
+        }
+        if row.kind != "PLANNER_RESPONSE" {
+            continue;
+        }
+        let other = interval != Some(rows[start].step_index);
+        for call in row.tool_calls.iter().flatten() {
+            if let Some(id) = call.id.as_deref()
+                && calls.contains(id)
+                && (other || !seen_calls.insert(id) || row.source.as_deref() != Some("MODEL"))
+            {
+                return Err(Reason::Planner);
+            }
+        }
+        if let Some(id) = row.response_id.as_deref() {
+            if !seen.insert(id) {
+                return Err(Reason::Response);
+            }
+            if other {
+                foreign.insert(id);
+            }
         }
     }
     let mut expected = Vec::new();
@@ -273,15 +298,24 @@ pub(super) fn from_acp(
             .ok_or(Reason::Planner)?;
         selected.push((row.step_index, time));
     }
-    verify_receipts(log, &session, &expected)?;
-    Ok((session, selected))
+    let send = verify_receipts(log, instance, &session, &expected, &foreign)?;
+    Ok((session, selected, send))
 }
 
-fn verify_receipts(log: &str, session: &str, expected: &[&str]) -> Result<(), Reason> {
+fn verify_receipts(
+    log: &str,
+    instance: &str,
+    session: &str,
+    expected: &[&str],
+    foreign: &HashSet<&str>,
+) -> Result<PublicAnchor, Reason> {
     let wanted: HashSet<_> = expected.iter().copied().collect();
     let mut sender = None;
     let mut found = 0;
     let mut launch = None;
+    let mut first = None;
+    let mut send_key = None;
+    let mut ambiguous = false;
     for (line_no, line) in log.lines().enumerate() {
         let Some((head, msg)) = line.split_once("] ") else {
             continue;
@@ -298,9 +332,14 @@ fn verify_receipts(log: &str, session: &str, expected: &[&str]) -> Result<(), Re
         }
         if src == "server.go" {
             if let Some(rest) = msg.strip_prefix("Sending user message to conversation ") {
+                // A second send before any receipt leaves no reliable
+                // way to attribute the following response to either one.
+                ambiguous = sender.is_some() && first.is_none();
                 sender = rest.split_whitespace().next().map(|id| (line_no, id));
+                first = None;
             } else if msg.starts_with("Stream goroutine exited for ") {
                 sender = None;
+                first = None;
             }
         } else if src == "http_helpers.go" {
             let fields = msg.split_ascii_whitespace().collect::<Vec<_>>();
@@ -311,14 +350,26 @@ fn verify_receipts(log: &str, session: &str, expected: &[&str]) -> Result<(), Re
                 .split('?')
                 .next()
                 .is_some_and(|u| u.ends_with("/v1internal:streamGenerateContent"))
-                || !wanted.contains(id)
             {
                 continue;
             }
+            let start = *first.get_or_insert(*id);
+            if foreign.contains(id) {
+                if sender.is_some_and(|(send, _)| launch == Some(send)) {
+                    return Err(Reason::Session);
+                }
+                ambiguous = true;
+            }
+            if !wanted.contains(id) {
+                continue;
+            }
             let (send, owner) = sender.ok_or(Reason::Session)?;
-            if owner != session || launch.replace(send).is_some_and(|n| n != send) {
+            if ambiguous || owner != session || launch.replace(send).is_some_and(|n| n != send) {
                 return Err(Reason::Session);
             }
+            // First receipt under this server send is stable when a
+            // later batch selects a different slice of the transcript.
+            send_key.get_or_insert(start);
             if expected.get(found) != Some(id) {
                 return Err(Reason::Response);
             }
@@ -328,7 +379,11 @@ fn verify_receipts(log: &str, session: &str, expected: &[&str]) -> Result<(), Re
     if found != expected.len() {
         return Err(Reason::Response);
     }
-    Ok(())
+    let key = (instance, session, send_key.ok_or(Reason::Response)?);
+    Ok(PublicAnchor::derive(
+        "art-acp-send-v1",
+        &serde_json::to_string(&key).map_err(|_| Reason::Response)?,
+    ))
 }
 
 #[cfg(test)]

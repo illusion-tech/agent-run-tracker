@@ -50,6 +50,14 @@ the response. All native identifiers stay private.
   correlate records inside the file. For T3, a separate claim also prevents
   counting the same response under another ordinal on that thread.
 
+A CLI measurement of the same thread blocks an ordinary Desktop
+measurement. A header, empty range or tool alone contributes no usage.
+Within a guarded selection, repeated copies of a response after a
+reconnect require one request witness. Incompatible copies are refused.
+Verified revert suffixes distinguish new work at a reused ordinal.
+An ordinary aggregate cannot establish a separate contribution to
+a hosted selection on that thread, including after an offline merge.
+
 ## Ranges
 
 Both bounds are inclusive ordinals. Without bounds the whole session is

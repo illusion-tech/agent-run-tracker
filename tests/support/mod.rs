@@ -416,5 +416,6 @@ pub fn cover_reading(event: &mut EventEnvelope, ordinal: u64) {
         *request_id = key.entity(&event.run_id);
         provenance.source = CODEX_DESKTOP.into();
         stream.source = CODEX_DESKTOP.into();
+        stream.desktop_thread = None;
     }
 }

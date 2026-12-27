@@ -18,6 +18,8 @@ use crate::schema::{EventEnvelope, EventPayload, MetricMode, MetricScope};
 #[serde(rename_all = "snake_case")]
 pub enum RequestGap {
     MissingManifest,
+    MissingT3Turn,
+    MissingCompactionResponse,
     ConflictingManifests,
     MissingMembers,
     UnexpectedMembers,
@@ -89,6 +91,9 @@ pub struct RequestCoverage {
 #[derive(Debug, Default)]
 pub(crate) struct RunProof {
     pub requires_manifest: bool,
+    pub unmeasured: bool,
+    pub missing_turn: bool,
+    pub missing_compaction: bool,
     pub manifests: Vec<BTreeSet<String>>,
 }
 
@@ -150,7 +155,10 @@ impl RequestCoverage {
         let mut any = false;
         let mut expected = BTreeSet::new();
         let mut conflict = false;
+        let (mut missing_turn, mut missing_compaction) = (false, false);
         for run in runs {
+            missing_turn |= run.missing_turn;
+            missing_compaction |= run.missing_compaction;
             let Some((first, rest)) = run.manifests.split_first() else {
                 complete = false;
                 continue;
@@ -159,11 +167,14 @@ impl RequestCoverage {
             conflict |= rest.iter().any(|other| first != other);
             expected.extend(first.iter().map(String::as_str));
         }
-        if !any {
-            return self.resolve();
-        }
         let mut gaps = Vec::new();
-        if !complete {
+        if missing_turn {
+            gaps.push(RequestGap::MissingT3Turn);
+        }
+        if missing_compaction {
+            gaps.push(RequestGap::MissingCompactionResponse);
+        }
+        if !complete || !any {
             gaps.push(RequestGap::MissingManifest);
         }
         if conflict {
@@ -172,7 +183,7 @@ impl RequestCoverage {
             if expected.iter().any(|name| !self.seen.contains(*name)) {
                 gaps.push(RequestGap::MissingMembers);
             }
-            if complete && self.seen.iter().any(|id| !expected.contains(id.as_str())) {
+            if any && complete && self.seen.iter().any(|id| !expected.contains(id.as_str())) {
                 gaps.push(RequestGap::UnexpectedMembers);
             }
         }

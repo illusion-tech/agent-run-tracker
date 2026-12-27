@@ -140,6 +140,8 @@ pub struct Gaps {
     pub unallocated_members: usize,
     pub unresolved_agents: usize,
     pub unmeasured_records: usize,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub missing_t3_turn: bool,
     pub results: analysis::ResultsGaps,
 }
 
@@ -242,6 +244,8 @@ pub struct Report {
     pub boundary: Amounts,
     #[serde(skip)]
     pub(super) revised: bool,
+    #[serde(skip)]
+    pub(super) unfinished: bool,
     /// Included once even if the selection contains several recipients.
     pub shared: Amounts,
     /// No per-item lower bound. Counted in the union only if all candidates are selected.
@@ -391,6 +395,7 @@ impl TelemetryDb {
         let mut limits = [0_u64; crate::usage::FIELDS];
         let mut proofs = Vec::new();
         let mut same_scope = !missing;
+        let mut contributors = BTreeMap::<String, BTreeSet<String>>::new();
         let (mut assigned, mut shared, mut pooled, mut unassigned) = (
             Sum::default(),
             Sum::default(),
@@ -407,16 +412,20 @@ impl TelemetryDb {
         for id in owners {
             let run = self.member_scope(&id)?;
             out.revised |= run.changed() || run.has_execution_context();
-            let harness: String = self
+            let (harness, unfinished): (String, bool) = self
                 .conn
-                .query_row("SELECT harness_id FROM runs WHERE run_id=?1", [&id], |r| {
-                    r.get(0)
-                })
+                .query_row(
+                    "SELECT harness_id, ended_at_ms IS NULL FROM runs WHERE run_id=?1",
+                    [&id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
                 .map_err(sql)?;
             activity.owner(&id, &run);
             let mut states = Accumulator::default();
             states.load(self, &id)?;
-            proofs.push(self.run_proof(&id)?);
+            let proof = self.run_proof(&id)?;
+            usage_gap |= proof.unmeasured;
+            proofs.push(proof);
             let mut measured: BTreeMap<_, _> = self
                 .measurements(&id)?
                 .into_iter()
@@ -496,6 +505,13 @@ impl TelemetryDb {
                 let verified = run.host(record_id).map(|_| harness.as_str());
                 let (state, retry) = states.member_state(record_id, item);
                 if included {
+                    out.unfinished |= unfinished;
+                    for task in recipients.iter().filter(|t| selected.contains(*t)) {
+                        contributors
+                            .entry(task.clone())
+                            .or_default()
+                            .insert(id.clone());
+                    }
                     assigned.add(item);
                     if *explicit {
                         shared.add(item);
@@ -572,12 +588,15 @@ impl TelemetryDb {
         out.analysis = activity.finish(self, details)?;
         out.gaps.results = out.analysis.gaps.clone();
         out.tasks = selected.into_iter().collect();
+        out.gaps.missing_t3_turn = self.missing_member_turn(&contributors)?;
+        usage_gap |= out.gaps.missing_t3_turn;
+        same_scope &= !out.gaps.missing_t3_turn;
         out.assigned = assigned.finish();
-        if usage_gap
-            && let Some(n) = out.assigned.tokens.take()
-            && out.assigned.requests > 0
-        {
-            out.assigned.observed_tokens = Some(n);
+        if usage_gap {
+            let exact = out.assigned.tokens.take();
+            if out.assigned.requests > 0 && exact.is_some() {
+                out.assigned.observed_tokens = exact;
+            }
         }
         out.boundary = boundary.finish();
         let coverage = observed.for_runs(&proofs);

@@ -102,7 +102,13 @@ impl TelemetryDb {
                         fact.mark(gap);
                     }
                 }
-                self.upsert_request(&fact)?;
+                if cli && index > 0 {
+                    // Component-wise residual after reconciliation with native
+                    // detail. Closing its subsets again would double count them.
+                    self.store_projected_request(&fact, None)?;
+                } else {
+                    self.upsert_request(&fact)?;
+                }
             }
         }
         Ok(())

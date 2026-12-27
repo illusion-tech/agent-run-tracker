@@ -451,6 +451,7 @@ impl TelemetryDb {
                 crate::identity::T3_DESKTOP | crate::codex_meter::HARNESS
             ) {
                 info.proof = self.run_proof(&info.row.run_id)?;
+                info.missing_usage |= info.proof.unmeasured;
                 if task_filter.is_some() && info.row.shared {
                     info.proof.manifests.clear();
                 }

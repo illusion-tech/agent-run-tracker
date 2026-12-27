@@ -34,8 +34,8 @@ any other.
 Version 0.11.0 cannot validate T3 Code Desktop or read the new
 `execution_evidence` event. Upgrade readers and validators, then move the
 data repository pin before publishing either change. Rebuild the local
-projection for layout 38. Writers refresh the derived claim catalog at
-version 14. Existing v3 events, their identities and v1 link
+projection for layout 39. Writers refresh the derived claim catalog at
+version 15. Released v3 events, their identities and v1 link
 bindings require no migration. A Run without an explicit root declaration
 keeps that field absent. Its models and file formats cannot establish the
 missing declaration.
@@ -117,8 +117,8 @@ revert evidence. Code Mode result decoding still requires 0.180.0.
 Existing observations retain their meaning. Re-preview the source
 before adding newly supported evidence. Require
 `guarded_import.native_tools = "scoped_attempts"` on the Codex source. The member projection stores verified thread and position
-references. Layout 38 tracks prefix closure, compaction gaps and
-cross-Run ordinal coverage. Rebuild even if you used development layout 37. Direct
+references. Layout 39 tracks prefix closure, compaction gaps and
+cross-Run ordinal coverage. Rebuild even if you used development layout 38. Direct
 Desktop imports and their ordinal keys are unchanged. An existing ordinal
 claim blocks a second owner in either import order. Avoid importing
 unverified copies with changed positions. Legacy rows alone cannot
@@ -129,7 +129,7 @@ segment and authorized native files. A native restart splits a segment
 even when the engine and provider instance stay the same. Check
 `timeline.schema_version`.
 New versions 4 and 5 both write `t3_run` observations. Readers of earlier
-drafts must upgrade first. Existing events have no new requirements.
+drafts must upgrade first. Released event files require no migration.
 Older imported turns cannot reveal an omitted stage from their IDs
 alone. Re-preview the authorized sources and append evidence to the
 same targets. When the resulting interval has a hole, an earlier exact
@@ -138,8 +138,24 @@ views propagate the same usage gaps. Rebuilding can clear a gap between
 two imports if a measured launch on another task explains it. An
 explicitly selected missing turn remains a gap. Neither operation
 changes the recorded requests. New hosted Claude message
-records use opaque IDs. Catalog 14 also reserves the corresponding
+records use opaque IDs. Catalog 15 also reserves the corresponding
 digest when indexing direct transcript imports.
+
+The unreleased `codex_turn` format requires ordered `members`.
+A pre-release turn with no such list cannot prove a prefix. Recollect
+these trial imports from authorized sources in a fresh data root.
+An Antigravity `planner_binding` ties a blinded response and, where
+available, its ACP send to the native step. The binding supplies no
+provider model. A rebuild cannot infer a binding from the planner label.
+
+New ordinary CLI readings may carry `counter_stream.desktop_thread`.
+This public alias reserves the same thread on the direct Desktop path.
+It does not split the cumulative stream. An old CLI reading without
+the alias remains readable. When a direct Desktop reading shares its
+Run or task, reports withhold the unpaired CLI usage and cost and
+show `ambiguous_usage_overlap`. This can reduce an observed lower
+bound even for distinct threads whose disjointness is no longer
+provable. Existing link digests still use the original measurements.
 
 The public v3 outcome vocabulary adds `codex_turn` and a tool result
 state of `nonterminal_poll`. Check `guarded_import.turn_evidence` for

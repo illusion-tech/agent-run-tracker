@@ -1024,6 +1024,20 @@ pub fn claims(event: &EventEnvelope) -> Vec<Claim> {
     if let Some(f) = crate::outcomes::fact(event) {
         out.extend(f.claims());
     }
+    // A planner response cannot move between Run files. Multiple facts
+    // about one response (or send) can coexist inside the same file.
+    if let Some((response, send)) = crate::observations::planner::binding(event) {
+        out.push(Claim::Message {
+            source: "art-gemini-response".into(),
+            message: response.to_string(),
+        });
+        if let Some(send) = send {
+            out.push(Claim::Message {
+                source: "art-acp-send".into(),
+                message: send.to_string(),
+            });
+        }
+    }
     if let Some(h) = crate::execution::member(event).and_then(|m| m.history.as_ref()) {
         out.push(Claim::Record(format!(
             "codex-rollout:{}:{}",

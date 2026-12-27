@@ -9,7 +9,9 @@ use crate::identity::{
 };
 use crate::schema::{EventEnvelope, EventPayload, ExecutionFact, MetricMode, MetricScope};
 
+mod ownership;
 mod timeline;
+pub(crate) use ownership::Ownership;
 pub use timeline::T3Run;
 
 pub const CLAUDE: &str = "anthropic/claude-code";
@@ -198,7 +200,10 @@ pub(crate) fn member(event: &EventEnvelope) -> Option<&HostedMember> {
 
 /// The same restriction is enforced by the lock, the catalog and offline
 /// validation. A possible CLI overlap blocks the second source in either order.
-pub(crate) fn meter_anchors(event: &EventEnvelope) -> impl Iterator<Item = (&str, &str)> {
+pub(crate) fn meter_anchors(
+    event: &EventEnvelope,
+) -> impl Iterator<Item = (&str, std::borrow::Cow<'_, str>)> {
+    use std::borrow::Cow;
     let anchors = if let Some(f) = crate::codex_meter::fact(event) {
         let s = &f.scope;
         // Reserve unscoped aliases against earlier and hosted readers.
@@ -217,7 +222,29 @@ pub(crate) fn meter_anchors(event: &EventEnvelope) -> impl Iterator<Item = (&str
     } else {
         [event.source().zip(event.source_anchor()), None, None]
     };
-    anchors.into_iter().flatten()
+    // Keep this namespace separate from source ownership. A header,
+    // empty range or pending tool establishes no usage overlap.
+    let measurement = match (&event.payload, event.source()) {
+        (
+            EventPayload::RequestCompleted {
+                counter_stream: Some(key),
+                ..
+            },
+            Some(crate::identity::CODEX_CLI),
+        ) => key
+            .desktop_thread
+            .as_ref()
+            .map(|s| (crate::identity::CODEX_CLI, s.as_str())),
+        (_, Some(CODEX_DESKTOP)) if event.is_codex_measurement() => {
+            event.source_anchor().map(|s| (CODEX_DESKTOP, s))
+        }
+        _ => None,
+    };
+    anchors
+        .into_iter()
+        .flatten()
+        .map(|(s, a)| (s, Cow::Borrowed(a)))
+        .chain(measurement.map(|(s, a)| (s, Cow::Owned(format!("codex-usage:{a}")))))
 }
 
 /// Read-only preview of the incoming claims. Use the published layout,
@@ -251,7 +278,9 @@ pub fn check_other_claims_with_desktop<'a>(
     let files = repo_sources(&mut layout, None).map_err(|err| err.into_message())?;
     let mut claims = HashSet::new();
     let mut meters = HashMap::new();
+    let mut ownership = Ownership::default();
     for event in incoming {
+        ownership.observe(event)?;
         claims.extend(
             crate::identity::claims(event)
                 .iter()
@@ -262,20 +291,23 @@ pub fn check_other_claims_with_desktop<'a>(
         }
     }
     for file in files.runs {
-        if file.file_stem().and_then(|s| s.to_str()) == Some(run) {
-            continue;
-        }
+        let same = file.file_stem().and_then(|s| s.to_str()) == Some(run);
         let contents = std::fs::read_to_string(&file).map_err(|_| "unreadable_run")?;
         let mut anchors = HashSet::new();
         for line in contents.lines().filter(|s| !s.trim().is_empty()) {
             let held: EventEnvelope = serde_json::from_str(line).map_err(|_| "invalid_run")?;
+            ownership.observe(&held)?;
+            if same {
+                continue;
+            }
             if !desktop.is_empty()
                 && held.source() == Some(CODEX_DESKTOP)
                 && let Some(anchor) = held.source_anchor()
             {
                 anchors.insert(anchor.to_owned());
             }
-            if meter_anchors(&held).any(|(s, a)| meters.get(a).is_some_and(|claimed| *claimed != s))
+            if meter_anchors(&held)
+                .any(|(s, a)| meters.get(&a).is_some_and(|claimed| *claimed != s))
                 || crate::identity::claims(&held)
                     .iter()
                     .any(|c| claims.contains(&c.key()))
@@ -294,7 +326,7 @@ pub fn check_other_claims_with_desktop<'a>(
             }
         }
     }
-    Ok(())
+    ownership.check().map_err(str::to_owned)
 }
 
 /// Resolve a complete Run independent of file order. No implicit inheritance,

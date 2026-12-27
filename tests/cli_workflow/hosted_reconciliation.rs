@@ -1,0 +1,272 @@
+//! Independent native observations at a verified host identity.
+use super::*;
+
+fn commit(w: &Workspace, runs: &[String], proof: &Value, files: &[&str]) -> Value {
+    let dry = success(ingest(w, runs, proof, files, None));
+    let key = dry["selection"].as_str();
+    let saved = success(ingest(w, runs, proof, files, key));
+    assert_eq!(dry["turns"], saved["turns"]);
+    assert_eq!(
+        success(ingest(w, runs, proof, files, key))["events_written"],
+        0
+    );
+    saved
+}
+
+fn rows(w: &Workspace, i: usize) -> Vec<Value> {
+    fs::read_to_string(w.tree.join(FILES[i]))
+        .unwrap()
+        .lines()
+        .map(|row| serde_json::from_str(row).unwrap())
+        .collect()
+}
+
+fn write(w: &Workspace, i: usize, rows: &[Value]) {
+    fs::write(
+        w.tree.join(FILES[i]),
+        rows.iter().map(|r| format!("{r}\n")).collect::<String>(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn full_and_partial_snapshots_of_all_three_engines_commute_and_survive_rebuild() {
+    for first_full in [false, true] {
+        let (w, runs, proof) = fixture("timeline-late-native-usage");
+        let mut cx = rows(&w, 0);
+        let mut cc = rows(&w, 1);
+        let mut ag = rows(&w, 2);
+        for full in [first_full, !first_full] {
+            cx[2]["payload"]["usage"]["output_tokens"] = json!(full.then_some(100));
+            for row in &mut cc[..2] {
+                row["message"]["usage"]["output_tokens"] = json!(full.then_some(50));
+            }
+            ag[0]["output_tokens"] = json!(full.then_some(100));
+            for (i, body) in [&cx, &cc, &ag].into_iter().enumerate() {
+                write(&w, i, body);
+            }
+            let saved = commit(&w, &runs, &proof, &FILES);
+            for (i, n) in [100, 50, 100].into_iter().enumerate() {
+                assert_eq!(
+                    saved["turns"][i]["observed_usage"]["output_tokens"],
+                    json!((first_full || full).then_some(n))
+                );
+            }
+        }
+        // A newly visible outcome must not erase counters or create
+        // an invalid observation when the row has no counters at all.
+        ag[0]["output_tokens"] = Value::Null;
+        ag[0]["input_tokens"] = Value::Null;
+        ag[0]["status"] = json!("FAILED");
+        write(&w, 2, &ag);
+        let saved = commit(&w, &runs, &proof, &FILES);
+        assert_eq!(saved["events_written"], 1);
+        assert_eq!(saved["turns"][2]["observed_usage"]["input_tokens"], 500);
+        assert_eq!(saved["turns"][2]["observed_usage"]["output_tokens"], 100);
+        success(w.run(&w.tree, &["end", "--status", "succeeded"]));
+        observed(&w, &runs, 4, 1200, 350);
+        let frozen = snapshot(&w, &runs);
+        // Changing a non-measurement field is not a native usage update.
+        cc[0]["message"]["model"] = json!("other-model");
+        cc[1]["message"]["model"] = json!("other-model");
+        write(&w, 1, &cc);
+        reject(
+            ingest(&w, &runs, &proof, &FILES, None),
+            "conflicting_evidence",
+        );
+        assert_eq!(frozen, snapshot(&w, &runs));
+    }
+}
+
+#[test]
+fn complementary_input_parts_and_zero_are_observations_not_replacements() {
+    let (w, runs, proof) = fixture("timeline-field-conflicts");
+    let mut cx = rows(&w, 0);
+    let mut cc = rows(&w, 1);
+    for after in [false, true] {
+        cx[2]["payload"]["usage"]["input_tokens"] = json!((!after).then_some(300));
+        cx[2]["payload"]["usage"]["output_tokens"] = json!(after.then_some(0));
+        for row in &mut cc[..2] {
+            let u = &mut row["message"]["usage"];
+            u["input_tokens"] = json!((!after).then_some(20));
+            u["cache_read_input_tokens"] = json!(after.then_some(40));
+            u["cache_creation_input_tokens"] = json!(after.then_some(40));
+            u["output_tokens"] = json!(after.then_some(0));
+        }
+        write(&w, 0, &cx);
+        write(&w, 1, &cc);
+        let saved = commit(&w, &runs, &proof, &FILES);
+        if after {
+            assert_eq!(saved["turns"][0]["observed_usage"]["input_tokens"], 300);
+            assert_eq!(saved["turns"][1]["observed_usage"]["input_tokens"], 100);
+            for i in [0, 1] {
+                assert_eq!(saved["turns"][i]["observed_usage"]["output_tokens"], 0);
+            }
+        }
+    }
+    success(w.run(&w.tree, &["end", "--status", "succeeded"]));
+    observed(&w, &runs, 4, 1200, 200);
+    cx[2]["payload"]["usage"]["output_tokens"] = json!(20);
+    for row in &mut cc[..2] {
+        row["message"]["usage"]["output_tokens"] = json!(30);
+    }
+    write(&w, 0, &cx);
+    write(&w, 1, &cc);
+    commit(&w, &runs, &proof, &FILES);
+    observed(&w, &runs, 4, 1200, 250);
+    let report = success(command(&w, &["report", "task", &work_item("one")]));
+    assert_eq!(
+        report["model_evidence"]["usage_conflicts"]["output_tokens"],
+        2
+    );
+}
+
+const SEND: &str = "I0101 01:02:03.000000 1 server.go:10] Sending user message to conversation private-ag (items=1)\n";
+const LOGS: [&str; 2] = [FILES[2], "acp.log"];
+
+fn receipt(id: &str) -> String {
+    format!(
+        "I0101 01:02:04.000000 2 http_helpers.go:11] URL: https://test.invalid/v1internal:streamGenerateContent?alt=sse Trace: hidden ResponseID: {id}\n"
+    )
+}
+
+fn prompt(index: usize) -> Value {
+    json!({"type":"USER_INPUT","step_index":index})
+}
+
+fn planner(index: usize, id: &str) -> Value {
+    let mut row: Value = serde_json::from_str(ANTI).unwrap();
+    row["step_index"] = json!(index);
+    row["response_id"] = json!(id);
+    row
+}
+
+fn acp(id: &str, ordinal: usize, last: usize) -> Value {
+    let key = format!(
+        "provider-instance%3Aantigravity%3Aprivate-ag%3Aturn%3A{ordinal}%3Aassistant%3Amessage%3Astep-{last}"
+    );
+    json!({
+        "schema_version":5,"run_id":id,
+        "thread":{"threadId":ROOT,"activeRunId":null,"runCount":4},
+        "fromOrdinal":ordinal,"toOrdinal":ordinal,
+        "recentRuns":[{"ordinal":ordinal,"runId":host(ordinal),"providerInstanceId":"antigravity",
+            "status":"completed","fileIndex":0,"acpLogIndex":1}],
+        "items":[item(ordinal, "antigravity", "assistant_message", &key)]
+    })
+}
+
+#[test]
+fn acp_identity_cannot_move_between_steps_or_attach_to_another_provider_model() {
+    let (w, runs, _) = fixture("acp-identity");
+    let one = &runs[2..3];
+    let a = "private-first";
+    let b = "private-second";
+    let p = acp(&runs[2], 3, 4);
+    let pad = |n: usize| json!({"type":"GENERIC","step_index":n,"status":"DONE"});
+    fs::write(
+        w.tree.join(LOGS[1]),
+        format!("{SEND}{}{}", receipt(a), receipt(b)),
+    )
+    .unwrap();
+    write(&w, 2, &[prompt(1), planner(2, a), pad(3), planner(4, b)]);
+    commit(&w, one, &p, &LOGS);
+    let frozen = snapshot(&w, one);
+    assert!(!frozen[0].contains("private-"));
+    write(&w, 2, &[prompt(1), pad(2), planner(3, a), planner(4, b)]);
+    reject(
+        ingest(&w, one, &p, &LOGS, None),
+        "conflicting_response_binding",
+    );
+    let model = |response_id: &str| {
+        json!({"source":"gemini_generate_content",
+         "binding":{"instance_id":"antigravity","session_id":"private-ag","step_index":2,"response_id":response_id},
+         "response":{"responseId":response_id,"modelVersion":"gemini-4-neon"}})
+    };
+    reject(
+        evidence::evidence(&w, &runs[2], &model(b), None),
+        "conflicting_response_binding",
+    );
+    assert_eq!(frozen, snapshot(&w, one));
+    evidence::append(&w, &runs[2], &model(a));
+    success(command(&w, &["validate"]));
+    success(command(&w, &["sync", "rebuild"]));
+}
+
+#[test]
+fn acp_requires_distinct_sends_for_two_host_launches_and_agreement_with_known_tools() {
+    let (w, runs, _) = fixture("acp-sends");
+    let one = &runs[2..3];
+    let a = "private-first";
+    let b = "private-second";
+    let p = acp(&runs[2], 3, 2);
+    let q = acp(&runs[2], 4, 4);
+    let log = w.tree.join(LOGS[1]);
+    let mut first = planner(2, a);
+    let mut last = planner(4, b);
+    last["tool_calls"] = json!([{"id":"private-other","name":"read_file"}]);
+    let save = |first: &Value| write(&w, 2, &[prompt(1), first.clone(), prompt(3), last.clone()]);
+    save(&first);
+    for prefix in [SEND.to_owned(), format!("{SEND}{SEND}")] {
+        fs::write(&log, format!("{prefix}{}{}", receipt(a), receipt(b))).unwrap();
+        for proof in [&p, &q] {
+            reject(
+                ingest(&w, one, proof, &LOGS, None),
+                "evidence_session_mismatch",
+            );
+        }
+    }
+    let mut mixed = p.clone();
+    mixed["items"].as_array_mut().unwrap().push(item(
+        3,
+        "antigravity",
+        "dynamic_tool",
+        "provider-instance%3Aantigravity%3Aprivate-ag%3Atool%3Aprivate-other",
+    ));
+    fs::write(&log, format!("{SEND}{}{SEND}{}", receipt(a), receipt(b))).unwrap();
+    reject(
+        ingest(&w, one, &mixed, &LOGS, None),
+        "invalid_planner_evidence",
+    );
+    first["tool_calls"] = json!([{"id":"private-same","name":"read_file"}]);
+    save(&first);
+    mixed["items"][1]["itemId"] = json!(
+        "turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3Aprivate-ag%3Atool%3Aprivate-unknown"
+    );
+    commit(&w, one, &mixed, &LOGS);
+    // With the first prompt omitted from this transcript, only the
+    // persistent send claim can still detect reuse of the first send.
+    write(&w, 2, &[prompt(3), last.clone()]);
+    fs::write(&log, format!("{SEND}{}{}", receipt(a), receipt(b))).unwrap();
+    reject(ingest(&w, one, &q, &LOGS, None), "invalid_t3_timeline");
+    fs::write(&log, format!("{SEND}{}{SEND}{}", receipt(a), receipt(b))).unwrap();
+    commit(&w, one, &q, &LOGS);
+    success(command(&w, &["validate"]));
+    success(command(&w, &["sync", "rebuild"]));
+}
+
+#[test]
+fn a_reconnected_rollout_consumes_one_logical_witness() {
+    let (w, run) = started("rollout-reconnect");
+    let repeated = CODEX
+        .lines()
+        .nth(1)
+        .unwrap()
+        .replace("\"ordinal\":1", "\"ordinal\":2");
+    let mut proof = cx(&run);
+    proof["to"] = json!(2);
+    fs::write(w.tree.join("cx.json"), proof.to_string()).unwrap();
+    fs::write(w.tree.join("cx.jsonl"), format!("{CODEX}{repeated}\n")).unwrap();
+    let take = |token| collect_range(&w, &run, CX, token, None, "2");
+    let dry = success(take(None));
+    assert_eq!(dry["binding"]["members"], 1);
+    let token = dry["selection"].as_str();
+    success(take(token));
+    assert_eq!(success(take(token))["events_written"], 0);
+    success(command(&w, &["validate"]));
+    success(command(&w, &["sync", "rebuild"]));
+    let report = success(command(&w, &["report", "task", &work_item("one")]));
+    assert_eq!(report["total_tokens"], 400);
+    let conflict = repeated.replace("\"input_tokens\":300", "\"input_tokens\":400");
+    fs::write(w.tree.join("cx.jsonl"), format!("{CODEX}{conflict}\n")).unwrap();
+    reject(take(None), "invalid_native_input");
+}

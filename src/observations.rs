@@ -130,6 +130,7 @@ pub(crate) fn valid(fact: &ExecutionFact) -> bool {
         ExecutionFact::Outcome(f) => f.valid(),
         ExecutionFact::MemberChange(c) => c.valid(),
         ExecutionFact::WorkResult(f) => f.valid(),
+        ExecutionFact::PlannerBinding(_) => true,
         ExecutionFact::PlannerUsage(u) => u.valid(),
         ExecutionFact::GeminiResponse(r) => label(&r.model),
         ExecutionFact::CodexSampling(s) => {
@@ -195,14 +196,6 @@ pub(crate) fn check_targets(
             Some(ExecutionFact::PlannerUsage(u)) => {
                 updates.insert(u.identity(), u.as_ref());
             }
-            Some(ExecutionFact::GeminiResponse(r)) => {
-                if !subjects
-                    .get(&r.subject)
-                    .is_some_and(|m| m.runtime_id == crate::execution::ANTIGRAVITY_RUNTIME)
-                {
-                    return Err("missing_hosted_member");
-                }
-            }
             Some(ExecutionFact::OpenaiResponse(r)) => {
                 if !subjects
                     .get(&r.subject)
@@ -230,6 +223,7 @@ pub(crate) fn check_targets(
             _ => {}
         }
     }
+    planner::check_bindings(records, subjects)?;
     planner::check(records, subjects, &updates)?;
     // Check the entire predecessor chain on replay as well as on import.
     // Competing tips remain independent evidence, never last-write-wins.
