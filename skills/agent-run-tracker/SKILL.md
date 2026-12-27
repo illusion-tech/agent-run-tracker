@@ -206,6 +206,11 @@ conflicting results separate. Never manufacture an inventory from the
 selected file. Keep the configured, requested and provider-reported
 models separate. Report a missing provider model as unknown.
 
+On releases with `report task --members`, [inspect assignments](references/ingestion.md#fixed-members)
+before attributing work to an agent or item. Keep the storing Run intact.
+For a publication containing corrections, review both ends and every
+affected file before confirming the exact scope.
+
 If the file is unknown, check `sources[].locate.supported` for the verified
 surface and format. [Locate the session](references/locating.md) only with
 independent evidence of the session and authorization to read the candidates in

@@ -26,6 +26,7 @@ pub enum By {
 
 #[derive(Debug, Serialize)]
 pub struct Breakdown {
+    pub member_work: super::members::Report,
     #[serde(skip_serializing_if = "super::evidence::ModelEvidence::is_empty")]
     pub model_evidence: super::evidence::ModelEvidence,
     pub task_id: String,
@@ -175,6 +176,8 @@ impl TelemetryDb {
         let linked = self
             .link_totals(task_id, same_clock)
             .map_err(str::to_owned)?;
+        let member_work =
+            self.member_work(&[task_id.to_owned()], by == By::Agent, RunFilter::default())?;
         tx.commit().map_err(|err| err.to_string())?;
         for message in coverage.warnings.iter().chain(&coverage.cost_warnings) {
             if let Some((code, _)) = message.split_once(':') {
@@ -195,6 +198,7 @@ impl TelemetryDb {
             warnings.insert(reason.to_owned());
         }
         Ok(Breakdown {
+            member_work,
             task_id: task_id.to_owned(),
             model_evidence,
             request_coverage: members.for_runs(runs.iter().map(|r| &r.proof)),

@@ -23,6 +23,7 @@ impl Text {
             Some(s.uncertain_coverage),
         );
         self.tokens(s);
+        self.member_work(&s.member_work);
         if s.shared_runs > 0 {
             let n = self.number(s.shared_runs);
             if self.pretty {
@@ -37,6 +38,85 @@ impl Text {
         self.outcomes(s);
         self.rework(&s.pr_rework);
         self.finish()
+    }
+
+    pub(super) fn member_work(&mut self, m: &agent_run_tracker::store::members::Report) {
+        let amount = |key: &str, a: &agent_run_tracker::store::members::Amounts| {
+            self.amount(key, a.tokens, a.observed_tokens)
+        };
+        let assigned = amount("tokens", &m.assigned);
+        let shared = amount("shared", &m.shared);
+        let pooled = amount("pooled", &m.pooled);
+        let unassigned = amount("unassigned", &m.unassigned);
+        let scope = m.tasks.join(", ");
+        let line = if self.pretty {
+            msg!(
+                self.lang,
+                "member-summary",
+                tasks = scope,
+                assigned = assigned,
+                shared = shared,
+                pooled = pooled,
+                unassigned = unassigned,
+                attempts = self.number(m.assigned.tool_attempts)
+            )
+        } else {
+            format!(
+                "tasks={scope} {assigned} {shared} {pooled} {unassigned} attempts={}",
+                m.assigned.tool_attempts
+            )
+        };
+        self.row("Member work", line);
+        self.member_gaps(&m.gaps);
+        for row in &m.members {
+            let actor = match &row.agent.value {
+                agent_run_tracker::attribution::Value::Agent { agent: Some(name) } => name.clone(),
+                _ => self.unknown(),
+            };
+            let usage = self.amount("tokens", row.usage.tokens, row.usage.observed_tokens);
+            let detail = if self.pretty {
+                msg!(
+                    self.lang,
+                    "member-detail",
+                    owner = row.storing_run.clone(),
+                    actor = actor,
+                    usage = usage,
+                    key = row.record_id.clone(),
+                    state = self.lang.text(if row.included {
+                        "member-included"
+                    } else {
+                        "member-outside"
+                    })
+                )
+            } else {
+                format!(
+                    "stored={} actor={actor} {usage} included={} key={}",
+                    row.storing_run, row.included, row.record_id
+                )
+            };
+            self.row("  Member", detail);
+        }
+    }
+
+    pub(super) fn member_gaps(&mut self, g: &agent_run_tracker::store::members::Gaps) {
+        if g == &Default::default() {
+            return;
+        }
+        let detail = if self.pretty {
+            msg!(
+                self.lang,
+                "member-gaps",
+                pending = self.number(g.unallocated_members),
+                unknown = self.number(g.unresolved_agents),
+                other = self.number(g.unmeasured_records)
+            )
+        } else {
+            format!(
+                "unallocated={} unknown_agent={} outside_member_scope={}",
+                g.unallocated_members, g.unresolved_agents, g.unmeasured_records
+            )
+        };
+        self.row("Member gaps", detail);
     }
 
     fn tokens(&mut self, s: &TaskSummary) {

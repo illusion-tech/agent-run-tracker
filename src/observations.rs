@@ -97,6 +97,7 @@ pub(crate) fn host_fact(event: &EventEnvelope) -> Option<&ExecutionFact> {
                 ExecutionFact::RootRuntimeDeclared(_)
                     | ExecutionFact::CodexMeter(_)
                     | ExecutionFact::Outcome(_)
+                    | ExecutionFact::MemberChange(_)
             ) =>
         {
             Some(fact)
@@ -110,6 +111,7 @@ pub(crate) fn valid(fact: &ExecutionFact) -> bool {
     match fact {
         ExecutionFact::CodexMeter(f) => f.valid(),
         ExecutionFact::Outcome(f) => f.valid(),
+        ExecutionFact::MemberChange(c) => c.valid(),
         ExecutionFact::CodexSampling(s) => {
             (s.configured.is_some() || s.requested.is_some())
                 && s.configured.as_ref().is_none_or(label)

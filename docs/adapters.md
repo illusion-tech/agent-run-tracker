@@ -20,6 +20,12 @@ Antigravity transcript. Both expose `guarded_import` for
 evidence and the selected native members separately. Neither combination
 enables directory discovery. Direct imports keep their existing interfaces.
 
+When the launch proves the native scope but the acting agent is unresolved,
+use the explicit `unassigned` path described in the guarded import contract.
+An agent can be [resolved later](cli-design.md#member-attribution-and-corrections).
+The original adapter still owns the native key and all late results.
+A changed task assignment does not authorize a second import.
+
 The separate [evidence reader](cli-design.md#independent-request-evidence)
 accepts an authorized projection from an independent inventory or a
 matched OpenAI response. It can also record [tool attempts and retry edges](cli-design.md#request-outcomes-and-retries)

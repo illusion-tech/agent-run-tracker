@@ -337,6 +337,11 @@ impl TelemetryDb {
         report_mode: bool,
     ) -> Result<Vec<Measurement>, String> {
         let mut reports = self.resumed_outputs(run_id)?;
+        let agents = if report_mode {
+            self.member_agents(run_id)?
+        } else {
+            HashMap::new()
+        };
         let mut observations = if report_mode {
             self.observations_by_request(run_id)?
         } else {
@@ -564,6 +569,13 @@ impl TelemetryDb {
                     && kind == RecordKind::Request
                     && metric_mode == "delta"
                     && !missing_baseline;
+                let actor = match agents.get(&request_id) {
+                    Some(resolved) => resolved.clone(),
+                    None => row
+                        .get::<_, Option<String>>(33)?
+                        .filter(|s| s != "unassigned")
+                        .map(|s| format!("{run_id}:{s}")),
+                };
                 Ok(Measurement {
                     request_id,
                     runtime_id: if metered {
@@ -571,7 +583,7 @@ impl TelemetryDb {
                     } else {
                         row.get(32)?
                     },
-                    agent_ref: row.get(33)?,
+                    agent_ref: actor,
                     hosted_models,
                     splittable: request_delta && scope == "run_self",
                     model,

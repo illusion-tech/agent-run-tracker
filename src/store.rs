@@ -38,6 +38,7 @@ mod details;
 pub mod evidence;
 pub mod links;
 mod measurements;
+pub mod members;
 mod meter;
 pub mod outcomes;
 mod rewrites;
@@ -151,6 +152,7 @@ pub struct PrReworkSummary {
 /// 按 Task 汇总的可信统计视图。
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct TaskSummary {
+    pub member_work: members::Report,
     pub outcomes: outcomes::Report,
     #[serde(skip_serializing_if = "evidence::ModelEvidence::is_empty")]
     pub model_evidence: evidence::ModelEvidence,
@@ -244,6 +246,7 @@ pub struct GlobalSummary {
 /// 缺口与未解析提交诊断视图（`art report doctor`）。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct DoctorReport {
+    pub member_gaps: members::Gaps,
     #[serde(skip_serializing_if = "evidence::ModelEvidence::is_empty")]
     pub model_evidence: evidence::ModelEvidence,
     pub request_coverage: crate::request_coverage::RequestCounts,
@@ -389,7 +392,7 @@ pub struct TelemetryDb {
 }
 
 /// SQLite cache layout version, tied to the run event schema.
-const CACHE_SCHEMA_VERSION: u32 = 33;
+const CACHE_SCHEMA_VERSION: u32 = 34;
 
 /// The fewest hexadecimal digits by which the cache resolves an abbreviated
 /// commit link: Git's shortest default abbreviation.
@@ -417,6 +420,8 @@ const DERIVED_TABLES: &[&str] = &[
     "codex_meter_facts",
     "codex_meter_rows",
     "execution_observations",
+    "member_scopes",
+    "member_tasks",
     "hosted_members",
     "ingested_events",
     "projection_state",
@@ -581,6 +586,12 @@ impl TelemetryDb {
                 "
                 CREATE TABLE IF NOT EXISTS ingested_events (
                     ingest_event_id TEXT PRIMARY KEY
+                );
+                CREATE TABLE IF NOT EXISTS member_scopes (
+                    owner TEXT PRIMARY KEY, changed INTEGER NOT NULL, projection TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS member_tasks (
+                    task_id TEXT NOT NULL, owner TEXT NOT NULL, PRIMARY KEY(task_id,owner)
                 );
                 CREATE TABLE IF NOT EXISTS hosted_members (
                     entity TEXT PRIMARY KEY,
@@ -1651,6 +1662,7 @@ impl TelemetryDb {
 
     fn ingest_batch(&mut self, events: &[EventEnvelope]) -> Result<usize, String> {
         let mut inserted = 0usize;
+        let mut scopes = BTreeMap::new();
         // Only the calls this batch touched need refinement. Scanning every
         // Copilot request on every batch is what made a rebuild quadratic.
         let mut affected = BTreeSet::new();
@@ -1689,8 +1701,19 @@ impl TelemetryDb {
                 _ => {}
             }
             self.apply_event(event)?;
+            if !scopes.contains_key(&event.run_id) {
+                scopes.insert(event.run_id.clone(), self.member_scope(&event.run_id)?);
+            }
+            scopes
+                .get_mut(&event.run_id)
+                .expect("loaded scope")
+                .observe(event)?;
+        }
+        for (owner, scope) in scopes {
+            self.save_scope(&owner, &scope)?;
         }
         if !self.defer_recompute {
+            self.check_member_graph()?;
             self.recompute_dirty_streams()?;
             if events.iter().any(|e| crate::codex_meter::fact(e).is_some()) {
                 self.recompute_meters(None)?;
@@ -1799,6 +1822,9 @@ impl TelemetryDb {
                     )
                     .map_err(|e| e.to_string())?;
             }
+            EventPayload::ExecutionEvidence {
+                fact: crate::schema::ExecutionFact::MemberChange(_),
+            } => {}
             EventPayload::ExecutionEvidence { fact } => {
                 self.conn.execute(
                     "INSERT INTO execution_observations (owner, inventory, fact) VALUES (?1, ?2, ?3)",
@@ -3104,6 +3130,8 @@ impl TelemetryDb {
     fn load_run_files(
         &mut self,
         files: &[PathBuf],
+        dataset: &str,
+        datasets: Option<&crate::work_item::Datasets>,
         inspect: &mut impl FnMut(&EventEnvelope, bool),
     ) -> Result<usize, String> {
         let mut total = 0;
@@ -3144,6 +3172,7 @@ impl TelemetryDb {
             if events.iter().any(|e| {
                 crate::observations::host_fact(e).is_some()
                     || crate::outcomes::fact(e).is_some()
+                    || crate::attribution::change(e).is_some()
                     || crate::codex_meter::fact(e).is_some()
                     || matches!(&e.payload, EventPayload::RunStarted { harness_id, .. }
                         if harness_id == crate::identity::T3_DESKTOP)
@@ -3158,6 +3187,13 @@ impl TelemetryDb {
                 if let Some((line, violation)) = checker.finish().first() {
                     return Err(format!("{}:{line}: {violation}", file.display()));
                 }
+            }
+            for change in events.iter().filter_map(crate::attribution::change) {
+                let expected = file.file_stem().and_then(|s| s.to_str());
+                if events.iter().any(|e| Some(e.run_id.as_str()) != expected) {
+                    return Err("run_id_mismatch".into());
+                }
+                change.check_dataset(dataset, datasets)?;
             }
             total += self.ingest_events(&events)?;
         }
@@ -3291,9 +3327,12 @@ impl TelemetryDb {
         // Project each Run file as it is read. Only counter readings wait for
         // the end, so memory does not grow with the data repository.
         self.defer_recompute = true;
-        let loaded = self.load_run_files(&sources.runs, &mut inspect);
+        let datasets = crate::layout::data_root_of(repos)
+            .and_then(|root| crate::work_item::Datasets::load(root).ok().flatten());
+        let loaded = self.load_run_files(&sources.runs, &key, datasets.as_ref(), &mut inspect);
         self.defer_recompute = false;
         let total = loaded?;
+        self.check_member_graph()?;
         // A counter can continue in a Run of another business repository.
         // Only streams that this repository reports are read there. Every
         // readable reading is used; an unreadable part leaves the shares of
@@ -3704,8 +3743,18 @@ impl TelemetryDb {
         let mut unpriced_missing_rates = BTreeSet::new();
         let mut unpriced_incomplete_usage_requests = 0_u64;
         let mut model_evidence = evidence::ModelEvidence::default();
+        let mut member_gaps = members::Gaps::default();
         for run_id in diag_run_ids {
+            let scope = self.member_scope(&run_id)?;
+            member_gaps.observe(&run_id, &scope);
             for record in self.measurements(&run_id)? {
+                if !record
+                    .request_id
+                    .split_once(':')
+                    .is_some_and(|(_, k)| scope.seeds.contains_key(k))
+                {
+                    member_gaps.unmeasured_records += 1;
+                }
                 model_evidence.observe(&record);
                 if let Some(model) = record
                     .hosted_models
@@ -3747,6 +3796,7 @@ impl TelemetryDb {
             .map(|pl| pl.pricelist_version().to_owned());
 
         Ok(DoctorReport {
+            member_gaps,
             model_evidence,
             request_coverage: self.repository_requests()?,
             completeness_gaps,
@@ -3813,6 +3863,36 @@ impl TelemetryDb {
 
     /// 按 Task 汇总质量/投入/耗时与覆盖率（严格执行父子作用域互斥与 null 语义保留）。
     pub fn task_summary(&self, task_id: &str) -> Result<TaskSummary, String> {
+        self.task_member_summary(task_id, &[task_id.to_owned()], false)
+    }
+
+    /// Keep the original task report and its optional member union on
+    /// the same SQLite snapshot, including when a cache is shared.
+    pub fn task_member_summary(
+        &self,
+        task_id: &str,
+        items: &[String],
+        details: bool,
+    ) -> Result<TaskSummary, String> {
+        let tx = self
+            .conn
+            .is_autocommit()
+            .then(|| self.conn.unchecked_transaction())
+            .transpose()
+            .map_err(|e| e.to_string())?;
+        let summary = self.read_task_summary(task_id, items, details)?;
+        if let Some(tx) = tx {
+            tx.commit().map_err(|e| e.to_string())?;
+        }
+        Ok(summary)
+    }
+
+    fn read_task_summary(
+        &self,
+        task_id: &str,
+        items: &[String],
+        details: bool,
+    ) -> Result<TaskSummary, String> {
         let runs = self.run_rows(Some(task_id), None, RunFilter::default())?;
         let mut effort_distribution: BTreeMap<String, usize> = BTreeMap::new();
         let mut unregistered_models: BTreeSet<String> = BTreeSet::new();
@@ -4013,6 +4093,7 @@ impl TelemetryDb {
         tool_logical_calls += outcomes.tools.logical_calls;
         tool_total_attempts += outcomes.tools.attempts as u64;
         Ok(TaskSummary {
+            member_work: self.member_work(items, details, RunFilter::default())?,
             outcomes,
             task_id: task_id.to_string(),
             pr_rework: self.pr_rework_summary(Some(task_id))?,

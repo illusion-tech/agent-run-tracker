@@ -64,7 +64,7 @@ use agent_run_tracker::pending_state;
 use agent_run_tracker::pin::{self, PinCheck};
 use agent_run_tracker::publish::{
     FileStatus, GhCli, MergeMethod, PinWatch, PublishError, Report as PublishReport,
-    Request as PublishRequest, Unit, Via, publish_watched,
+    Request as PublishRequest, Unit, Via, publish_scoped,
 };
 use agent_run_tracker::redaction::check_public_redaction;
 use agent_run_tracker::rules::harness_violation;
@@ -263,6 +263,8 @@ enum Commands {
     },
 
     Publish {
+        #[arg(long, value_name = "SELECTION", conflicts_with = "dry_run")]
+        expect_scope: Option<String>,
         #[arg(
             long,
             value_name = "TASK_ID",
@@ -943,6 +945,10 @@ enum ReportCommand {
     Task {
         task_id: String,
         #[arg(long)]
+        members: bool,
+        #[arg(long, value_name = "TASK_ID")]
+        include_task: Vec<String>,
+        #[arg(long)]
         db: Option<PathBuf>,
     },
 
@@ -1504,6 +1510,7 @@ fn execute(cli: Cli, lang: Lang) -> Result<(), CliError> {
         }
 
         Commands::Publish {
+            expect_scope,
             task,
             run,
             via,
@@ -1560,7 +1567,8 @@ fn execute(cli: Cli, lang: Lang) -> Result<(), CliError> {
                 local: &local,
                 notify: &notify,
             };
-            let report = publish_watched(&request, &mut GhCli, Some(watch))?;
+            let report =
+                publish_scoped(&request, &mut GhCli, Some(watch), expect_scope.as_deref())?;
             if opts.json {
                 let mut value = serde_json::to_value(&report)
                     .map_err(|err| format!("序列化发布结果失败: {err}"))?;
@@ -5577,10 +5585,25 @@ fn handle_report(
                 .map_err(CliError::Links)?;
             output.print(&result, report::Text::links)
         }
-        ReportCommand::Task { task_id, db } => {
-            parse_work_item(&task_id).map_err(CliError::Validation)?;
+        ReportCommand::Task {
+            task_id,
+            db,
+            members,
+            mut include_task,
+        } => {
+            let primary = parse_work_item(&task_id).map_err(CliError::Validation)?;
+            for extra in &include_task {
+                if parse_work_item(extra)
+                    .map_err(CliError::Validation)?
+                    .repository
+                    != primary.repository
+                {
+                    return Err(CliError::Validation("member_work_item_elsewhere".into()));
+                }
+            }
             let (store, _) = load_db_for_query(&data_repo, &repo, db.as_deref(), cfg)?;
-            let summary = store.task_summary(&task_id)?;
+            include_task.push(task_id.clone());
+            let summary = store.task_member_summary(&task_id, &include_task, members)?;
             output.print(&summary, report::Text::task)
         }
 
@@ -5668,6 +5691,31 @@ fn print_pin_notice(check: &PinCheck, lang: Lang) {
 }
 
 fn render_publish(report: &PublishReport, lang: Lang) {
+    if let Some(scope) = &report.member_scope {
+        lang.field(
+            "member-tasks",
+            18,
+            scope
+                .affected_tasks
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        if !scope.required_runs.is_empty() {
+            lang.field(
+                "member-dependencies",
+                18,
+                scope
+                    .required_runs
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
+        }
+        lang.field("selection", 18, &scope.selection);
+    }
     let unit = report
         .task
         .as_deref()

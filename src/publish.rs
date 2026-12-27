@@ -18,6 +18,9 @@
 //! only auto-merge and the merge queue need GraphQL, which GitHub alone
 //! offers them through.
 
+mod members;
+pub use members::MemberScope;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
@@ -214,6 +217,8 @@ pub struct PullRequestReport {
 /// What a publication did, or would do in a dry run.
 #[derive(Clone, Debug, Serialize)]
 pub struct Report {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub member_scope: Option<MemberScope>,
     pub dataset: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task: Option<String>,
@@ -325,6 +330,17 @@ pub fn publish_watched(
     request: &Request<'_>,
     forge: &mut dyn Forge,
     watch: Option<PinWatch<'_>>,
+) -> Result<Report, PublishError> {
+    publish_scoped(request, forge, watch, None)
+}
+
+/// Confirm the whole-file member scope returned by a dry run. The base,
+/// publication unit and exact file bytes must still match the preview.
+pub fn publish_scoped(
+    request: &Request<'_>,
+    forge: &mut dyn Forge,
+    watch: Option<PinWatch<'_>>,
+    expect_scope: Option<&str>,
 ) -> Result<Report, PublishError> {
     let runtime = WriteError::Runtime;
     if request.auto_merge && request.via != Via::Pr {
@@ -453,7 +469,24 @@ pub fn publish_watched(
         Unit::Task(task) => (Some(task.clone()), None),
         Unit::Run(run) => (None, Some(run.clone())),
     };
+    let member_scope = members::review(
+        request,
+        &repo,
+        &base,
+        (&remote_url, &base_branch),
+        &selected,
+    )?;
+    if !request.dry_run
+        && files.iter().any(|f| f.status != FileStatus::Unchanged)
+        && member_scope.as_ref().map(|s| s.selection.as_str()) != expect_scope
+    {
+        return Err(WriteError::Validation(
+            "member_scope_changed: --dry-run / --expect-scope".into(),
+        )
+        .into());
+    }
     let mut report = Report {
+        member_scope,
         dataset: request.dataset.to_owned(),
         task,
         run,
@@ -888,7 +921,7 @@ fn select(
             continue;
         }
         let bytes = read(path)?;
-        let (ended, links) = run_state(&bytes);
+        let (ended, links, _) = run_state(&bytes);
         if let Unit::Task(task) = unit
             && !links.contains(task)
         {
@@ -964,7 +997,8 @@ fn select(
 }
 
 /// Whether the Run file ended, and the work items it links.
-fn run_state(bytes: &[u8]) -> (bool, Vec<String>) {
+fn run_state(bytes: &[u8]) -> (bool, Vec<String>, bool) {
+    let mut changed = false;
     let mut ended = false;
     let mut links = Vec::new();
     for line in bytes.split(|byte| *byte == b'\n') {
@@ -973,6 +1007,14 @@ fn run_state(bytes: &[u8]) -> (bool, Vec<String>) {
         };
         match value.get("event_type").and_then(Value::as_str) {
             Some("run_ended") => ended = true,
+            Some("execution_evidence") if value["fact"]["kind"] == "member_change" => {
+                changed = true;
+                if let Ok(event) = serde_json::from_value::<crate::schema::EventEnvelope>(value)
+                    && let Some(c) = crate::attribution::change(&event)
+                {
+                    links.extend(c.tasks().cloned());
+                }
+            }
             Some("task_linked") => {
                 if let Some(task) = value.get("task_id").and_then(Value::as_str) {
                     links.push(task.to_owned());
@@ -981,7 +1023,7 @@ fn run_state(bytes: &[u8]) -> (bool, Vec<String>) {
             _ => {}
         }
     }
-    (ended, links)
+    (ended, links, changed)
 }
 
 fn real_path(path: &Path) -> Result<PathBuf, WriteError> {

@@ -117,6 +117,29 @@ For an authorized write repeat the command with the exact
 needs a fresh preview. Validate and re-read the reports. Do not publish
 the file or the selection token.
 
+## Fixed members
+
+Use `report task TASK_ID --members --json` to inspect the storage Run,
+original key, executor, observed phase and task assignment. Add
+`--include-task OTHER_ID` to deduplicate a union. Report pooled work
+separately for individual items. A shared member is already included in
+each recipient. Never split a counter by the number of tasks.
+
+With independent evidence use `ingest evidence` on the storing Run.
+Keep the private v1 observation of source `member_change` outside the
+data repository. Copy the exact `record_id` and the current cursor of
+each affected axis into each edit. Check the new assignments, delegation
+endpoints, cost and links in the preview. Use `--expect-selection` only
+for that exact input. Stop on conflicting successors. Recheck the original
+evidence before considering a replacement. Never reopen the Run, copy
+requests or edit a published file in place.
+
+Before publishing, review the full file list, affected tasks and dependent
+Runs in `publish --dry-run`. Obtain permission for everything included.
+Confirm the approved `member_scope.selection` with `--expect-scope`.
+If a dependency is absent, report it and keep the changes local until
+the dependency is available.
+
 ## Inspect before writing
 
 1. Get permission to read the selected session and file. Verify the starting

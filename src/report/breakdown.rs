@@ -58,6 +58,7 @@ impl Text {
                 ),
             );
         }
+        self.member_work(&b.member_work);
         self.timeline(&b.timing, b.runs);
         self.hosted_evidence(&b.request_coverage, &b.model_evidence);
         for name in ["role", "harness", "model", "status", "runtime", "agent"] {

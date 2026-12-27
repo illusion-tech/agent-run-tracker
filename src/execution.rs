@@ -74,7 +74,11 @@ impl HostedMember {
         }) {
             return false;
         }
-        let actor = if self.agent_ref == "root" {
+        let actor = if self.agent_ref == "unassigned" {
+            self.delegation.is_none()
+                && self.native_parent.is_none()
+                && self.host_thread != self.root_thread
+        } else if self.agent_ref == "root" {
             self.delegation.is_none()
                 && self.native_parent.is_none()
                 && self.host_thread == self.root_thread
@@ -248,7 +252,13 @@ pub(crate) fn check_run(
             return Err("invalid_hosted_member");
         }
         let anchor = target.source_anchor().ok_or("missing_hosted_anchor")?;
-        let agent = m.agent_ref.as_str();
+        // Unknown actors have no shared identity. Keep each disjoint
+        // thread separate until a verified delegation resolves it.
+        let agent = if m.agent_ref == "unassigned" {
+            m.host_thread.as_str()
+        } else {
+            m.agent_ref.as_str()
+        };
         if m.native_parent.is_some() {
             let expected = (&m.instance, &m.session);
             if native_root.replace(expected).is_some_and(|r| r != expected) {

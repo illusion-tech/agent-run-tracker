@@ -28,6 +28,9 @@ impl Text {
                 ),
             );
         }
+        if !report.member_work.no_members() {
+            self.member_work(&report.member_work);
+        }
         for detail in &report.runs {
             self.detail(detail);
         }

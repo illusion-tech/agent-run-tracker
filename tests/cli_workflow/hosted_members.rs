@@ -1,0 +1,857 @@
+//! Synthetic parent and delegate records. No transcript or network access.
+use super::super::{
+    AG, CHILD, CX, MONTH, ROOT, T3, Workspace, command, reject, started, success, work_item,
+};
+use super::{close, evidence, ingest, rebuild};
+use serde_json::{Value, json};
+use std::fs;
+
+fn report(w: &Workspace, task: &str) -> Value {
+    success(command(
+        w,
+        &["report", "task", &work_item(task), "--members"],
+    ))
+}
+
+fn rows(w: &Workspace) -> Vec<Value> {
+    report(w, "one")["member_work"]["members"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+fn edit(row: &Value, axis: &str, after: Value) -> Value {
+    json!({"record_id":row["record_id"],"before":row[axis],"after":after})
+}
+
+fn work(list: &[&str], shared: bool) -> Value {
+    let tasks: Vec<_> = list.iter().map(|t| work_item(t)).collect();
+    json!({"axis":"tasks","tasks":tasks,"shared":shared})
+}
+
+fn change(id: &str, reason: &str, edits: Vec<Value>) -> Value {
+    json!({"source":"member_change","dataset":"demo","reason":reason,
+        "evidence_id":format!("private-proof-{id}"),"edits":edits})
+}
+
+fn write(w: &Workspace, owner: &str, fact: &Value) -> Value {
+    let file = w.runs().join(format!("{owner}.jsonl"));
+    let original = fs::read(&file).unwrap();
+    let dry = success(evidence(w, owner, fact, None));
+    let digest = dry["selection"].as_str().unwrap();
+    assert_eq!(original, fs::read(&file).unwrap());
+    let result = success(evidence(w, owner, fact, Some(digest)));
+    assert_eq!(result["events_written"], 1);
+    assert_eq!(result["projected_run"], dry["projected_run"]);
+    let bytes = fs::read(&file).unwrap();
+    assert!(bytes.starts_with(&original));
+    let published = std::str::from_utf8(&bytes).unwrap();
+    assert!(!published.contains("private-") && !published.contains("sel_"));
+    let replay = success(evidence(w, owner, fact, Some(digest)));
+    assert_eq!(replay["events_written"], 0);
+    assert_eq!(replay["events_skipped_duplicate"], 1);
+    assert_eq!(bytes, fs::read(file).unwrap());
+    dry
+}
+
+fn register(w: &Workspace, parent: &str) -> String {
+    let started = success(w.run(
+        &w.tree,
+        &[
+            "start",
+            "--harness",
+            T3,
+            "--runtime",
+            AG,
+            "--parent",
+            parent,
+            "--role",
+            "review",
+            "--year-month",
+            MONTH,
+            "--task",
+            &work_item("one"),
+        ],
+    ));
+    close(w);
+    started["run_id"].as_str().unwrap().to_owned()
+}
+
+fn transfer(row: &Value, child: &str, basis: &str) -> Value {
+    let mut fact = change(
+        basis,
+        "correct",
+        vec![edit(
+            row,
+            "agent",
+            json!({"axis":"agent","agent":format!("{child}:root")}),
+        )],
+    );
+    fact["delegation"] = json!({"target_run":child,"parent_thread_id":ROOT,"child_thread_id":CHILD,
+        "delegation_id":"private-delegation","first":3,"last":3});
+    fact
+}
+
+#[test]
+fn a22_closed_run_corrects_only_one_member_and_preserves_old_links() {
+    let (w, p) = started("post-end");
+    ingest(&w, &p, CX);
+    ingest(&w, &p, AG);
+    close(&w);
+    let row = rows(&w).into_iter().find(|r| r["runtime"] == CX).unwrap();
+    let y = work(&["two"], false);
+    let update = edit(&row, "tasks", y);
+    reject(evidence(
+        &w,
+        &p,
+        &change("bad", "bind", vec![update.clone()]),
+        None,
+    ));
+    let correction = change("y", "correct", vec![update]);
+    let receipt = write(&w, &p, &correction);
+    assert_eq!(
+        receipt["projected_run"]["publication"]["affected_tasks"],
+        json!([work_item("one"), work_item("two")])
+    );
+    rebuild(&w);
+    let x = report(&w, "one");
+    let y = report(&w, "two");
+    assert_eq!(x["total_tokens"], 1000);
+    assert_eq!(x["member_work"]["assigned"]["tokens"], 600);
+    assert_eq!(y["total_runs"], 0);
+    assert_eq!(y["member_work"]["assigned"]["tokens"], 400);
+    let target = &y["member_work"]["members"][0];
+    assert_eq!(target["record_id"], row["record_id"]);
+    let undo = change(
+        "undo",
+        "withdraw",
+        vec![edit(target, "tasks", work(&[], false))],
+    );
+    write(&w, &p, &undo);
+    rebuild(&w);
+    for t in ["one", "two"] {
+        assert_eq!(report(&w, t)["member_work"]["unassigned"]["tokens"], 400);
+    }
+    let old = success(evidence(&w, &p, &correction, receipt["selection"].as_str()));
+    assert_eq!(old["events_written"], 0);
+    assert_eq!(report(&w, "two")["member_work"]["assigned"]["tokens"], 0);
+}
+
+#[test]
+fn a14_shared_and_group_only_members_have_distinct_union_rules() {
+    let (w, p) = started("fixed-members");
+    fs::write(
+        w.tree.join("ag.jsonl"),
+        super::super::ANTI.replace("500", "300"),
+    )
+    .unwrap();
+    ingest(&w, &p, CX);
+    ingest(&w, &p, AG);
+    let row = rows(&w).into_iter().find(|r| r["runtime"] == AG).unwrap();
+    write(
+        &w,
+        &p,
+        &change(
+            "fixed",
+            "bind",
+            vec![edit(&row, "tasks", work(&["one"], false))],
+        ),
+    );
+    success(w.run(
+        &w.tree,
+        &[
+            "link-task",
+            "--task",
+            &work_item("two"),
+            "--run",
+            &p,
+            "--year-month",
+            MONTH,
+        ],
+    ));
+    assert_eq!(report(&w, "two")["member_work"]["assigned"]["tokens"], 0);
+    let parent = rows(&w).into_iter().find(|r| r["runtime"] == CX).unwrap();
+    write(
+        &w,
+        &p,
+        &change(
+            "share",
+            "bind",
+            vec![edit(&parent, "tasks", work(&["one", "two"], true))],
+        ),
+    );
+    close(&w);
+    let union = || {
+        success(command(
+            &w,
+            &[
+                "report",
+                "task",
+                &work_item("one"),
+                "--include-task",
+                &work_item("two"),
+            ],
+        ))
+    };
+    for (task, amount) in [("one", 800), ("two", 400)] {
+        let obj = report(&w, task);
+        assert_eq!(obj["member_work"]["assigned"]["tokens"], amount);
+        assert_eq!(obj["member_work"]["shared"]["tokens"], 400);
+        assert_eq!(obj["total_tokens"], 800);
+    }
+    assert_eq!(union()["member_work"]["assigned"]["tokens"], 800);
+    let child = rows(&w).into_iter().find(|r| r["runtime"] == AG).unwrap();
+    write(
+        &w,
+        &p,
+        &change(
+            "pool",
+            "correct",
+            vec![edit(&child, "tasks", work(&["one", "two"], false))],
+        ),
+    );
+    rebuild(&w);
+    for t in ["one", "two"] {
+        let summary = report(&w, t);
+        assert_eq!(summary["member_work"]["assigned"]["tokens"], 400);
+        assert_eq!(summary["member_work"]["pooled"]["tokens"], 400);
+    }
+    assert_eq!(union()["member_work"]["assigned"]["tokens"], 800);
+}
+
+#[test]
+fn a10_a15_a18_delegation_revision_does_not_move_the_charge_or_role() {
+    let (w, p) = started("custody");
+    ingest(&w, &p, CX);
+    ingest(&w, &p, AG);
+    close(&w);
+    let c1 = register(&w, &p);
+    let c2 = register(&w, &p);
+    let child = || rows(&w).into_iter().find(|r| r["runtime"] == AG).unwrap();
+    let id = child()["record_id"].clone();
+    let mut first = transfer(&child(), &c1, "wrong");
+    first["edits"].as_array_mut().unwrap().push(edit(
+        &child(),
+        "phase",
+        json!({"axis":"phase","phase":"review"}),
+    ));
+    write(&w, &p, &first);
+    let check = |agent: &str| {
+        let r = report(&w, "one");
+        let m = &r["member_work"];
+        assert_eq!(r["total_tokens"], 1000);
+        assert_eq!(m["by_agent"][agent]["tokens"], 600, "{r}");
+        assert_eq!(m["by_phase"]["review"]["tokens"], 600);
+        assert_eq!(m["by_runtime"][CX]["tokens"], 400);
+        assert_eq!(m["by_runtime"][AG]["tokens"], 600);
+        assert_eq!(child()["record_id"], id);
+    };
+    check(&format!("{c1}:root"));
+    let revoke = change(
+        "revoke",
+        "withdraw",
+        vec![edit(
+            &child(),
+            "agent",
+            json!({"axis":"agent","agent":null}),
+        )],
+    );
+    write(&w, &p, &revoke);
+    check("unknown");
+    write(&w, &p, &transfer(&child(), &c2, "independent"));
+    rebuild(&w);
+    check(&format!("{c2}:root"));
+    assert_eq!(child()["declared_role"], "review");
+    assert_eq!(child()["storing_run"], p);
+    assert_eq!(
+        report(&w, "one")["member_work"]["by_agent"]
+            .as_object()
+            .unwrap()
+            .len(),
+        2
+    );
+    let phase = change(
+        "revoke-phase",
+        "withdraw",
+        vec![edit(
+            &child(),
+            "phase",
+            json!({"axis":"phase","phase":null}),
+        )],
+    );
+    write(&w, &p, &phase);
+    assert_eq!(child()["agent"]["value"]["agent"], format!("{c2}:root"));
+    assert_eq!(
+        report(&w, "one")["member_work"]["by_phase"]["unknown"]["tokens"],
+        1000
+    );
+}
+
+// All Git refs in these tests belong to an isolated, disposable local directory.
+fn baseline(w: &Workspace) -> std::path::PathBuf {
+    use crate::run_git;
+    let remote = w.root.join("baseline.git");
+    run_git(
+        &w.root,
+        &[
+            "init",
+            "--quiet",
+            "--bare",
+            "-b",
+            "main",
+            remote.to_str().unwrap(),
+        ],
+    );
+    run_git(&w.data, &["init", "--quiet", "-b", "main"]);
+    for (key, v) in [
+        ("user.name", "Fixture"),
+        ("user.email", "tester@example.com"),
+        ("commit.gpgsign", "false"),
+    ] {
+        run_git(&w.data, &["config", key, v]);
+    }
+    run_git(&w.data, &["add", "data/v1/datasets.json"]);
+    run_git(&w.data, &["commit", "-qm", "declaration"]);
+    run_git(
+        &w.data,
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+    run_git(&w.data, &["push", "-q", "origin", "main"]);
+    remote
+}
+
+#[test]
+fn a22_publication_confirms_whole_files_from_both_ends_and_rejects_stale_approval() {
+    let (w, p) = started("member-publication");
+    let remote = baseline(&w);
+    let head = || crate::run_git(&remote, &["rev-parse", "main"]);
+    let original = head();
+    ingest(&w, &p, CX);
+    ingest(&w, &p, AG);
+    close(&w);
+    let row = rows(&w).into_iter().find(|v| v["runtime"] == CX).unwrap();
+    write(
+        &w,
+        &p,
+        &change(
+            "move",
+            "correct",
+            vec![edit(&row, "tasks", work(&["two"], false))],
+        ),
+    );
+    let publish = |task: &str, preview: bool, approved: Option<&str>| {
+        let t = work_item(task);
+        let mut args = vec!["publish", "--via", "push", "--task", &t];
+        if preview {
+            args.push("--dry-run");
+        }
+        if let Some(token) = approved {
+            args.extend(["--expect-scope", token]);
+        }
+        command(&w, &args)
+    };
+    let x = success(publish("one", true, None));
+    let y = success(publish("two", true, None));
+    assert_eq!(x["files"], y["files"]);
+    assert_eq!(y["files"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        y["member_scope"]["affected_tasks"],
+        json!([work_item("one"), work_item("two")])
+    );
+    reject(publish("two", false, None));
+    reject(publish(
+        "two",
+        false,
+        x["member_scope"]["selection"].as_str(),
+    ));
+    // A branch pointing at the same commit still needs its own review.
+    crate::run_git(&w.data, &["push", "-q", "origin", "main:other"]);
+    reject(command(
+        &w,
+        &[
+            "publish",
+            "--via",
+            "push",
+            "--task",
+            &work_item("two"),
+            "--base-branch",
+            "other",
+            "--expect-scope",
+            y["member_scope"]["selection"].as_str().unwrap(),
+        ],
+    ));
+    assert_eq!(crate::run_git(&remote, &["rev-parse", "other"]), original);
+    crate::run_git(
+        &w.data,
+        &[
+            "config",
+            "remote.origin.pushurl",
+            "another-local-repository",
+        ],
+    );
+    reject(publish("two", true, None));
+    crate::run_git(&w.data, &["config", "--unset", "remote.origin.pushurl"]);
+    let another = change(
+        "phase",
+        "bind",
+        vec![edit(
+            &row,
+            "phase",
+            json!({"axis":"phase","phase":"review"}),
+        )],
+    );
+    write(&w, &p, &another);
+    reject(publish(
+        "two",
+        false,
+        y["member_scope"]["selection"].as_str(),
+    ));
+    assert_eq!(head(), original);
+    let reviewed = success(publish("two", true, None));
+    let sent = success(publish(
+        "two",
+        false,
+        reviewed["member_scope"]["selection"].as_str(),
+    ));
+    assert_eq!(sent["published"], true);
+    assert_ne!(head(), original);
+    let moved = report(&w, "two")["member_work"]["members"][0].clone();
+    write(
+        &w,
+        &p,
+        &change(
+            "撤销",
+            "withdraw",
+            vec![edit(&moved, "tasks", work(&[], false))],
+        ),
+    );
+    let dry = success(publish("two", true, None));
+    assert_eq!(dry["files"][0]["status"], "appended");
+}
+
+#[test]
+fn a15_two_copies_cannot_choose_different_successors_even_after_a_cold_rebuild() {
+    let (w, p) = started("member-fork");
+    baseline(&w);
+    ingest(&w, &p, CX);
+    close(&w);
+    let row = &rows(&w)[0];
+    let first = change(
+        "first",
+        "correct",
+        vec![edit(row, "tasks", work(&["two"], false))],
+    );
+    let other = change(
+        "other",
+        "correct",
+        vec![edit(row, "tasks", work(&["three"], false))],
+    );
+    let file = w.runs().join(format!("{p}.jsonl"));
+    let base = fs::read_to_string(&file).unwrap();
+    let stale = success(evidence(&w, &p, &other, None));
+    write(&w, &p, &first);
+    let a = fs::read_to_string(&file).unwrap();
+    reject(evidence(&w, &p, &other, stale["selection"].as_str()));
+    assert_eq!(a, fs::read_to_string(&file).unwrap());
+    fs::write(&file, &base).unwrap();
+    write(&w, &p, &other);
+    let b = fs::read_to_string(&file).unwrap();
+    for (prefix, tail) in [(&a, &b), (&b, &a)] {
+        fs::write(
+            &file,
+            format!("{prefix}{}", tail.strip_prefix(&base).unwrap()),
+        )
+        .unwrap();
+        for args in [
+            vec!["validate"],
+            vec!["validate", "--base", "main"],
+            vec![
+                "publish",
+                "--task",
+                "gh:example/demo#2",
+                "--via",
+                "push",
+                "--dry-run",
+            ],
+        ] {
+            reject(command(&w, &args));
+        }
+        assert!(!command(&w, &["sync", "rebuild"]).status.success());
+    }
+}
+
+#[test]
+fn a15_batch_rejects_bad_digest_duplicates_unverified_members_and_wrong_repositories() {
+    let (w, p) = started("member-invalid");
+    ingest(&w, &p, CX);
+    ingest(&w, &p, AG);
+    close(&w);
+    let all = rows(&w);
+    let x = edit(&all[0], "tasks", work(&["two"], false));
+    let y = edit(&all[1], "tasks", work(&["three"], false));
+    let valid = change("all", "correct", vec![x.clone(), y]);
+    let file = w.runs().join(format!("{p}.jsonl"));
+    let base = fs::read(&file).unwrap();
+    let mut invalid = vec![];
+    for (path, bad) in [
+        ("/edits/1/before/digest", x["before"]["digest"].clone()),
+        ("/edits/1/record_id", x["record_id"].clone()),
+        ("/edits/1/after", work(&["gh:other/repo#2"], false)),
+        ("/edits/1/after", work(&["three", "three"], true)),
+        ("/edits/1/after", work(&["three"], true)),
+        ("/edits/1", x),
+        ("/dataset", json!("unrelated")),
+    ] {
+        let mut c = valid.clone();
+        *c.pointer_mut(path).unwrap() = bad;
+        invalid.push(c);
+    }
+    let mut raw = valid.clone();
+    raw["edits"][1]["after"]["text"] = json!("private-text");
+    invalid.push(raw);
+    for c in invalid {
+        reject(evidence(&w, &p, &c, None));
+        assert_eq!(fs::read(&file).unwrap(), base);
+    }
+    let preview = success(evidence(&w, &p, &valid, None));
+    let mut changed = valid.clone();
+    changed["evidence_id"] = json!("private-swapped");
+    reject(evidence(&w, &p, &changed, preview["selection"].as_str()));
+    assert_eq!(fs::read(&file).unwrap(), base);
+    write(&w, &p, &valid);
+    assert_eq!(report(&w, "one")["member_work"]["assigned"]["tokens"], 0);
+}
+
+#[test]
+fn a18_delegation_checks_direction_range_thread_and_publication_dependencies() {
+    let (w, p) = started("member-endpoint");
+    baseline(&w);
+    ingest(&w, &p, AG);
+    close(&w);
+    let child = register(&w, &p);
+    let wrong = register(&w, &child);
+    let row = &rows(&w)[0];
+    let good = transfer(row, &child, "valid");
+    for (field, bad) in [
+        ("parent_thread_id", json!(CHILD)),
+        ("child_thread_id", json!("private-other")),
+        ("delegation_id", json!("private-handoff")),
+        ("first", json!(4)),
+        ("last", json!(2)),
+    ] {
+        let mut c = good.clone();
+        c["delegation"][field] = bad;
+        reject(evidence(&w, &p, &c, None));
+    }
+    reject(evidence(&w, &p, &transfer(row, &wrong, "other"), None));
+    reject(evidence(&w, &p, &transfer(row, &p, "self"), None));
+    let mut absent = good.clone();
+    absent.as_object_mut().unwrap().remove("delegation");
+    reject(evidence(&w, &p, &absent, None));
+    write(&w, &p, &good);
+    let only_parent = ["publish", "--run", &p, "--via", "push", "--dry-run"];
+    let missing = command(&w, &only_parent);
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("missing_member_endpoint")
+            || String::from_utf8_lossy(&missing.stdout).contains("missing_member_endpoint"),
+        "{missing:?}"
+    );
+    reject(missing);
+    let all = success(command(
+        &w,
+        &[
+            "publish",
+            "--task",
+            &work_item("one"),
+            "--via",
+            "push",
+            "--dry-run",
+        ],
+    ));
+    assert_eq!(all["member_scope"]["required_runs"], json!([child]));
+    success(command(&w, &["publish", "--run", &child, "--via", "push"]));
+    success(command(&w, &only_parent));
+    let path = w.runs().join(format!("{child}.jsonl"));
+    let stored = fs::read_to_string(&path).unwrap();
+    fs::write(
+        &path,
+        stored.replace("\"role\":\"review\"", "\"role\":\"triage\""),
+    )
+    .unwrap();
+    reject(command(&w, &["validate"]));
+    assert!(!command(&w, &["sync", "rebuild"]).status.success());
+}
+
+#[test]
+fn simultaneous_successors_of_one_cursor_have_one_winner() {
+    let (w, p) = started("member-concurrency");
+    ingest(&w, &p, CX);
+    close(&w);
+    let row = &rows(&w)[0];
+    let candidates = ["two", "three"].map(|task| {
+        let input = change(
+            task,
+            "correct",
+            vec![edit(row, "tasks", work(&[task], false))],
+        );
+        let preview = success(evidence(&w, &p, &input, None));
+        let file = format!("{task}.json");
+        fs::copy(w.tree.join("proof.json"), w.tree.join(&file)).unwrap();
+        (file, preview["selection"].as_str().unwrap().to_owned())
+    });
+    let barrier = std::sync::Barrier::new(2);
+    let mut results = std::thread::scope(|s| {
+        let attempt = |i: usize| {
+            let (path, selection) = &candidates[i];
+            barrier.wait();
+            let out = command(
+                &w,
+                &[
+                    "ingest",
+                    "evidence",
+                    "--run",
+                    &p,
+                    "--year-month",
+                    MONTH,
+                    "--evidence-file",
+                    path,
+                    "--expect-selection",
+                    selection,
+                ],
+            );
+            out.status.code().unwrap()
+        };
+        let first = s.spawn(move || attempt(0));
+        [attempt(1), first.join().unwrap()]
+    });
+    results.sort();
+    assert_eq!(results, [0, 2]);
+    rebuild(&w);
+    let amounts = ["one", "two", "three"].map(|id| {
+        report(&w, id)["member_work"]["assigned"]["tokens"]
+            .as_u64()
+            .unwrap()
+    });
+    assert_eq!(amounts[0], 0);
+    assert_eq!(amounts.into_iter().sum::<u64>(), 400);
+}
+
+#[test]
+fn tool_member_assignment_survives_late_completion_without_moving_the_request() {
+    let (w, p) = started("member-tool");
+    ingest(&w, &p, CX);
+    close(&w);
+    let mut attempt = json!({"source":"codex_tool","instance_id":"private-openai",
+        "session_id":super::SESSION,"thread_id":super::SESSION,
+        "tool":{"call_id":"private-call","attempt_id":"private-attempt"}});
+    super::append(&w, &p, &attempt);
+    let tool = rows(&w).into_iter().find(|v| v["is_tool"] == true).unwrap();
+    write(
+        &w,
+        &p,
+        &change(
+            "tool",
+            "correct",
+            vec![edit(&tool, "tasks", work(&["two"], false))],
+        ),
+    );
+    attempt["tool"]["result"] = json!({"status":"success","started_at_ms":1,"ended_at_ms":11});
+    let dry = success(evidence(&w, &p, &attempt, None));
+    success(evidence(&w, &p, &attempt, dry["selection"].as_str()));
+    rebuild(&w);
+    let x = report(&w, "one");
+    let y = report(&w, "two");
+    assert_eq!(x["member_work"]["assigned"]["tokens"], 400);
+    assert_eq!(x["member_work"]["assigned"]["tool_attempts"], 0);
+    assert_eq!(y["member_work"]["assigned"]["tool_attempts"], 1);
+    assert_eq!(y["member_work"]["assigned"]["requests"], 0);
+    assert_eq!(y["member_work"]["assigned"]["tokens"], 0);
+    assert_eq!(x["outcomes"]["tools"]["results"]["succeeded"], 1);
+}
+
+fn ingest_child(w: &Workspace, run: &str, actor: &str, proof: Value) {
+    fs::write(w.tree.join("ag.json"), proof.to_string()).unwrap();
+    let args = [
+        "antigravity",
+        "--file",
+        "ag.jsonl",
+        "--evidence-file",
+        "ag.json",
+        "--from-step",
+        "3",
+        "--to-step",
+        "3",
+        "--agent-ref",
+        actor,
+        "--source-anchor",
+        "private-transcript",
+        "--run",
+        run,
+        "--year-month",
+        MONTH,
+        "--runtime",
+        AG,
+    ];
+    let dry = success(command(
+        w,
+        &[&["ingest", "inspect"][..], &args, &["--harness", T3]].concat(),
+    ));
+    success(command(
+        w,
+        &[
+            &["ingest"][..],
+            &args,
+            &["--expect-selection", dry["selection"].as_str().unwrap()],
+        ]
+        .concat(),
+    ));
+}
+
+#[test]
+fn a10_register_first_or_late_and_leave_unproven_agents_out_of_the_root() {
+    for mode in ["registered", "pending", "delegated"] {
+        let (w, p) = started(mode);
+        fs::write(
+            w.tree.join("ag.jsonl"),
+            super::super::ANTI.replace("500", "300"),
+        )
+        .unwrap();
+        ingest(&w, &p, CX);
+        close(&w);
+        let mut proof = super::super::ag(&p);
+        proof.as_object_mut().unwrap().remove("delegation");
+        let child = if mode == "registered" {
+            let c = register(&w, &p);
+            proof["run_id"] = json!(c);
+            proof["agent_ref"] = json!("root");
+            ingest_child(&w, &c, "root", proof);
+            c
+        } else {
+            if mode == "pending" {
+                proof["root_host_thread_id"] = json!(ROOT);
+                proof["agent_ref"] = json!("unassigned");
+                ingest_child(&w, &p, "unassigned", proof);
+                let before = report(&w, "one");
+                assert_eq!(before["member_work"]["by_agent"]["unknown"]["tokens"], 400);
+                assert_eq!(before["member_work"]["by_runtime"][AG]["tokens"], 400);
+                assert_eq!(
+                    before["member_work"]["by_agent"][format!("{p}:root")]["tokens"],
+                    400
+                );
+            } else {
+                ingest(&w, &p, AG);
+            }
+            let c = register(&w, &p);
+            let r = rows(&w).into_iter().find(|r| r["runtime"] == AG).unwrap();
+            write(&w, &p, &transfer(&r, &c, "delegate"));
+            c
+        };
+        rebuild(&w);
+        let m = report(&w, "one")["member_work"].clone();
+        assert_eq!(m["assigned"]["tokens"], 800);
+        for (actor, role) in [(&p, "implementation"), (&child, "review")] {
+            let name = format!("{actor}:root");
+            assert_eq!(m["by_agent"][&name]["tokens"], 400);
+            let row = m["members"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["agent"]["value"]["agent"] == name)
+                .unwrap();
+            assert_eq!(row["declared_role"], role);
+            assert!(row["phase"]["value"]["phase"].is_null());
+        }
+        let split = success(command(
+            &w,
+            &["report", "breakdown", &work_item("one"), "--by", "agent"],
+        ));
+        assert_eq!(split["member_work"], m);
+        assert!(
+            split["by"]["agent"]["groups"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|g| g["key"] == format!("{child}:root") && g["tokens"] == 400)
+        );
+    }
+}
+
+#[test]
+fn a10_reassignment_preserves_v1_request_bindings_and_frozen_group_totals() {
+    let (w, prior) = started("member-links");
+    close(&w);
+    let started = success(w.run(
+        &w.tree,
+        &[
+            "start",
+            "--harness",
+            T3,
+            "--runtime",
+            CX,
+            "--task",
+            &work_item("one"),
+            "--year-month",
+            MONTH,
+        ],
+    ));
+    let p = started["run_id"].as_str().unwrap();
+    fs::write(w.tree.join("ag.json"), super::super::ag(p).to_string()).unwrap();
+    fs::write(w.tree.join("cx.json"), super::super::cx(p).to_string()).unwrap();
+    ingest(&w, p, CX);
+    ingest(&w, p, AG);
+    close(&w);
+    let c = register(&w, p);
+    let task = work_item("one");
+    let links = || success(command(&w, &["report", "links", &task, "--run", p]));
+    let original = links();
+    let id = &original["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["tokens"] == 600)
+        .unwrap()["reference"];
+    let batch = json!({"schema_version":1,"repo":"demo","task_id":task,"links":[{
+        "id":"101","kind":"retry","run":p,"previous_run":prior,"source":{"kind":"local_record","id":"91"},
+        "scope":{"kind":"requests","refs":[id]}}]});
+    fs::write(w.tree.join("links.json"), batch.to_string()).unwrap();
+    success(command(&w, &["sync", "links", "--file", "links.json"]));
+    let frozen = links();
+    let child = rows(&w).into_iter().find(|r| r["runtime"] == AG).unwrap();
+    let preview = write(&w, p, &transfer(&child, &c, "link"));
+    let bindings = &preview["projected_run"]["unchanged_link_bindings"];
+    assert_eq!(bindings.as_array().unwrap().len(), 1);
+    assert_eq!(bindings[0]["binding"], frozen["links"][0]["binding"]);
+    assert_eq!(bindings[0]["id"], "101");
+    write(
+        &w,
+        p,
+        &change(
+            "reassign",
+            "correct",
+            vec![edit(&child, "tasks", work(&["two"], false))],
+        ),
+    );
+    rebuild(&w);
+    assert_eq!(links(), frozen);
+    super::compare(&w);
+    let compared = success(command(
+        &w,
+        &["report", "compare", "--cohort", "cohort.json"],
+    ));
+    assert_eq!(compared["all"]["member_work"]["assigned"]["tokens"], 400);
+    assert_eq!(
+        compared["groups"][0]["member_work"]["assigned"]["tokens"],
+        400
+    );
+    assert_eq!(compared["all"]["member_work"]["observed_request_count"], 1);
+    assert_eq!(compared["all"]["member_work"]["request_count_known"], false);
+    let filtered = success(command(
+        &w,
+        &["report", "runs", &work_item("two"), "--run", p],
+    ));
+    assert_eq!(filtered["matched_runs"], 0);
+    assert_eq!(
+        filtered["member_work"]["members"][0]["agent"]["value"]["agent"],
+        format!("{c}:root")
+    );
+}

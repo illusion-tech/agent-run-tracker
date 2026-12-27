@@ -245,6 +245,8 @@ pub struct RunFilter<'a> {
 /// The denominator belongs to the work item before applying the predicates.
 #[derive(Debug, PartialEq, Serialize)]
 pub struct RunDetails {
+    #[serde(skip_serializing_if = "super::members::Report::no_members")]
+    pub member_work: super::members::Report,
     pub task_id: String,
     pub total_runs: usize,
     pub matched_runs: usize,
@@ -341,9 +343,11 @@ impl TelemetryDb {
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
+        let member_work = self.member_work(&[task_id.to_owned()], true, filter)?;
         tx.commit()
             .map_err(|err| format!("结束 Run 查询失败: {err}"))?;
         Ok(RunDetails {
+            member_work,
             task_id: task_id.to_owned(),
             total_runs,
             matched_runs: runs.len(),

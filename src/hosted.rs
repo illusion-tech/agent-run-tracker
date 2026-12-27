@@ -73,6 +73,7 @@ struct Launch {
     instance_id: String,
     agent_ref: String,
     host_thread_id: String,
+    root_host_thread_id: Option<String>,
     delegation: Option<Delegation>,
     native_delegation: Option<NativeDelegation>,
     session_id: String,
@@ -164,6 +165,7 @@ impl Guard {
             || launch.harness_id != T3_DESKTOP
             || launch.runtime_id != runtime
             || launch.agent_ref != agent.unwrap_or("root")
+            || (launch.agent_ref == "unassigned") != launch.root_host_thread_id.is_some()
             || launch.from > launch.to
             || bounds != Some((launch.from, launch.to))
             || launch.requests.is_empty()
@@ -180,6 +182,12 @@ impl Guard {
         }
         match (&launch.delegation, &launch.native_delegation) {
             (None, None) if launch.agent_ref == "root" => (),
+            (None, None)
+                if launch.agent_ref == "unassigned"
+                    && launch
+                        .root_host_thread_id
+                        .as_deref()
+                        .is_some_and(|root| usable(root) && root != launch.host_thread_id) => {}
             (None, Some(d))
                 if launch.agent_ref != "root"
                     && launch.runtime_id == execution::CODEX
@@ -448,7 +456,11 @@ impl Guard {
             instance: observations::instance(&l.runtime_id, &l.instance_id),
             session,
             host_thread: host(&l.host_thread_id),
-            root_thread: host(d.map_or(&l.host_thread_id, |d| &d.parent_host_thread_id)),
+            root_thread: host(
+                l.root_host_thread_id
+                    .as_deref()
+                    .unwrap_or_else(|| d.map_or(&l.host_thread_id, |d| &d.parent_host_thread_id)),
+            ),
             delegation: d
                 .map(|d| PublicAnchor::derive("art-t3-delegation-v1", &d.delegation_id))
                 .or_else(|| {

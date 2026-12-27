@@ -75,6 +75,9 @@ impl Text {
             self.section("Evidence", self.lang.text("compare-evidence"));
         }
         for (id, r) in rows {
+            if r.warnings.contains("member_scope") {
+                self.member_work(&r.member_work);
+            }
             let pr = &r.pr_rework;
             let known = pr.zero_round_prs + pr.reworked_prs;
             let timed = if r.warnings.contains("acceptance_rule_mismatch") {

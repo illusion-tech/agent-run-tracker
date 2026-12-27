@@ -34,15 +34,24 @@ any other.
 Version 0.11.0 cannot validate T3 Code Desktop or read the new
 `execution_evidence` event. Upgrade readers and validators, then move the
 data repository pin before publishing either change. Rebuild the local
-projection for layout 33. Writers refresh the derived claim catalog at
+projection for layout 34. Writers refresh the derived claim catalog at
 version 13. Existing v3 events, their identities and v1 link
 bindings require no migration. A Run without an explicit root declaration
 keeps that field absent. Its models and file formats cannot establish the
 missing declaration.
 
+A v3 `member_change` preserves the original owner, event IDs and
+`task_linked` history. Readers without this fact need an upgrade before
+sharing data. Existing Run reports keep their whole-Run fields. Render
+`member_work` separately and omit the Run-detail extension when there
+are no members. A historical multi-item Run has no implicit split.
+Validation, rebuild and publication reject conflicting successors and
+missing delegated endpoints. For files with corrections use the
+[whole-file preview](cli-design.md#publication-art-publish) before pushing.
+
 Only a T3 Run accepts `hosted_member` facts. Each native request needs
 one matching fact in that Run. Importing an unbound file, reassigning
-an existing member, or admitting a second meter on a reserved Codex
+a native record to another owner, or admitting a second meter on a reserved Codex
 thread fails validation. Old records get no inferred agent or runtime.
 An explicit modern Codex `session_meta.session_id` enables separate
 session and thread checks. Legacy metadata with only `id` keeps its

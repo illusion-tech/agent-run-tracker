@@ -544,6 +544,8 @@ pub enum ExecutionFact {
     CodexMeter(Box<crate::codex_meter::Fact>),
     /// Independently observed state, tool attempt or retry edge.
     Outcome(Box<crate::outcomes::Fact>),
+    /// One atomic, append-only change to fixed members of this Run.
+    MemberChange(Box<crate::attribution::Change>),
 }
 
 impl ExecutionFact {
