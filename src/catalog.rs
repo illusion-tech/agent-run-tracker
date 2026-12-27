@@ -56,7 +56,7 @@ use crate::schema::EventEnvelope;
 /// a reader, so a rule change never leaves results of the old rule behind.
 /// `tests::what_a_line_is_indexed_as_belongs_to_the_catalog_version` fails
 /// when the derivation changes without a new version.
-const CATALOG_VERSION: u32 = 11;
+const CATALOG_VERSION: u32 = 12;
 const CATALOG_FILE: &str = "catalog.sqlite";
 /// The stream of files that hold a cumulative record of no known stream.
 const SUSPECT_STREAM: &str = "";
@@ -726,10 +726,10 @@ impl Indexed {
                 .extend(crate::identity::claims(&event).iter().map(Claim::key));
             // A record of a retired source is never read as usage, so its
             // anchor joins nothing.
-            if let Some((source, anchor)) = crate::execution::meter_anchors(&event)
-                && crate::identity::retired_source(&event.ingest_event_id).is_none()
-            {
-                out.anchors.insert((source.to_owned(), anchor.to_owned()));
+            if crate::identity::retired_source(&event.ingest_event_id).is_none() {
+                for (source, anchor) in crate::execution::meter_anchors(&event) {
+                    out.anchors.insert((source.to_owned(), anchor.to_owned()));
+                }
             }
             match crate::rules::counter_class(&event) {
                 CounterClass::NotCounter => {}
@@ -956,7 +956,7 @@ mod tests {
             .map(|(label, line)| (*label, indexed(line)))
             .collect();
         let expected: (u32, Vec<(&str, &str)>) = (
-            11,
+            12,
             vec![
                 (
                     "reading",

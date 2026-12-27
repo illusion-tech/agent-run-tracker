@@ -68,6 +68,7 @@ check-harness = 执行框架 { $id } 未登记，请用 art registry lookup --ha
 check-runtime = 执行引擎 { $id } 未登记，请用 art registry lookup --runtime <ID> 核对。
 host-selection-required = T3 导入需要有界选区和执行证据。请先使用 ingest inspect 预览。
 host-proof-invalid = 无法核实 Run、主体、启动或原生请求范围。请检查证据并重新预览。
+codex-meter-invalid = 无法核实 Codex 进程、主来源或计量范围。 (invalid_codex_meter)
 host-selection-stale = 选区或执行证据已改变。请重新预览相同范围后导入。
 host-read-failed = 无法读取指定的原生文件或本地执行证据。
 invalid-runtime-version = 引擎版本须为三段数字。未知时省略 --runtime-version。

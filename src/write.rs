@@ -441,16 +441,18 @@ impl<'r> RunTxn<'r> {
         for event in &to_write {
             // The records that share an anchor are of one source, in every
             // Run file of the data repository.
-            if identity::retired_source(&event.ingest_event_id).is_none()
-                && let Some((source, anchor)) = crate::execution::meter_anchors(event)
-                && let Some((held, owner)) = self
-                    .catalog
-                    .other_anchor_source(source, anchor, &open.path)
-                    .map_err(runtime)?
-            {
-                let mut violation = anchor_source_conflict(anchor, &held, source);
-                violation.message = format!("{}（{}）", violation.message, owner.display());
-                return Err(rejected(&[violation]));
+            if identity::retired_source(&event.ingest_event_id).is_none() {
+                for (source, anchor) in crate::execution::meter_anchors(event) {
+                    if let Some((held, owner)) = self
+                        .catalog
+                        .other_anchor_source(source, anchor, &open.path)
+                        .map_err(runtime)?
+                    {
+                        let mut violation = anchor_source_conflict(anchor, &held, source);
+                        violation.message = format!("{}（{}）", violation.message, owner.display());
+                        return Err(rejected(&[violation]));
+                    }
+                }
             }
             for claim in identity::claims(event) {
                 if let Some(owner) = self

@@ -27,6 +27,11 @@ create requests. The launch evidence file binds a selection and cannot
 serve as its own complete inventory. Antigravity planner labels remain
 native labels without a provider receipt contract.
 
+A direct Codex CLI Run can opt into [process metering](cli-design.md#verified-codex-process-metering)
+when the source advertises `process_meter`. A verified rollout can
+supply detail for the same process. This does not add a general Desktop
+reader to the CLI surface.
+
 ## Sources
 
 | Source | Adapter version | Reads | Command | Selects a Run by |

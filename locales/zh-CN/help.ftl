@@ -42,6 +42,7 @@ arg-ingest-claude-code-otel-until-ms = 可选：只导入 event.timestamp <= unt
 arg-ingest-claude-code-since-ms = 只导入起点 >= since_ms 的请求（Unix 毫秒，含边界）。压缩请求以 sent 为起点，普通请求取 api-request 时间或消息最早记录的时间。回复、工具及其结果随起点归属。
 arg-ingest-claude-code-source-anchor = 上游会话 ID。须与转录中的 sessionId 一致。只发布其摘要。
 arg-ingest-claude-code-until-ms = 可选：只导入起点 <= until_ms 的请求（Unix 毫秒，含边界）。
+arg-ingest-codex-primary-source = 已核实的 Codex 0.179.0 根线程主计量来源。可选 codex_desktop_jsonl 或 codex_cli_jsonl。
 arg-ingest-codex-execution-id = Codex CLI 执行实例标识。同一线程的每次 exec / exec resume 输出须各取一个稳定值。只发布其摘要。
 arg-ingest-codex-finalize = 仅用于已停止增长的 Desktop 日志。以未知状态记录未返回的工具。
 arg-ingest-codex-from-ordinal = Desktop 起始序号（含）。保留此前的上下文和累计基线。
@@ -56,6 +57,7 @@ arg-ingest-copilot-session-file = 持久化的 Copilot events.jsonl。
 arg-ingest-copilot-session-run = 持有用于 reconciliation 的 OTel primary 的 Run。
 arg-ingest-copilot-session-year-month = 目标年月分桶。
 arg-ingest-inspect-adapter = 与来源格式匹配的适配器。
+arg-ingest-inspect-primary-source = 已核实的 Codex 0.179.0 根线程主计量来源。可选 codex_desktop_jsonl 或 codex_cli_jsonl。
 arg-ingest-inspect-execution-id = Codex CLI 执行实例标识。
 arg-ingest-inspect-finalize = 仅当来源已停止增长时使用，与导入保持一致。Codex CLI 不支持此选项。
 arg-ingest-inspect-from-ordinal = Codex Desktop 起始序号（含）。

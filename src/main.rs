@@ -553,6 +553,8 @@ enum IngestCommand {
 
     /// 自动识别 Codex Desktop 原生 JSONL 与 CLI 事件流并幂等导入。
     Codex {
+        #[arg(long, requires = "evidence_file")]
+        primary_source: Option<String>,
         #[command(flatten)]
         host: hosted::Import,
         #[arg(long)]
@@ -767,6 +769,8 @@ enum IngestCommand {
         runtime: Option<String>,
         #[arg(long, requires = "evidence_file")]
         agent_ref: Option<String>,
+        #[arg(long, requires = "evidence_file")]
+        primary_source: Option<String>,
         #[arg(long, requires = "runtime", conflicts_with_all = ["located_stdin", "turns"])]
         evidence_file: Option<PathBuf>,
         #[arg(long, requires = "evidence_file")]
@@ -4576,6 +4580,7 @@ fn handle_ingest(
             capabilities::execute(&harness, runtime.as_deref(), cli)
         }
         IngestCommand::Codex {
+            primary_source,
             host,
             file,
             run,
@@ -4601,6 +4606,19 @@ fn handle_ingest(
                     ..Selection::default()
                 },
             };
+            if let Some(source) = primary_source {
+                if producer_id.is_some() {
+                    return Err(hosted::meter::invalid(cli));
+                }
+                let target = resolve_run_target(
+                    cwd,
+                    cfg,
+                    cli,
+                    Some(run.ok_or_else(|| hosted::meter::invalid(cli))?),
+                    year_month,
+                )?;
+                return host.meter(&log, &target, &source, cli);
+            }
             host.ingest(log, (run, year_month, producer_id), cwd, cfg, cli)
         }
 
@@ -4825,6 +4843,7 @@ fn handle_ingest(
             file,
             located,
             runtime,
+            primary_source,
             agent_ref,
             evidence_file,
             year_month,
@@ -4982,6 +5001,25 @@ fn handle_ingest(
                     finalize,
                 },
             };
+            if let Some(source) = primary_source {
+                if harness.as_deref() != Some(agent_run_tracker::codex_meter::HARNESS)
+                    || run == INSPECT_RUN
+                    || runtime.as_deref() != Some(agent_run_tracker::execution::CODEX)
+                    || agent_ref.is_some()
+                {
+                    return Err(hosted::meter::invalid(cli));
+                }
+                let target = resolve_run_target(cwd, cfg, cli, Some(run), year_month)?;
+                return hosted::meter::Input {
+                    log: &log,
+                    proof: evidence_file
+                        .as_deref()
+                        .ok_or_else(|| hosted::meter::invalid(cli))?,
+                    primary: hosted::meter::primary(&source, cli)?,
+                    target: &target,
+                }
+                .execute(None, cli);
+            }
             let context = if let Some(proof) = evidence_file {
                 if harness.as_deref() != Some(capabilities::T3)
                     || run == INSPECT_RUN

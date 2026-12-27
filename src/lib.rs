@@ -5,6 +5,7 @@ pub mod baseline;
 mod cache_file;
 mod cache_layouts;
 mod catalog;
+pub mod codex_meter;
 pub mod commit_oid;
 pub mod config;
 pub mod copilot;

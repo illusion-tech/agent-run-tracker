@@ -380,6 +380,16 @@ pub(super) fn execute(
                     _ => unreachable!(),
                 });
             }
+            if harness == agent_run_tracker::codex_meter::HARNESS && s.source == CODEX_CLI {
+                value["process_meter"] = json!({
+                    "runtime_version": agent_run_tracker::codex_meter::VERSION,
+                    "scope": "root_thread",
+                    "primary_sources": [CODEX_DESKTOP,CODEX_CLI],
+                    "requires": ["--repo","--data-repo","--run","--runtime","--evidence-file","--primary-source","--expect-selection"],
+                    "exec": ["--execution-id"],
+                    "rollout": ["--from-ordinal","--to-ordinal"]
+                });
+            }
             value["locate"] = match location(harness, s.source) {
                 Ok(Some(layout)) => json!({
                     "supported": true, "root": layout.root_hint(),

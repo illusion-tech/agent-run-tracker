@@ -38,6 +38,7 @@ mod details;
 pub mod evidence;
 pub mod links;
 mod measurements;
+mod meter;
 mod rewrites;
 pub use details::{
     ModelEvidence, RunDetail, RunDetails, RunFilter, RunUsageDetail, TokenCounts, TokenEvidence,
@@ -386,7 +387,7 @@ pub struct TelemetryDb {
 }
 
 /// SQLite cache layout version, tied to the run event schema.
-const CACHE_SCHEMA_VERSION: u32 = 32;
+const CACHE_SCHEMA_VERSION: u32 = 33;
 
 /// The fewest hexadecimal digits by which the cache resolves an abbreviated
 /// commit link: Git's shortest default abbreviation.
@@ -411,6 +412,8 @@ const INVALID_CONTEXT: &str = "invalid_context";
 
 /// Derived tables, cleared when a business repo is loaded again.
 const DERIVED_TABLES: &[&str] = &[
+    "codex_meter_facts",
+    "codex_meter_rows",
     "execution_observations",
     "hosted_members",
     "ingested_events",
@@ -587,6 +590,11 @@ impl TelemetryDb {
                     agent_ref TEXT NOT NULL,
                     UNIQUE(owner,subject)
                 );
+                CREATE TABLE IF NOT EXISTS codex_meter_facts (
+                    owner TEXT NOT NULL, fact TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_meter_run ON codex_meter_facts(owner);
+                CREATE TABLE IF NOT EXISTS codex_meter_rows (entity TEXT PRIMARY KEY);
                 CREATE TABLE IF NOT EXISTS execution_observations (
                     owner TEXT NOT NULL,
                     inventory INTEGER NOT NULL,
@@ -1194,7 +1202,7 @@ impl TelemetryDb {
                         -- A remote compaction and no compaction can produce
                         -- identical CLI events, even on the next exec resume.
                         SELECT DISTINCT run_id, 'codex_compaction_unverified', NULL
-                        FROM projected_requests WHERE source = 'codex_cli_jsonl'
+                        FROM projected_requests WHERE source = 'codex_cli_jsonl' AND metric_mode = 'cumulative_snapshot'
                         UNION ALL
                         -- A MiniMax Code session log, a ZCode or OpenCode
                         -- session store, and the events of a Claude Code cloud
@@ -1682,6 +1690,9 @@ impl TelemetryDb {
         }
         if !self.defer_recompute {
             self.recompute_dirty_streams()?;
+            if events.iter().any(|e| crate::codex_meter::fact(e).is_some()) {
+                self.recompute_meters(None)?;
+            }
         }
         self.apply_copilot_field_refinement(&affected)?;
         Ok(inserted)
@@ -1772,6 +1783,19 @@ impl TelemetryDb {
                         "根主体声明冲突或缺少相符的 Run 起点 (invalid_root_declaration)".into(),
                     );
                 }
+            }
+            EventPayload::ExecutionEvidence {
+                fact: crate::schema::ExecutionFact::CodexMeter(f),
+            } => {
+                self.conn
+                    .execute(
+                        "INSERT INTO codex_meter_facts (owner, fact) VALUES (?1, ?2)",
+                        params![
+                            event.run_id,
+                            serde_json::to_string(f).map_err(|e| e.to_string())?
+                        ],
+                    )
+                    .map_err(|e| e.to_string())?;
             }
             EventPayload::ExecutionEvidence { fact } => {
                 self.conn.execute(
@@ -3094,18 +3118,24 @@ impl TelemetryDb {
                     format!("{} 第 {} 行 JSON 解析失败: {err}", file.display(), idx + 1)
                 })?;
                 require_event_version(&ev, file, idx + 1)?;
-                if (ev.source() == Some(crate::identity::CODEX_CLI)
-                    || crate::execution::member(&ev).is_some())
-                    && let Some((src, anchor)) = crate::execution::meter_anchors(&ev)
-                    && let Some(violation) = meters.insert(src, anchor, file)
+                if matches!(
+                    ev.source(),
+                    Some(crate::identity::CODEX_CLI | crate::identity::CODEX_DESKTOP)
+                ) || crate::execution::member(&ev).is_some()
+                    || crate::codex_meter::fact(&ev).is_some()
                 {
-                    return Err(violation.to_string());
+                    for (src, anchor) in crate::execution::meter_anchors(&ev) {
+                        if let Some(violation) = meters.insert(src, anchor, file) {
+                            return Err(violation.to_string());
+                        }
+                    }
                 }
                 inspect(&ev, true);
                 events.push(ev);
             }
             if events.iter().any(|e| {
                 crate::observations::host_fact(e).is_some()
+                    || crate::codex_meter::fact(e).is_some()
                     || matches!(&e.payload, EventPayload::RunStarted { harness_id, .. }
                         if harness_id == crate::identity::T3_DESKTOP)
             }) {
@@ -3284,6 +3314,7 @@ impl TelemetryDb {
             self.dirty_streams.extend(streams);
         }
         self.recompute_dirty_streams()?;
+        self.recompute_meters(Some(repos))?;
 
         let mut errors = Vec::new();
         let mut linked = Vec::new();
@@ -3488,11 +3519,16 @@ impl TelemetryDb {
         let mut proofs = Vec::new();
         while let Some(row) = rows.next().map_err(|e| e.to_string())? {
             let harness: String = row.get(1).map_err(|e| e.to_string())?;
-            proofs.push(if harness == crate::identity::T3_DESKTOP {
-                self.run_proof(&row.get::<_, String>(0).map_err(|e| e.to_string())?)?
-            } else {
-                Default::default()
-            });
+            proofs.push(
+                if matches!(
+                    harness.as_str(),
+                    crate::identity::T3_DESKTOP | crate::codex_meter::HARNESS
+                ) {
+                    self.run_proof(&row.get::<_, String>(0).map_err(|e| e.to_string())?)?
+                } else {
+                    Default::default()
+                },
+            );
         }
         Ok(members.for_runs(&proofs))
     }
@@ -3938,7 +3974,7 @@ impl TelemetryDb {
         let request_coverage = members.for_runs(runs.iter().map(|r| &r.proof));
         let request_count_known = if runs
             .iter()
-            .any(|r| r.harness_id == crate::identity::T3_DESKTOP)
+            .any(|r| r.harness_id == crate::identity::T3_DESKTOP || r.proof.requires_manifest)
         {
             request_coverage.request_count_known
         } else {

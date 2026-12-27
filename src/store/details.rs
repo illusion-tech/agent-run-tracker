@@ -423,10 +423,14 @@ impl TelemetryDb {
             .map_err(|err| format!("读取 list_runs 失败: {err}"))?;
         for info in &mut runs {
             // A whole-Run inventory cannot allocate requests among its work items.
-            if info.harness_id == crate::identity::T3_DESKTOP
-                && !(task_filter.is_some() && info.row.shared)
-            {
+            if matches!(
+                info.harness_id.as_str(),
+                crate::identity::T3_DESKTOP | crate::codex_meter::HARNESS
+            ) {
                 info.proof = self.run_proof(&info.row.run_id)?;
+                if task_filter.is_some() && info.row.shared {
+                    info.proof.manifests.clear();
+                }
             }
             self.resumed_gap_reason(&info.row.run_id, &mut info.row.gap_reason)?;
         }

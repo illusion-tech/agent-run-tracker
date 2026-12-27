@@ -146,11 +146,26 @@ pub(crate) fn member(event: &EventEnvelope) -> Option<&HostedMember> {
 
 /// The same restriction is enforced by the lock, the catalog and offline
 /// validation. A possible CLI overlap blocks the second source in either order.
-pub(crate) fn meter_anchors(event: &EventEnvelope) -> Option<(&str, &str)> {
-    if let Some(thread) = member(event).and_then(|m| m.cli_thread.as_ref()) {
-        return Some((CODEX_DESKTOP, thread.as_str()));
-    }
-    Some((event.source()?, event.source_anchor()?))
+pub(crate) fn meter_anchors(event: &EventEnvelope) -> impl Iterator<Item = (&str, &str)> {
+    let anchors = if let Some(f) = crate::codex_meter::fact(event) {
+        let s = &f.scope;
+        // Reserve unscoped aliases against earlier and hosted readers.
+        // Verified provider instances can still own distinct meters.
+        let source = match s.primary {
+            crate::codex_meter::Primary::Cli => crate::identity::CODEX_CLI,
+            crate::codex_meter::Primary::Native => CODEX_DESKTOP,
+        };
+        [
+            Some(("codex_meter", s.cli_thread.as_str())),
+            Some(("codex_meter", s.native_thread.as_str())),
+            Some((source, s.meter.as_str())),
+        ]
+    } else if let Some(thread) = member(event).and_then(|m| m.cli_thread.as_ref()) {
+        [Some((CODEX_DESKTOP, thread.as_str())), None, None]
+    } else {
+        [event.source().zip(event.source_anchor()), None, None]
+    };
+    anchors.into_iter().flatten()
 }
 
 /// Read-only preview of the incoming claims. Use the published layout,
@@ -173,7 +188,7 @@ pub fn check_other_claims<'a>(
                 .iter()
                 .map(crate::identity::Claim::key),
         );
-        if let Some((source, anchor)) = meter_anchors(event) {
+        for (source, anchor) in meter_anchors(event) {
             meters.insert(anchor, source);
         }
     }
@@ -184,8 +199,7 @@ pub fn check_other_claims<'a>(
         let contents = std::fs::read_to_string(&file).map_err(|_| "unreadable_run")?;
         for line in contents.lines().filter(|s| !s.trim().is_empty()) {
             let held: EventEnvelope = serde_json::from_str(line).map_err(|_| "invalid_run")?;
-            if meter_anchors(&held)
-                .is_some_and(|(s, a)| meters.get(a).is_some_and(|claimed| *claimed != s))
+            if meter_anchors(&held).any(|(s, a)| meters.get(a).is_some_and(|claimed| *claimed != s))
                 || crate::identity::claims(&held)
                     .iter()
                     .any(|c| claims.contains(&c.key()))

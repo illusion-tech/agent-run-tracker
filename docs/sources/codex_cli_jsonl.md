@@ -35,7 +35,51 @@ when that output is replayed or copied. Only its digest is published.
 
 ## Usage
 
-ART treats the usage of `turn.completed` in each `exec` or `exec resume`
+### Verified processes
+
+The optional [process meter](../cli-design.md#verified-codex-process-metering)
+reads a whole, closed `exec --json` output with a leading `thread.started`,
+one or more completed turns and a separate launch observation.
+Only the verified root-thread contract of 0.179.0 is supported. The
+execution ID makes a replay stable. It says nothing about the process
+origin. A missing or incompatible version, unresolved instance, mixed
+thread, incomplete execution, fork, rollback or contradictory response
+binding cannot establish this meter. Never use a historical counter
+import to force a second measurement through.
+
+- With a verified fresh start, count the first emission in full. In
+  the same process, each later completed turn is already a delta. Two
+  equal turns count twice. Order comes from the file.
+- A resumed process can start with a reading that contains a prefix.
+  Subtract the immediate predecessor's raw endpoint once per field if
+  continuous and nondecreasing. A verified pure increment needs no
+  subtraction. An unknown origin or a missing predecessor leaves
+  `missing_initial_baseline`. A decrease isolates the affected field.
+  Do not count the unresolved prefix even as a lower bound. Later
+  independent deltas still count. A later predecessor triggers a
+  fresh projection of its successors.
+- For example, turns of 400 and 300 give the first Run 700. A
+  continuous resume reading 1,000 gives the second Run 300. Arrival
+  order and replay have no effect. No turn establishes a request.
+- A native interval requires the same version, launch, root session
+  and thread, an exact ordinal range and matching response IDs.
+  It replaces overlapping totals with request details. A verified
+  omitted compaction adds work only once. A disagreement withdraws
+  disputed exact fields and keeps the stronger proven lower bound.
+  A response inventory determines request coverage independently.
+- In the [controlled example](#context-compaction), the CLI endpoint
+  stays at 28,336 when native evidence establishes 29,092 of work.
+  The next process contributes 31,461 − 28,336 = 3,125. The two
+  intervals together establish at least 32,217. An already included
+  local summary earns no extra increment.
+
+The guarded path measures usage. Tool outcomes, response terminal
+states and provider model receipts require their own evidence. It
+never uses a label on the stdout event as a provider receipt.
+
+### Historical counter readings
+
+Without a verified meter, ART treats the usage of `turn.completed` in each `exec` or `exec resume`
 output as a reading of the thread counter. It need not cover every model call.
 The record has `metric_mode = cumulative_snapshot`, `scope = session_total` and
 a `CounterStreamKey` of `(source, source_anchor, counter_start_time)`.
@@ -97,7 +141,7 @@ updates the usage counter. [Remote v2](https://github.com/openai/codex/blob/rust
 records the response separately and [recomputes context usage](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/core/src/compact_remote_v2_installation.rs#L314)
 when installing the summary. This measurement covers those paths and version.
 
-Reports therefore give every Run with a CLI reading the effective gap
+Reports therefore give every Run with an uncorroborated CLI reading the gap
 `codex_compaction_unverified`, including historical Runs. The gap means that
 stdout cannot prove full coverage. It does not assert that compaction occurred.
 Counter attribution, including across Runs, still determines the observed

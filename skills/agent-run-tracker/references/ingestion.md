@@ -42,6 +42,11 @@ how to select this Run in it, and which commands to use.
 | `zcode` | [ZCode session store](sources/zcode_session_store.md) |
 | `opencode` | [OpenCode session store](sources/opencode_session_store.md) |
 
+For a direct Codex launch with independently observed process boundaries,
+check [verified process metering](sources/codex_cli_jsonl.md#verified-process-metering)
+before importing stdout or a matching rollout. Keep the other file local
+until the primary has been registered.
+
 ## Hosted T3 requests
 
 Check the release and data pin first. Use an explicit verified Run,

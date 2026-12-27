@@ -362,9 +362,10 @@ impl TelemetryDb {
                         cost_share_after, uncached_input_tokens,
                         lo_uncached_input_tokens, cost_basis, started_at_ms,
                         recorded_at_ms, ended_at_ms, hosted.runtime_id, hosted.agent_ref,
-                        hosted.subject, native_bounds
+                        hosted.subject, native_bounds, meter.entity IS NOT NULL
                  FROM projected_requests
                  LEFT JOIN hosted_members hosted ON hosted.entity = request_id
+                 LEFT JOIN codex_meter_rows meter ON meter.entity = request_id
                  WHERE run_id = ?1",
             )
             .map_err(|err| format!("准备 requests 查询失败: {err}"))?;
@@ -428,6 +429,7 @@ impl TelemetryDb {
                     usage
                 };
                 let lo_cost_usd: Option<f64> = row.get(23)?;
+                let metered = row.get::<_, bool>(36)?;
                 let (hosted_models, usage) = match row.get::<_, Option<String>>(34)? {
                     Some(subject) if report_mode => {
                         let native = row
@@ -449,6 +451,9 @@ impl TelemetryDb {
                             .reconcile(native);
                         (Some(models), bounds)
                     }
+                    _ if metered && report_mode && source == DESKTOP_SOURCE => {
+                        (Some(Default::default()), usage)
+                    }
                     _ => (None, usage),
                 };
                 let native_cost_basis: Option<String> = row.get(28)?;
@@ -465,7 +470,9 @@ impl TelemetryDb {
                     .split_once(':')
                     .and_then(|(_, id)| crate::identity::RecordKey::decode(id).ok());
                 let names_request = key.as_ref().is_some_and(|key| key.names_request());
-                let kind = if key.is_some_and(|key| key.names_turn()) {
+                let kind = if (metered && source == crate::identity::CODEX_CLI)
+                    || key.is_some_and(|key| key.names_turn())
+                {
                     RecordKind::Turn
                 } else if desktop || (tree && native_message_id.is_none() && !names_request) {
                     RecordKind::Summary
@@ -559,7 +566,11 @@ impl TelemetryDb {
                     && !missing_baseline;
                 Ok(Measurement {
                     request_id,
-                    runtime_id: row.get(32)?,
+                    runtime_id: if metered {
+                        Some(crate::execution::CODEX.to_owned())
+                    } else {
+                        row.get(32)?
+                    },
                     agent_ref: row.get(33)?,
                     hosted_models,
                     splittable: request_delta && scope == "run_self",

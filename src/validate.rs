@@ -118,6 +118,7 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
     };
     let mut work_items = WorkItems::load(root, &mut report);
     let mut claims = ClaimRegistry::default();
+    let mut ledger = crate::codex_meter::Ledger::default();
     let mut anchors = AnchorRegistry::default();
     // A Run has one file, in any repository or month.
     let mut run_files: std::collections::HashMap<String, std::path::PathBuf> =
@@ -214,11 +215,18 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
                 *retired.entry(source).or_default() += 1;
             }
             let mut found = record_violations(&event);
-            found.extend(claims.insert(&identity::claims(&event), &file));
-            if identity::retired_source(&event.ingest_event_id).is_none()
-                && let Some((source, anchor)) = crate::execution::meter_anchors(&event)
+            if let Some(f) = crate::codex_meter::fact(&event)
+                && let Err(code) = ledger.insert(&event.run_id, f)
             {
-                found.extend(anchors.insert(source, anchor, &file));
+                report
+                    .errors
+                    .push(format!("{}:{line_no}: {code}", file.display()));
+            }
+            found.extend(claims.insert(&identity::claims(&event), &file));
+            if identity::retired_source(&event.ingest_event_id).is_none() {
+                for (source, anchor) in crate::execution::meter_anchors(&event) {
+                    found.extend(anchors.insert(source, anchor, &file));
+                }
             }
             if let (Some(key), EventPayload::TaskLinked { task_id }) = (&dataset, &event.payload) {
                 found.extend(work_items.check(key, task_id));
@@ -253,6 +261,9 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
     }
 
     // 校验 data/v1 下的 prs/**/*.json 与 tasks/**/*.json
+    if let Err(code) = ledger.project() {
+        report.errors.push(code.to_owned());
+    }
     let mut linked = std::collections::BTreeSet::new();
     for file in sources.records {
         report.files_checked += 1;

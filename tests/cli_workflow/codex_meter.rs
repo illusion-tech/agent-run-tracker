@@ -1,0 +1,609 @@
+//! #188 A04, A05, A08, A09 and A11. These processes and receipts are synthetic.
+use super::{CX, MONTH, SESSION, Workspace, command, reject, success, work_item};
+use serde_json::{Value, json};
+use std::{fs, process::Output};
+
+const CLI: &str = "codex_cli_jsonl";
+const NATIVE: &str = "codex_desktop_jsonl";
+
+fn closed(w: &Workspace, task: &str) -> String {
+    let run = success(w.start(&w.tree, task))["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    success(w.run(&w.tree, &["end", "--status", "succeeded"]));
+    run
+}
+
+struct Sample {
+    run: String,
+    proof: Value,
+    log: String,
+    primary: &'static str,
+}
+
+fn sample(run: &str, launch: &str, evidence: Value, log: String) -> Sample {
+    Sample {
+        run: run.to_owned(),
+        log,
+        primary: CLI,
+        proof: json!({"schema_version":1,"run_id":run,
+        "runtime_version":"0.179.0","instance_id":"private-engine","thread_id":SESSION,
+        "session_id":SESSION,"launch_id":launch,"evidence":evidence}),
+    }
+}
+
+fn fresh() -> Value {
+    json!({"kind":"fresh"})
+}
+fn resume() -> Value {
+    json!({"kind":"resume","predecessor_launch_id":"private-A","continuous":true,"prefix_included":true})
+}
+
+fn exec(run: &str, launch: &str, start: Value, turns: &[(u64, u64)]) -> Sample {
+    let mut log = json!({"type":"thread.started","thread_id":SESSION}).to_string();
+    for &(i, o) in turns {
+        log.push('\n');
+        log.push_str(
+            &json!({"type":"turn.completed","usage":{"input_tokens":i,"output_tokens":o}})
+                .to_string(),
+        );
+    }
+    sample(
+        run,
+        launch,
+        json!({"source":"exec","execution_id":format!("private-execution-{launch}"),"complete":true,"start":start}),
+        log,
+    )
+}
+
+fn rollout(w: &Workspace, run: &str, rows: &[(u64, u64, bool)]) -> Sample {
+    let mut log=json!({"type":"session_meta","ordinal":0,"payload":{"id":SESSION,"session_id":SESSION,"cli_version":"0.179.0"}}).to_string();
+    let mut requests = vec![];
+    let mut ids = vec![];
+    for (index, &(i, o, omitted)) in rows.iter().enumerate() {
+        let id = format!("private-response-{index}");
+        log.push('\n');
+        log.push_str(&json!({"type":"token_usage_record","ordinal":index+1,"payload":{"thread_id":SESSION,"session_id":SESSION,"response_id":id,"model":"gpt-5.4","usage":{"input_tokens":i,"output_tokens":o}}}).to_string());
+        requests.push(json!({"position":index+1,"response_id":id,"coverage":if omitted{"remote_compaction"}else{"included"}}));
+        ids.push(id);
+    }
+    let text = fs::read_to_string(w.runs().join(format!("{run}.jsonl"))).unwrap();
+    let time = |key: &str| {
+        text.lines()
+            .find_map(|l| serde_json::from_str::<Value>(l).unwrap()[key].as_i64())
+            .unwrap()
+    };
+    sample(
+        run,
+        "private-A",
+        json!({"source":"rollout","from":1,"to":rows.len(),"exhausted":true,"requests":requests,
+        "run_inventory":{"started_at_ms":time("started_at_ms"),"ended_at_ms":time("ended_at_ms"),"exhausted":true,"response_ids":ids}}),
+        log,
+    )
+}
+
+impl Sample {
+    fn call(&self, w: &Workspace, selection: Option<&str>) -> Output {
+        self.collect(w, selection, |args| command(w, args))
+    }
+    fn collect(
+        &self,
+        w: &Workspace,
+        selection: Option<&str>,
+        invoke: impl FnOnce(&[&str]) -> Output,
+    ) -> Output {
+        let mut args = vec!["ingest"];
+        if selection.is_none() {
+            args.push("inspect");
+        }
+        let evidence = &self.proof["evidence"];
+        let name = if evidence["source"] == "exec" {
+            "exec"
+        } else {
+            "rollout"
+        };
+        let file = format!("{name}.jsonl");
+        let proof = format!("{name}.json");
+        fs::write(w.tree.join(&file), &self.log).unwrap();
+        fs::write(w.tree.join(&proof), self.proof.to_string()).unwrap();
+        args.extend([
+            "codex",
+            "--file",
+            &file,
+            "--run",
+            &self.run,
+            "--runtime",
+            CX,
+            "--year-month",
+            MONTH,
+            "--evidence-file",
+            &proof,
+            "--primary-source",
+            self.primary,
+        ]);
+        let to = evidence["to"].to_string();
+        if let Some(execution) = evidence["execution_id"].as_str() {
+            args.extend(["--execution-id", execution]);
+        } else {
+            args.extend(["--from-ordinal", "1", "--to-ordinal", &to]);
+        }
+        if let Some(sel) = selection {
+            args.extend(["--expect-selection", sel]);
+        } else {
+            args.extend(["--harness", "openai/codex/cli"]);
+        }
+        invoke(&args)
+    }
+    fn append(&self, w: &Workspace) -> Value {
+        let path = w.runs().join(format!("{}.jsonl", self.run));
+        let before = fs::read(&path).unwrap();
+        let preview = success(self.call(w, None));
+        assert_eq!(fs::read(&path).unwrap(), before);
+        let token = preview["selection"].as_str().unwrap();
+        let result = success(self.call(w, Some(token)));
+        assert_eq!(result["metering"], preview["metering"]);
+        assert!(result["events_written"].as_u64().unwrap() > 0);
+        assert_eq!(success(self.call(w, Some(token)))["events_written"], 0);
+        let public = fs::read_to_string(path).unwrap();
+        assert!(!public.contains("private-") && !public.contains("sel_"));
+        result["metering"].clone()
+    }
+}
+
+fn task(w: &Workspace, key: &str) -> Value {
+    success(command(w, &["report", "task", &work_item(key)]))
+}
+fn amount(w: &Workspace, key: &str, expected: u64) -> Value {
+    let report = task(w, key);
+    assert_eq!(
+        report["observed_input_tokens"].as_u64().unwrap_or(0)
+            + report["observed_output_tokens"].as_u64().unwrap_or(0),
+        expected,
+        "{report}"
+    );
+    report
+}
+
+#[test]
+fn a08_resume_uses_one_origin_and_all_later_turns_in_either_order() {
+    for (turns, first, second, reverse) in [
+        (vec![(300, 100), (225, 75)], 700, (750, 250), false),
+        (vec![(525, 175)], 700, (750, 250), true),
+        (vec![(300, 100), (300, 100)], 800, (825, 275), true),
+    ] {
+        let w = Workspace::new("codex-meter-order");
+        let a = closed(&w, "one");
+        let b = closed(&w, "two");
+        let x = exec(&a, "private-A", fresh(), &turns);
+        let y = exec(&b, "private-B", resume(), &[second]);
+        if reverse {
+            y.append(&w);
+            amount(&w, "two", 0);
+            x.append(&w);
+        } else {
+            x.append(&w);
+            y.append(&w);
+        }
+        success(command(&w, &["validate"]));
+        amount(&w, "one", first);
+        let r = amount(&w, "two", 300);
+        assert!(r["total_tokens"].is_null());
+        assert_eq!(r["request_coverage"]["observed_request_count"], 0);
+        assert!(r["request_coverage"]["exact_request_count"].is_null());
+    }
+}
+
+#[test]
+fn a09_unproven_first_turn_never_enters_lower_bound() {
+    let w = Workspace::new("codex-meter-origin");
+    let a = closed(&w, "one");
+    let b = closed(&w, "two");
+    let mut y = exec(
+        &b,
+        "private-B",
+        json!({"kind":"unknown"}),
+        &[(525, 175), (30, 10)],
+    );
+    let p = y.append(&w);
+    assert!(
+        p["gaps"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("missing_initial_baseline"))
+    );
+    amount(&w, "two", 40);
+    exec(&a, "private-A", fresh(), &[(300, 100)]).append(&w);
+    amount(&w, "two", 40);
+    y.proof["evidence"]["start"] = resume();
+    y.append(&w);
+    amount(&w, "two", 340);
+    y.proof["evidence"]["start"] = fresh();
+    reject(y.call(&w, None));
+}
+
+#[test]
+fn a04_one_primary_source_in_both_orders() {
+    for primary in [CLI, NATIVE] {
+        let w = Workspace::new("codex-meter-pair");
+        let a = closed(&w, "one");
+        let mut x = exec(&a, "private-A", fresh(), &[(300, 100)]);
+        let mut n = rollout(&w, &a, &[(300, 100, false)]);
+        n.primary = primary;
+        x.primary = primary;
+        let (first, second) = if primary == CLI { (&x, &n) } else { (&n, &x) };
+        reject(second.call(&w, None));
+        first.append(&w);
+        let r = amount(&w, "one", 400);
+        if primary == CLI {
+            assert!(r["request_coverage"]["exact_request_count"].is_null());
+        }
+        second.append(&w);
+        success(command(&w, &["validate"]));
+        let r = amount(&w, "one", 400);
+        assert_eq!(r["total_tokens"], 400, "{r}");
+        assert_eq!(r["request_coverage"]["exact_request_count"], 1, "{r}");
+        assert_eq!(r["request_coverage"]["observed_request_count"], 1);
+        let b = closed(&w, "two");
+        let mut other = exec(&b, "private-A", fresh(), &[(300, 100)]);
+        other.primary = primary;
+        reject(other.call(&w, None));
+        other.primary = if primary == CLI { NATIVE } else { CLI };
+        reject(other.call(&w, None));
+    }
+}
+
+#[test]
+fn a11_remote_extra_and_included_compaction_do_not_move_the_cli_endpoint() {
+    for remote in [true, false] {
+        let w = Workspace::new("codex-meter-compact");
+        let a = closed(&w, "one");
+        let b = closed(&w, "two");
+        let first = if remote { (28200, 136) } else { (28913, 179) };
+        let subsets = |mut sample: Sample, fields: &[(u64, u64)]| {
+            let mut lines: Vec<Value> = sample
+                .log
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+            for (line, &(cache, reasoning)) in lines.iter_mut().skip(1).zip(fields) {
+                let usage = if line["type"] == "turn.completed" {
+                    &mut line["usage"]
+                } else {
+                    &mut line["payload"]["usage"]
+                };
+                usage["cached_input_tokens"] = json!(cache);
+                usage["reasoning_output_tokens"] = json!(reasoning);
+            }
+            sample.log = lines
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
+            sample
+        };
+        let (cache, reasoning) = if remote { (9000, 16) } else { (9103, 23) };
+        subsets(
+            exec(&a, "private-A", fresh(), &[first]),
+            &[(cache, reasoning)],
+        )
+        .append(&w);
+        let next = subsets(
+            exec(&b, "private-B", resume(), &[(first.0 + 3100, first.1 + 25)]),
+            &[(cache + 1000, reasoning + 5)],
+        )
+        .append(&w);
+        assert_eq!(next["observed_usage"]["cache_read_input_tokens"], 1000);
+        assert_eq!(next["observed_usage"]["reasoning_output_tokens"], 5);
+        let details = subsets(
+            rollout(
+                &w,
+                &a,
+                &[(25100, 111, false), (713, 43, remote), (3100, 25, false)],
+            ),
+            &[(8000, 11), (103, 7), (1000, 5)],
+        )
+        .append(&w);
+        assert_eq!(details["endpoint"]["cache_read_input_tokens"], cache);
+        assert_eq!(details["observed_usage"]["cache_read_input_tokens"], 9103);
+        assert_eq!(details["observed_usage"]["reasoning_output_tokens"], 23);
+        assert_eq!(details["endpoint"]["input_tokens"], first.0);
+        let total = amount(&w, "one", 29092);
+        assert_eq!(
+            total["request_coverage"]["exact_request_count"], 3,
+            "{total}"
+        );
+        assert_eq!(total["total_tokens"], 29092);
+        let next = amount(&w, "two", 3125);
+        assert!(next["total_tokens"].is_null());
+        success(command(&w, &["validate"]));
+    }
+}
+
+#[test]
+fn a05_reject_ambiguous_overlap_until_instances_and_launches_are_bound() {
+    let w = Workspace::new("codex-meter-instances");
+    let a = closed(&w, "one");
+    let x = exec(&a, "private-A", fresh(), &[(300, 100)]);
+    x.append(&w);
+    let mut detail = rollout(&w, &a, &[(300, 100, false)]);
+    detail.proof["instance_id"] = json!("");
+    reject(detail.call(&w, None));
+    detail.proof["instance_id"] = json!("private-other");
+    reject(detail.call(&w, None));
+    amount(&w, "one", 400);
+    detail.proof["instance_id"] = json!("private-engine");
+    let inventory = detail.proof["evidence"]["run_inventory"].take();
+    detail.append(&w);
+    let report = amount(&w, "one", 400);
+    assert_eq!(report["request_count_known"], false);
+    assert!(report["request_coverage"]["exact_request_count"].is_null());
+    detail.proof["evidence"]["run_inventory"] = inventory;
+    let supplemented = detail.append(&w);
+    let report = amount(&w, "one", 400);
+    assert_eq!(
+        supplemented["run_request_coverage"],
+        report["request_coverage"]
+    );
+    assert_eq!(report["request_coverage"]["exact_request_count"], 1);
+    let b = closed(&w, "one");
+    // Run B has no inventory yet. Run A's coverage cannot close it.
+    assert!(amount(&w, "one", 400)["request_coverage"]["exact_request_count"].is_null());
+    let mut y = rollout(&w, &b, &[(300, 100, false)]);
+    y.primary = NATIVE;
+    reject(y.call(&w, None));
+    y.proof["instance_id"] = json!("private-other");
+    y.append(&w);
+    success(command(&w, &["sync", "rebuild"]));
+    let report = amount(&w, "one", 800);
+    assert_eq!(report["request_coverage"]["exact_request_count"], 2);
+    success(command(&w, &["validate"]));
+}
+
+#[test]
+fn a04_conflicting_first_writers_and_offline_reunion_are_checked() {
+    let w = Workspace::new("codex-meter-race");
+    let a = closed(&w, "one");
+    let b = closed(&w, "two");
+    let path = |id: &str| w.runs().join(format!("{id}.jsonl"));
+    let old_a = fs::read(path(&a)).unwrap();
+    let old_b = fs::read(path(&b)).unwrap();
+    let x = exec(&a, "private-A", fresh(), &[(300, 100)]);
+    let mut y = rollout(&w, &b, &[(300, 100, false)]);
+    y.primary = NATIVE;
+    let px = success(x.call(&w, None));
+    let py = success(y.call(&w, None));
+    let left = || x.call(&w, px["selection"].as_str());
+    let right = || y.call(&w, py["selection"].as_str());
+    let (l, r) = std::thread::scope(|scope| {
+        let other = scope.spawn(left);
+        let r = right();
+        (other.join().unwrap(), r)
+    });
+    let (id, before, other) = if l.status.success() {
+        success(l);
+        reject(r);
+        assert_eq!(fs::read(path(&b)).unwrap(), old_b);
+        (&a, old_a, &right as &dyn Fn() -> Output)
+    } else {
+        success(r);
+        reject(l);
+        assert_eq!(fs::read(path(&a)).unwrap(), old_a);
+        (&b, old_b, &left as &dyn Fn() -> Output)
+    };
+    super::super::run_git(&w.data, &["init", "-q", "--initial-branch=main"]);
+    let base = super::super::super::validate_base::commit(&w.data, "first meter");
+    success(command(&w, &["validate", "--base", &base]));
+    let winner = fs::read(path(id)).unwrap();
+    fs::write(path(id), before).unwrap();
+    success(other());
+    success(command(&w, &["validate"]));
+    fs::write(path(id), winner).unwrap();
+    for args in [&["validate"][..], &["validate", "--base", &base]] {
+        let out = command(&w, args);
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("anchor_source_conflict"),
+            "{out:?}"
+        );
+        reject(out);
+    }
+    assert!(!command(&w, &["sync", "rebuild"]).status.success());
+}
+
+#[test]
+fn a09_stale_predecessor_and_unsupported_origins_fail_without_a_write() {
+    let w = Workspace::new("codex-meter-check");
+    let a = closed(&w, "one");
+    let b = closed(&w, "two");
+    let mut y = exec(&b, "private-B", resume(), &[(525, 175)]);
+    let p = success(y.call(&w, None));
+    exec(&a, "private-A", fresh(), &[(300, 100)]).append(&w);
+    let path = w.runs().join(format!("{b}.jsonl"));
+    let held = fs::read(&path).unwrap();
+    reject(y.call(&w, p["selection"].as_str()));
+    let original = y.proof.clone();
+    for (field, value) in [
+        ("runtime_version", json!("0.178.0")),
+        ("session_id", json!("private-fork")),
+        ("usage", json!(800)),
+    ] {
+        y.proof[field] = value;
+        reject(y.call(&w, None));
+        y.proof = original.clone();
+    }
+    y.proof["evidence"]["start"]["continuous"] = json!(false);
+    reject(y.call(&w, None));
+    assert_eq!(fs::read(&path).unwrap(), held);
+    y.proof = original;
+    y.append(&w);
+    amount(&w, "two", 300);
+}
+
+#[test]
+fn a09_rollback_and_missing_fields_are_isolated_from_later_increments() {
+    let w = Workspace::new("codex-meter-fields");
+    let a = closed(&w, "one");
+    let b = closed(&w, "two");
+    let c = closed(&w, "three");
+    exec(&a, "private-A", fresh(), &[(300, 100)]).append(&w);
+    let y = exec(&b, "private-B", resume(), &[(200, 145), (25, 12)]);
+    let p = y.append(&w);
+    assert!(p["endpoint"]["input_tokens"].is_null());
+    assert_eq!(p["endpoint"]["output_tokens"], 157);
+    let r = amount(&w, "two", 82);
+    assert_eq!(r["observed_input_tokens"], 25);
+    assert_eq!(r["observed_output_tokens"], 57);
+    let mut next = resume();
+    next["predecessor_launch_id"] = json!("private-B");
+    let mut z = exec(&c, "private-C", next, &[(600, 175), (25, 12)]);
+    z.log = z
+        .log
+        .replace("\"output_tokens\":175", "\"output_tokens\":null");
+    z.append(&w);
+    amount(&w, "three", 37);
+}
+
+#[test]
+fn a04_conflicting_breakdown_never_sums_overlapping_totals() {
+    let w = Workspace::new("codex-meter-disagree");
+    let a = closed(&w, "one");
+    exec(&a, "private-A", fresh(), &[(300, 100)]).append(&w);
+    let detail = rollout(&w, &a, &[(280, 100, false)]);
+    let p = detail.append(&w);
+    assert!(
+        p["gaps"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("usage_field_conflict"))
+    );
+    let report = amount(&w, "one", 400);
+    assert!(report["total_tokens"].is_null());
+    assert_eq!(report["request_coverage"]["exact_request_count"], 1);
+}
+
+#[test]
+fn a11_a_disputed_omission_does_not_add_the_same_compaction_twice() {
+    let w = Workspace::new("codex-meter-disputed");
+    let a = closed(&w, "one");
+    exec(&a, "private-A", fresh(), &[(28913, 179)]).append(&w);
+    let detail = rollout(
+        &w,
+        &a,
+        &[(25100, 111, false), (713, 43, true), (3100, 25, false)],
+    );
+    let p = detail.append(&w);
+    assert!(
+        p["gaps"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("usage_field_conflict"))
+    );
+    let report = amount(&w, "one", 29092);
+    assert!(report["total_tokens"].is_null());
+}
+
+#[test]
+fn a08_explicit_delta_resume_carries_the_endpoint_and_cycles_are_rejected() {
+    let w = Workspace::new("codex-meter-deltas");
+    let a = closed(&w, "one");
+    let b = closed(&w, "two");
+    let c = closed(&w, "three");
+    let mut delta = resume();
+    delta["prefix_included"] = json!(false);
+    exec(&b, "private-B", delta, &[(225, 75)]).append(&w);
+    let mut after_b = resume();
+    after_b["predecessor_launch_id"] = json!("private-B");
+    reject(exec(&a, "private-A", after_b.clone(), &[(525, 175)]).call(&w, None));
+    exec(&c, "private-C", after_b, &[(975, 325)]).append(&w);
+    amount(&w, "two", 300);
+    amount(&w, "three", 0);
+    exec(&a, "private-A", fresh(), &[(525, 175)]).append(&w);
+    success(command(&w, &["sync", "rebuild"]));
+    amount(&w, "one", 700);
+    amount(&w, "two", 300);
+    amount(&w, "three", 300);
+}
+
+#[test]
+fn a08_across_datasets_use_only_the_foreign_endpoint() {
+    let w = Workspace::new("codex-meter-neighbor");
+    let b = closed(&w, "two");
+    let y = exec(&b, "private-B", resume(), &[(750, 250)]);
+    y.append(&w);
+    amount(&w, "two", 0);
+    let datasets = json!({"schema_version":1,"datasets":{
+        "demo":{"work_items":"gh:example/demo"},"other":{"work_items":"gh:example/other"}
+    }});
+    fs::write(
+        w.data.join(agent_run_tracker::work_item::DATASETS_FILE),
+        datasets.to_string(),
+    )
+    .unwrap();
+    let other = |args: &[&str]| {
+        w.command(&w.tree)
+            .args(["--repo", "other", "--data-repo"])
+            .arg(&w.data)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let started = success(other(&[
+        "run",
+        "start",
+        "--year-month",
+        MONTH,
+        "--harness",
+        "openai/codex/cli",
+        "--task",
+        "gh:example/other#1",
+    ]));
+    let a = started["run_id"].as_str().unwrap();
+    success(other(&["run", "end", "--status", "succeeded"]));
+    let x = exec(a, "private-A", fresh(), &[(300, 100), (225, 75)]);
+    let preview = success(x.collect(&w, None, other));
+    success(x.collect(&w, preview["selection"].as_str(), other));
+    success(command(&w, &["validate"]));
+    success(command(&w, &["sync", "rebuild"]));
+    let report = amount(&w, "two", 300);
+    assert_eq!(report["observed_input_tokens"], 225);
+    let predecessor = success(other(&["report", "task", "gh:example/other#1"]));
+    assert_eq!(predecessor["observed_input_tokens"], 525);
+    assert_eq!(predecessor["observed_output_tokens"], 175);
+}
+
+#[test]
+fn a04_private_fields_history_and_mutated_public_facts_fail_closed() {
+    let w = Workspace::new("codex-meter-redaction");
+    let a = closed(&w, "one");
+    let mut x = exec(&a, "private-A", fresh(), &[(300, 100)]);
+    x.proof["evidence"]["start"]["note"] = json!("private-free-text");
+    reject(x.call(&w, None));
+    x.proof["evidence"]["start"] = fresh();
+    x.append(&w);
+    let mut n = rollout(&w, &a, &[(300, 100, false)]);
+    let original = n.log.clone();
+    for (field, value) in [
+        ("parent_thread_id", json!("private-parent")),
+        ("history_base", json!({"ordinal":0})),
+        ("forked_from_id", json!("private-base")),
+        ("cli_version", json!("0.178.0")),
+    ] {
+        let mut meta: Value = serde_json::from_str(original.lines().next().unwrap()).unwrap();
+        meta["payload"][field] = value;
+        n.log = format!("{}\n{}", meta, original.lines().nth(1).unwrap());
+        reject(n.call(&w, None));
+    }
+    n.log = original;
+    n.proof["evidence"]["requests"][0]["response_id"] = json!("private-wrong");
+    reject(n.call(&w, None));
+    let file = w.runs().join(format!("{a}.jsonl"));
+    let text = fs::read_to_string(&file).unwrap();
+    let edited = text.replace(
+        "\"observation\":\"fresh\"",
+        "\"observation\":\"fresh\",\"note\":\"extra\"",
+    );
+    assert_ne!(text, edited);
+    fs::write(&file, edited).unwrap();
+    reject(command(&w, &["validate"]));
+    assert!(!command(&w, &["sync", "rebuild"]).status.success());
+}
