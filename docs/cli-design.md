@@ -1509,6 +1509,12 @@ The T3 thread and launch identifiers are independent of ART Run IDs.
   entire interval has no launch metadata, use empty `recentRuns` and
   `items` on one target already associated with that thread. Re-preview
   when the native logs arrive. A restarted session needs its own target.
+  A missing ordinal or an unverified launch between two measured parts
+  also breaks continuity. For example, if only turns 1 and 3 are known,
+  give them separate targets even when both use the same Codex session.
+  If turn 2 later proves to be Claude Code, replay with three targets
+  in order, keeping the original targets for turns 1 and 3. A previously
+  measured turn keeps its evidence if its file becomes unavailable.
 - **Files.** Reference repeatable `--file` arguments by zero-based
   `fileIndex`. A file may serve several turns. No path is read from the
   projection. Omit the index when the source or link is unavailable.
@@ -1840,7 +1846,7 @@ error formats. Unreadable files still exit 1.
 | `evidence_range_mismatch`, `evidence_request_count_mismatch` | Verify inclusive bounds and the complete ordered request list for those bounds. |
 | `evidence_position_mismatch`, `evidence_response_mismatch` | Compare each ordinal or step and each response ID with the independent record. |
 | `unverified_t3_item` | Check the T3 thread, launch, provider instance and native item identities. Exclude inherited items. Supply one completed anchor per measured Codex turn. |
-| `t3_segment_mismatch` | Supply one distinct ART Run per consecutive engine and provider instance, in order. Check repeated year and month arguments. |
+| `t3_segment_mismatch` | Supply one distinct ART Run for each verified segment, in order. Check engine, provider instance, native session, missing ordinals, unverified launches and repeated year and month arguments. |
 | `invalid_t3_timeline` | Verify the interval, launch identity and owner of every referenced request. Do not reuse an ordinal for another launch or move a request to a different turn. |
 | `unverified_codex_turn`, `invalid_codex_turn` | Check the root turn, lifecycle, active prefix and previous assignments. Never reuse a host Run for a different turn. |
 | `unsupported_hosted_tools` | Check for missing or ambiguous native call IDs and unsupported tool kinds. Preserve the original range. |
