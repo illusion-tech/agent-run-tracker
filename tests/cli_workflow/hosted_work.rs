@@ -463,7 +463,7 @@ fn work_publication_requires_the_reviewers_evidence_on_the_same_baseline() {
     assert_eq!(sent["published"], true);
 }
 
-fn declared(w: &Workspace, choices: Value) -> Value {
+pub(super) fn declared(w: &Workspace, choices: Value) -> Value {
     let cohort = json!({"schema_version":1,"scope":{"dataset":"demo","study":"work","snapshot":"frozen","task_family":"fix","difficulty":"M","clock":"utc","start_ms":1,"end_exclusive_ms":100,"cutoff_ms":4102444800000_i64},
         "groups":[{"id":"A","token_basis":"tokens-v1","acceptance_rule":"suite-v1","permissions":"local-read","strategy":choices}],
         "members":[{"task_id":work_item("one"),"group":"A","entry_ms":1,"outcome":"accepted","outcome_ms":200,"decision_ref":"first","first":"pass","first_at_ms":100,"first_ref":"review"}]});

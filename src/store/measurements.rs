@@ -29,6 +29,26 @@ pub(super) fn binding_missing_usage(declared: Option<&str>, effective: Option<&s
         })
 }
 
+/// Reporting can learn about unobserved work without changing historical
+/// binding digests. Do not turn a timing-only gap into a usage gap.
+pub(super) fn report_missing_usage(
+    harness: &str,
+    declared: Option<&str>,
+    effective: Option<&str>,
+) -> bool {
+    binding_missing_usage(declared, effective)
+        || (harness == crate::identity::T3_DESKTOP
+            && super::declares_gap(effective, crate::pending_state::UNCOLLECTED_TAIL))
+        || [
+            "codex_compaction_unverified",
+            "missing_compaction_response",
+            "missing_t3_turn",
+            "partial_t3_turn",
+        ]
+        .iter()
+        .any(|reason| super::declares_gap(effective, reason))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, Debug)]
 #[serde(rename_all = "snake_case")]
 pub enum RecordKind {

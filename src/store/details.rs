@@ -414,20 +414,11 @@ impl TelemetryDb {
                         started_at_ms: row.get(9)?,
                         ended_at_ms: row.get(10)?,
                         binding_missing_usage,
-                        missing_usage: binding_missing_usage
-                            || (row.get::<_, String>(8)? == crate::identity::T3_DESKTOP
-                                && super::declares_gap(
-                                    gap_reason.as_deref(),
-                                    crate::pending_state::UNCOLLECTED_TAIL,
-                                ))
-                            || [
-                                "codex_compaction_unverified",
-                                "missing_compaction_response",
-                                "missing_t3_turn",
-                                "partial_t3_turn",
-                            ]
-                            .iter()
-                            .any(|reason| super::declares_gap(gap_reason.as_deref(), reason)),
+                        missing_usage: measurements::report_missing_usage(
+                            &row.get::<_, String>(8)?,
+                            declared.as_deref(),
+                            gap_reason.as_deref(),
+                        ),
                         row: RunListRow {
                             run_id: row.get(0)?,
                             declared_root_runtime: match row.get(13)? {
