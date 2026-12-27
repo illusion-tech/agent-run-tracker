@@ -44,7 +44,12 @@ enum InputClaim {
     },
 }
 
-pub(super) fn check(target: &RunTarget, held: &str, raw: &str, input: Evidence) -> Option<Checked> {
+pub(super) fn check(
+    target: &RunTarget,
+    held: &str,
+    raw: &str,
+    input: Evidence,
+) -> Result<Checked, Reason> {
     let Evidence {
         dataset,
         task_id,
@@ -54,22 +59,27 @@ pub(super) fn check(target: &RunTarget, held: &str, raw: &str, input: Evidence) 
         records,
         claim,
     } = input;
-    if dataset != target.repo || !usable(&evidence_id) || !usable(&output_id) {
-        return None;
+    if dataset != target.repo {
+        return Err(Reason::Dataset);
+    }
+    if !usable(&evidence_id) || !usable(&output_id) {
+        return Err(Reason::Identity);
     }
     let evidence = PublicAnchor::derive("art-work-evidence-v1", &evidence_id);
     let mut prior = None;
     for line in held.lines().filter(|s| !s.trim().is_empty()) {
-        let e: EventEnvelope = serde_json::from_str(line).ok()?;
+        let e: EventEnvelope = serde_json::from_str(line).map_err(|_| Reason::Held)?;
         if work::fact(&e).is_some_and(|f| f.evidence == evidence) {
             prior = Some(e);
         }
     }
-    let mut db = TelemetryDb::open_in_memory().ok()?;
+    let mut db = TelemetryDb::open_in_memory().map_err(|_| Reason::Projection)?;
     db.load_repo_dir(&agent_run_tracker::layout::repos_dir(&target.root).join(&dataset))
-        .ok()?;
+        .map_err(|_| Reason::Held)?;
     let scope = std::slice::from_ref(&task_id);
-    let before = db.member_work(scope, true, RunFilter::default()).ok()?;
+    let before = db
+        .member_work(scope, true, RunFilter::default())
+        .map_err(|_| Reason::Projection)?;
     let resolve = |run: &str, key: &str| {
         if prior.is_none()
             && !before
@@ -77,9 +87,11 @@ pub(super) fn check(target: &RunTarget, held: &str, raw: &str, input: Evidence) 
                 .iter()
                 .any(|m| m.included && m.storing_run == run && m.record_id == key)
         {
-            return None;
+            return Err(Reason::Endpoint);
         }
-        db.work_endpoint(run, key).ok()?
+        db.work_endpoint(run, key)
+            .map_err(|_| Reason::Projection)?
+            .ok_or(Reason::Endpoint)
     };
     let bind = |r: Ref| resolve(&r.run_id, &r.record_id);
     let claim = match claim {
@@ -98,12 +110,13 @@ pub(super) fn check(target: &RunTarget, held: &str, raw: &str, input: Evidence) 
     };
     let records = records
         .iter()
-        .map(|id| Some(resolve(&target.id, id)?.member))
-        .collect::<Option<Vec<_>>>()?;
+        .map(|id| resolve(&target.id, id).map(|endpoint| endpoint.member))
+        .collect::<Result<Vec<_>, _>>()?;
     let snapshot = if let Some(e) = &prior {
-        work::fact(e)?.snapshot.clone()
+        work::fact(e).ok_or(Reason::Held)?.snapshot.clone()
     } else {
-        let state = serde_json::to_string(&(held, &before, &claim)).ok()?;
+        let state =
+            serde_json::to_string(&(held, &before, &claim)).map_err(|_| Reason::Projection)?;
         PublicAnchor::derive("art-work-preview-v1", &state)
     };
     let fact = work::Fact {
@@ -118,18 +131,19 @@ pub(super) fn check(target: &RunTarget, held: &str, raw: &str, input: Evidence) 
     };
     let at = if let Some(e) = &prior {
         if work::fact(e) != Some(&fact) {
-            return None;
+            return Err(Reason::Changed);
         }
-        e.recorded_at_ms?
+        e.recorded_at_ms.ok_or(Reason::Held)?
     } else {
         crate::now_ms()
     };
     let event = ExecutionFact::WorkResult(Box::new(fact.clone())).event(&target.id, at);
-    if !record_violations(&event).is_empty() {
-        return None;
-    }
-    db.ingest_events(std::slice::from_ref(&event)).ok()?;
-    let after = db.member_work(scope, false, RunFilter::default()).ok()?;
+    check_record(&event)?;
+    db.ingest_events(std::slice::from_ref(&event))
+        .map_err(Reason::projection)?;
+    let after = db
+        .member_work(scope, false, RunFilter::default())
+        .map_err(|_| Reason::Projection)?;
     let selection = serde_json::to_vec(&(
         "art-work-selection-v1",
         &target.month,
@@ -137,8 +151,8 @@ pub(super) fn check(target: &RunTarget, held: &str, raw: &str, input: Evidence) 
         crate::content_digest(raw),
         &event.ingest_event_id,
     ))
-    .ok()?;
-    Some(Checked {
+    .map_err(|_| Reason::Projection)?;
+    Ok(Checked {
         summary: json!(fact),
         selection: format!("sel_{}", crate::bytes_digest(&selection)),
         member_impact: Some(json!({"replayed":prior.is_some(),"task_id":task_id,

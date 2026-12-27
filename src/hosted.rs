@@ -1,5 +1,8 @@
 //! Explicit, local T3 launch observations. No directory probing, host database
 //! access, host-provided usage, automatic trust or inferred delegation.
+mod diagnostic;
+pub(super) use diagnostic::Reason;
+use diagnostic::{check_record, check_run};
 pub(super) mod meter;
 mod supplement;
 use agent_run_tracker::adapters::antigravity::results as planner;
@@ -14,7 +17,7 @@ use agent_run_tracker::identity::{
     ANTIGRAVITY, CODEX_CLI, CODEX_DESKTOP, DesktopRecord, PublicAnchor, RecordKey, T3_DESKTOP,
 };
 use agent_run_tracker::observations::{self, Sampling};
-use agent_run_tracker::rules::{RunChecker, record_violations};
+use agent_run_tracker::rules::RunChecker;
 use agent_run_tracker::schema::{EventEnvelope, EventPayload, ExecutionFact, RunStatus};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -38,18 +41,8 @@ pub(super) struct Import {
     expect_selection: Option<String>,
 }
 
-pub(super) fn invalid(cli: &GlobalOpts) -> CliError {
-    CliError::Validation(cli.error_text(
-        "host-proof-invalid",
-        "无法核实 T3 执行归属或请求范围 (invalid_host_evidence)",
-    ))
-}
-
 fn stale(cli: &GlobalOpts) -> CliError {
-    CliError::Validation(cli.error_text(
-        "host-selection-stale",
-        "T3 选区已改变，请重新预览 (stale_selection)",
-    ))
+    Reason::Stale.error(cli)
 }
 
 fn read(path: &Path, cli: &GlobalOpts) -> Result<String, CliError> {
@@ -224,21 +217,24 @@ impl Guard {
         cli: &GlobalOpts,
     ) -> Result<Self, CliError> {
         let Some(runtime) = runtime else {
-            return Err(invalid(cli));
+            return Err(Reason::Context.error(cli));
         };
         capabilities::check_source(T3_DESKTOP, Some(runtime), log.adapter, None, cli)?;
-        if cli.repo.is_none()
-            || cli.data_repo.is_none()
-            || !target.is_hosted()?
-            || log.execution_id.is_some()
+        if cli.repo.is_none() || cli.data_repo.is_none() {
+            return Err(Reason::Context.error(cli));
+        }
+        if !target.is_hosted()? {
+            return Err(Reason::Harness.error(cli));
+        }
+        if log.execution_id.is_some()
             || log.counter_start != "0"
             || log.selection.since_ms.is_some()
             || log.selection.until_ms.is_some()
         {
-            return Err(invalid(cli));
+            return Err(Reason::Range.error(cli));
         }
         let proof = read(path, cli)?;
-        let launch: Launch = serde_json::from_str(&proof).map_err(|_| invalid(cli))?;
+        let launch: Launch = serde_json::from_str(&proof).map_err(|_| Reason::Format.error(cli))?;
         let s = &log.selection;
         let bounds = match log.adapter {
             CliAdapterKind::Codex => s.from_ordinal.zip(s.to_ordinal),
@@ -251,7 +247,10 @@ impl Guard {
         if !(launch.schema_version == 1 || outcomes || branch)
             || (!outcomes && launch.ordered_tool_results)
             || (!outcomes && launch.requests.iter().any(|w| w.usage_revision.is_some()))
-            || branch != launch.history.is_some()
+        {
+            return Err(Reason::Version.error(cli));
+        }
+        if branch != launch.history.is_some()
             || launch.history.as_ref().is_some_and(|h| {
                 !usable(&h.rollout_id)
                     || !usable(&h.base.thread_id)
@@ -260,24 +259,43 @@ impl Guard {
                     || h.base.end_ordinal_exclusive >= launch.from
                     || h.base.end_byte_offset == 0
             })
-            || launch.run_id != target.id
-            || launch.harness_id != T3_DESKTOP
-            || launch.runtime_id != runtime
-            || launch.agent_ref != agent.unwrap_or("root")
+        {
+            return Err(Reason::History.error(cli));
+        }
+        if launch.run_id != target.id {
+            return Err(Reason::Run.error(cli));
+        }
+        if launch.harness_id != T3_DESKTOP {
+            return Err(Reason::Harness.error(cli));
+        }
+        if launch.runtime_id != runtime {
+            return Err(Reason::Runtime.error(cli));
+        }
+        if launch.agent_ref != agent.unwrap_or("root")
             || (launch.agent_ref == "unassigned") != launch.root_host_thread_id.is_some()
-            || launch.from > launch.to
-            || bounds != Some((launch.from, launch.to))
-            || launch.requests.is_empty()
-            || !usable(&launch.instance_id)
-            || !usable(&launch.session_id)
-            || !usable(&launch.host_thread_id)
+        {
+            return Err(Reason::Agent.error(cli));
+        }
+        if launch.from > launch.to || bounds != Some((launch.from, launch.to)) {
+            return Err(Reason::Range.error(cli));
+        }
+        if launch.requests.is_empty() {
+            return Err(Reason::Count.error(cli));
+        }
+        if !usable(&launch.instance_id) {
+            return Err(Reason::Instance.error(cli));
+        }
+        if !usable(&launch.session_id) {
+            return Err(Reason::Session.error(cli));
+        }
+        if !usable(&launch.host_thread_id)
             || match log.adapter {
                 CliAdapterKind::Codex => !launch.thread_id.as_deref().is_some_and(usable),
                 CliAdapterKind::Antigravity => launch.thread_id.is_some(),
                 _ => true,
             }
         {
-            return Err(invalid(cli));
+            return Err(Reason::Thread.error(cli));
         }
         match (&launch.delegation, &launch.native_delegation) {
             (None, None) if launch.agent_ref == "root" => (),
@@ -300,7 +318,7 @@ impl Guard {
                     && usable(&d.parent_host_thread_id)
                     && d.child_host_thread_id == launch.host_thread_id
                     && d.parent_host_thread_id != launch.host_thread_id => {}
-            _ => return Err(invalid(cli)),
+            _ => return Err(Reason::Delegation.error(cli)),
         }
         let mut guard = Self {
             launch,
@@ -317,7 +335,7 @@ impl Guard {
         let l = &self.launch;
         if l.schema_version == 2 {
             let selection = planner::guarded(&raw, l.from, l.to, l.ordered_tool_results, finalize)
-                .ok_or_else(|| invalid(cli))?;
+                .ok_or_else(|| Reason::Planner.error(cli))?;
             self.snapshot = selection.measurements;
             self.planners = selection.planners;
             self.planner_digest = Some(selection.digest);
@@ -330,7 +348,7 @@ impl Guard {
     /// Hash the authorized prefix locally. No log digest, private ID or path
     /// goes into the public evidence. The reader still sees the whole file to
     /// join late results and reject contradictions beyond the selected end.
-    fn native(&self) -> Option<NativeSelection> {
+    fn native(&self) -> Result<NativeSelection, Reason> {
         let launch = &self.launch;
         Self::window(
             &self.snapshot,
@@ -354,7 +372,7 @@ impl Guard {
         (from, to): (u64, u64),
         count: usize,
         branch: Option<&Branch>,
-    ) -> Option<NativeSelection> {
+    ) -> Result<NativeSelection, Reason> {
         #[derive(Deserialize)]
         struct Line<'a> {
             #[serde(rename = "type")]
@@ -403,34 +421,36 @@ impl Guard {
             if text.is_empty() {
                 continue;
             }
-            let line: Line = serde_json::from_str(text).ok()?;
+            let line: Line = serde_json::from_str(text).map_err(|_| Reason::Native)?;
             let position = if thread_id.is_some() {
                 // Even beyond the selected end, a rollback changes the
                 // meaning of positions in this previously observed history.
                 if line.missing_initial_baseline
                     || line.kind == "thread_rolled_back"
                     || (line.kind == "event_msg"
-                        && serde_json::from_str::<Message>(line.payload?.get())
-                            .ok()?
-                            .kind
+                        && serde_json::from_str::<Message>(
+                            line.payload.ok_or(Reason::Native)?.get(),
+                        )
+                        .map_err(|_| Reason::Native)?
+                        .kind
                             == "thread_rolled_back")
                 {
-                    return None;
+                    return Err(Reason::History);
                 }
-                line.ordinal?
+                line.ordinal.ok_or(Reason::Position)?
             } else {
-                line.step_index?
+                line.step_index.ok_or(Reason::Position)?
             };
             if (last.is_none() && branch.is_some() && line.kind != "session_meta")
                 || last.is_some_and(|n| n >= position)
             {
-                return None;
+                return Err(Reason::Position);
             }
             last = Some(position);
             if position > to {
                 // A second launch or history change is not an unrelated tail.
                 if thread_id.is_some() && line.kind == "session_meta" {
-                    return None;
+                    return Err(Reason::History);
                 }
                 continue;
             }
@@ -439,12 +459,21 @@ impl Guard {
             if let Some(thread) = thread_id {
                 match line.kind.as_str() {
                     "session_meta" => {
-                        let m: Meta = serde_json::from_str(line.payload?.get()).ok()?;
-                        if meta
-                            || m.id != *thread
-                            || m.session_id.as_ref().unwrap_or(&m.id) != session_id
-                            || m.parent_thread_id.as_ref() != parent
-                            || m.missing_initial_baseline
+                        let m: Meta =
+                            serde_json::from_str(line.payload.ok_or(Reason::Native)?.get())
+                                .map_err(|_| Reason::Native)?;
+                        if meta || m.id != *thread {
+                            return Err(Reason::Thread);
+                        }
+                        if m.session_id.as_ref().unwrap_or(&m.id) != session_id {
+                            return Err(Reason::Session);
+                        }
+                        if m.parent_thread_id.as_ref() != parent
+                            || (thread != session_id && parent.is_none())
+                        {
+                            return Err(Reason::Delegation);
+                        }
+                        if m.missing_initial_baseline
                             || m.history_base.as_ref() != branch.map(|b| &b.base)
                             || branch.is_some_and(|b| {
                                 position != b.base.end_ordinal_exclusive
@@ -453,9 +482,8 @@ impl Guard {
                             })
                             || m.forked_from_ordinal_exclusive.is_some()
                             || m.forked_from_id.is_some()
-                            || (thread != session_id && parent.is_none())
                         {
-                            return None;
+                            return Err(Reason::History);
                         }
                         version = m
                             .cli_version
@@ -466,16 +494,23 @@ impl Guard {
                         meta = true;
                     }
                     "token_usage_record" if position >= from => {
-                        let r: Response = serde_json::from_str(line.payload?.get()).ok()?;
-                        if !meta
-                            || &r.session_id != session_id
-                            || r.thread_id != *thread
-                            || r.parent_thread_id
-                                .as_ref()
-                                .is_some_and(|id| Some(id) != parent)
-                            || !usable(&r.response_id)
+                        let r: Response =
+                            serde_json::from_str(line.payload.ok_or(Reason::Native)?.get())
+                                .map_err(|_| Reason::Native)?;
+                        if !meta || &r.session_id != session_id {
+                            return Err(Reason::Session);
+                        }
+                        if r.thread_id != *thread {
+                            return Err(Reason::Thread);
+                        }
+                        if r.parent_thread_id
+                            .as_ref()
+                            .is_some_and(|id| Some(id) != parent)
                         {
-                            return None;
+                            return Err(Reason::Delegation);
+                        }
+                        if !usable(&r.response_id) {
+                            return Err(Reason::Response);
                         }
                         responses.insert(position, r.response_id);
                         selected += 1;
@@ -486,15 +521,18 @@ impl Guard {
                 // The direct adapter historically defaults a missing status
                 // to success. Do not admit that fallback as a hosted result.
                 if line.status.is_none() || line.source.as_deref().is_some_and(|s| s != "MODEL") {
-                    return None;
+                    return Err(Reason::Planner);
                 }
                 selected += 1;
             }
         }
-        if selected != count || last? < to {
-            return None;
+        if last.is_none_or(|end| end < to) {
+            return Err(Reason::Range);
         }
-        Some(NativeSelection {
+        if selected != count {
+            return Err(Reason::Count);
+        }
+        Ok(NativeSelection {
             prefix: format!("{:x}", digest.finalize()),
             responses,
             version,
@@ -506,7 +544,7 @@ impl Guard {
         record: &mut EventEnvelope,
         witness: &Witness,
         selection: &NativeSelection,
-    ) -> Option<HostedMember> {
+    ) -> Result<HostedMember, Reason> {
         let l = &self.launch;
         let EventPayload::RequestCompleted {
             started_at_ms,
@@ -514,22 +552,24 @@ impl Guard {
             ..
         } = &record.payload
         else {
-            return None;
+            return Err(Reason::Native);
         };
-        let native = RecordKey::decode(&record.ingest_event_id).ok()?;
+        let native = RecordKey::decode(&record.ingest_event_id).map_err(|_| Reason::Native)?;
         let (session, cli_thread, response) = match native {
             RecordKey::CodexDesktop {
                 anchor,
                 record: DesktopRecord::Position(ordinal),
             } => {
-                let thread = l.thread_id.as_deref()?;
-                let id = selection.responses.get(&ordinal)?;
-                if ordinal != witness.position
-                    || witness.response_id.as_ref() != Some(id)
-                    || witness.created_at_ms.is_some()
-                    || anchor != PublicAnchor::derive(CODEX_DESKTOP, thread)
-                {
-                    return None;
+                let thread = l.thread_id.as_deref().ok_or(Reason::Thread)?;
+                let id = selection.responses.get(&ordinal).ok_or(Reason::Position)?;
+                if ordinal != witness.position {
+                    return Err(Reason::Position);
+                }
+                if witness.response_id.as_ref() != Some(id) || witness.created_at_ms.is_some() {
+                    return Err(Reason::Response);
+                }
+                if anchor != PublicAnchor::derive(CODEX_DESKTOP, thread) {
+                    return Err(Reason::Thread);
                 }
                 (
                     PublicAnchor::derive(CODEX_DESKTOP, &l.session_id),
@@ -538,18 +578,22 @@ impl Guard {
                 )
             }
             RecordKey::Antigravity { anchor, step, .. } => {
-                if step != witness.position
-                    || (l.schema_version == 1 && *status == RunStatus::Incomplete)
+                if step != witness.position {
+                    return Err(Reason::Position);
+                }
+                if anchor != PublicAnchor::derive(ANTIGRAVITY, &l.session_id) {
+                    return Err(Reason::Session);
+                }
+                if (l.schema_version == 1 && *status == RunStatus::Incomplete)
                     || witness.response_id.is_some()
                     || started_at_ms.is_none()
                     || *started_at_ms != witness.created_at_ms
-                    || anchor != PublicAnchor::derive(ANTIGRAVITY, &l.session_id)
                 {
-                    return None;
+                    return Err(Reason::Planner);
                 }
                 (anchor, None, None)
             }
-            _ => return None,
+            _ => return Err(Reason::Native),
         };
         let host = |id: &str| PublicAnchor::derive("art-t3-thread-v1", id);
         let d = l.delegation.as_ref();
@@ -561,15 +605,18 @@ impl Guard {
             .map(|b| b.history(&instance, witness.position));
         if history.is_some() {
             let key = RecordKey::CodexDesktop {
-                anchor: PublicAnchor::derive(CODEX_DESKTOP, l.thread_id.as_deref()?),
+                anchor: PublicAnchor::derive(
+                    CODEX_DESKTOP,
+                    l.thread_id.as_deref().ok_or(Reason::Thread)?,
+                ),
                 record: DesktopRecord::Response(observations::subject(
                     &instance,
                     &session,
-                    response.as_ref()?.as_str(),
+                    response.as_ref().ok_or(Reason::Response)?.as_str(),
                 )),
             };
             let EventPayload::RequestCompleted { request_id, .. } = &mut record.payload else {
-                return None;
+                return Err(Reason::Native);
             };
             *request_id = key.entity(&record.run_id);
             record.ingest_event_id = key.encode();
@@ -599,7 +646,7 @@ impl Guard {
             cli_thread,
             response,
         };
-        fact.valid_shape().then_some(fact)
+        fact.valid_shape().then_some(fact).ok_or(Reason::Agent)
     }
 
     pub fn bind(
@@ -612,20 +659,30 @@ impl Guard {
         cli: &GlobalOpts,
     ) -> Result<Batch, CliError> {
         let l = &self.launch;
-        if records.len() != l.requests.len()
-            || diagnostics.is_some_and(|d| {
-                d.source != Some(CODEX_DESKTOP) || d.pending_tools != 0 || d.usage_summaries != 0
-            })
-        {
-            return Err(invalid(cli));
+        if diagnostics.is_some_and(|d| d.source != Some(CODEX_DESKTOP)) {
+            return Err(Reason::Native.error(cli));
         }
-        let selection = self.native().ok_or_else(|| invalid(cli))?;
+        if diagnostics.is_some_and(|d| d.pending_tools != 0)
+            || records
+                .iter()
+                .any(|e| matches!(e.payload, EventPayload::ToolCallCompleted { .. }))
+        {
+            return Err(Reason::Tools.error(cli));
+        }
+        if diagnostics.is_some_and(|d| d.usage_summaries != 0) {
+            return Err(Reason::Summary.error(cli));
+        }
+        if records.len() != l.requests.len() {
+            return Err(Reason::Count.error(cli));
+        }
+        let selection = self.native().map_err(|r| r.error(cli))?;
         let mut known = HashMap::new();
         let mut lifecycle = Vec::new();
         let mut checker = RunChecker::new(&target.id);
         let mut started = false;
         for (idx, text) in held.lines().filter(|s| !s.trim().is_empty()).enumerate() {
-            let event: EventEnvelope = serde_json::from_str(text).map_err(|_| invalid(cli))?;
+            let event: EventEnvelope =
+                serde_json::from_str(text).map_err(|_| Reason::Held.error(cli))?;
             checker.push(idx + 1, &event);
             match &event.payload {
                 EventPayload::RunStarted { harness_id, .. } if harness_id == T3_DESKTOP => {
@@ -641,7 +698,7 @@ impl Guard {
             known.insert(event.ingest_event_id.clone(), event);
         }
         if !started {
-            return Err(invalid(cli));
+            return Err(Reason::Harness.error(cli));
         }
         let mut facts = Vec::new();
         let mut choices = Vec::new();
@@ -649,13 +706,13 @@ impl Guard {
         for (record, witness) in records.iter_mut().zip(&l.requests) {
             let update = if l.schema_version == 2 {
                 let old = known.get(&record.ingest_event_id);
-                planner_update(record, old, witness).ok_or_else(|| invalid(cli))?
+                planner_update(record, old, witness).ok_or_else(|| Reason::Revision.error(cli))?
             } else {
                 None
             };
             let member = self
                 .join(record, witness, &selection)
-                .ok_or_else(|| invalid(cli))?;
+                .map_err(|r| r.error(cli))?;
             let sampling = diagnostics
                 .and_then(|d| d.sampling.get(&witness.position))
                 .filter(|_| {
@@ -677,7 +734,7 @@ impl Guard {
             let outcomes = if l.schema_version == 2 {
                 self.planners
                     .get(&witness.position)
-                    .ok_or_else(|| invalid(cli))?
+                    .ok_or_else(|| Reason::Position.error(cli))?
                     .facts(&member, witness.position, log.selection.finalize)
             } else {
                 vec![]
@@ -708,21 +765,17 @@ impl Guard {
                 facts.push(fact);
             }
             for event in std::iter::once(&*record).chain(&facts[start..]) {
-                if !record_violations(event).is_empty() {
-                    return Err(invalid(cli));
-                }
+                check_record(event).map_err(|r| r.error(cli))?;
                 if let Some(old) = known.get(&event.ingest_event_id) {
                     if !old.same_record(event) {
-                        return Err(invalid(cli));
+                        return Err(Reason::Changed.error(cli));
                     }
                 } else {
                     checker.push(0, event);
                 }
             }
         }
-        if !checker.finish().is_empty() {
-            return Err(invalid(cli));
-        }
+        check_run(checker).map_err(|r| r.error(cli))?;
         let payloads: Vec<_> = facts.iter().map(|f| &f.payload).collect();
         let bytes = serde_json::to_vec(&(
             "art-t3-selection-v1",
@@ -814,7 +867,7 @@ impl Batch {
         cli: &GlobalOpts,
     ) -> Result<(), CliError> {
         execution::check_other_claims(&target.root, &target.id, events.iter().chain(&self.facts))
-            .map_err(|_| invalid(cli))
+            .map_err(|e| Reason::claim(e).error(cli))
     }
 }
 
@@ -827,10 +880,10 @@ impl Import {
         cli: &GlobalOpts,
     ) -> Result<(), CliError> {
         if self.runtime.as_deref() != Some(execution::CODEX) || self.agent_ref.is_some() {
-            return Err(meter::invalid(cli));
+            return Err(Reason::Meter.error(cli));
         }
         let (Some(proof), Some(expected)) = (&self.evidence_file, &self.expect_selection) else {
-            return Err(meter::invalid(cli));
+            return Err(Reason::Meter.error(cli));
         };
         meter::Input {
             log,
@@ -857,10 +910,10 @@ impl Import {
             return crate::ingest_log(log, args, None, cwd, cfg, cli);
         }
         let (Some(id), month, producer) = args else {
-            return Err(invalid(cli));
+            return Err(Reason::Context.error(cli));
         };
         let (Some(proof), Some(expected)) = (&self.evidence_file, &self.expect_selection) else {
-            return Err(invalid(cli));
+            return Err(Reason::Selection.error(cli));
         };
         let target = resolve_run_target(cwd, cfg, cli, Some(id), month)?;
         let mut guard = Guard::read(
@@ -886,7 +939,7 @@ impl Import {
                 None,
                 CopilotScope::default(),
             )
-            .map_err(|_| invalid(cli))
+            .map_err(|_| Reason::Native.error(cli))
         };
         let initial = project(&guard.snapshot)?;
         let common = agent_run_tracker::config::current_git_dir(cwd)
@@ -894,71 +947,74 @@ impl Import {
             .and_then(|d| crate::common_git_dir(&d).ok());
         let coverage = agent_run_tracker::request_coverage::selected(&initial.events).resolve();
         let mut binding = Value::Null;
-        let stats = target.append_with(
-            |txn| {
-                if !crate::run_has_ended(txn.contents())
-                    && let Some(dir) = &common
-                    && crate::deferred::exists(dir, &target.id).map_err(CliError::Validation)?
-                {
-                    return Err(invalid(cli));
-                }
-                // Recheck both inputs under the transaction lock before staging.
-                if crate::content_digest(&read(proof, cli)?) != guard.proof_digest {
-                    return Err(stale(cli));
-                }
-                // A file may grow while waiting for the catalog. Reread the
-                // projection on change, including late joins beyond the end.
-                let current = read(log.file, cli)?;
-                let mut output = if guard.launch.schema_version == 1 && current == guard.snapshot {
-                    initial
-                } else {
-                    guard.refresh(current, log.selection.finalize, cli)?;
-                    project(&guard.snapshot)?
-                };
-                let batch = guard.bind(
-                    &target,
-                    txn.contents(),
-                    &log,
-                    &mut output.events,
-                    output.codex.as_ref(),
-                    cli,
-                )?;
-                if &batch.selection != expected {
-                    return Err(stale(cli));
-                }
-                if let Some(diag) = &output.codex
-                    && let Some(anchor) = &diag.source_anchor
-                    && let others = txn.records_with_anchor(CODEX_DESKTOP, anchor)?
-                    && !others.is_empty()
-                {
-                    let (_, full) = crate::read_codex(
-                        guard.snapshot.as_bytes(),
-                        &target.id,
-                        None,
-                        (&producer, log.source_anchor),
-                        "0",
-                        &log.selection.desktop(),
-                        CodexUsage::Defer,
-                    )
-                    .map_err(|_| invalid(cli))?;
-                    for other in others {
-                        full.check_other_desktop_usage(&log.selection.desktop(), &other)
-                            .map_err(|_| invalid(cli))?;
+        let stats = target
+            .append_with(
+                |txn| {
+                    if !crate::run_has_ended(txn.contents())
+                        && let Some(dir) = &common
+                        && crate::deferred::exists(dir, &target.id).map_err(CliError::Validation)?
+                    {
+                        return Err(Reason::Deferred.error(cli));
                     }
-                }
-                binding = batch.summary();
-                let mut events = output.events;
-                events.extend(batch.facts);
-                Ok(Cow::Owned(events))
-            },
-            || {
-                if persist {
-                    crate::persist_producer_id(&target.id, name, log.file, &producer)?;
-                }
-                Ok(())
-            },
-            || {},
-        )?;
+                    // Recheck both inputs under the transaction lock before staging.
+                    if crate::content_digest(&read(proof, cli)?) != guard.proof_digest {
+                        return Err(stale(cli));
+                    }
+                    // A file may grow while waiting for the catalog. Reread the
+                    // projection on change, including late joins beyond the end.
+                    let current = read(log.file, cli)?;
+                    let mut output =
+                        if guard.launch.schema_version == 1 && current == guard.snapshot {
+                            initial
+                        } else {
+                            guard.refresh(current, log.selection.finalize, cli)?;
+                            project(&guard.snapshot)?
+                        };
+                    let batch = guard.bind(
+                        &target,
+                        txn.contents(),
+                        &log,
+                        &mut output.events,
+                        output.codex.as_ref(),
+                        cli,
+                    )?;
+                    if &batch.selection != expected {
+                        return Err(stale(cli));
+                    }
+                    if let Some(diag) = &output.codex
+                        && let Some(anchor) = &diag.source_anchor
+                        && let others = txn.records_with_anchor(CODEX_DESKTOP, anchor)?
+                        && !others.is_empty()
+                    {
+                        let (_, full) = crate::read_codex(
+                            guard.snapshot.as_bytes(),
+                            &target.id,
+                            None,
+                            (&producer, log.source_anchor),
+                            "0",
+                            &log.selection.desktop(),
+                            CodexUsage::Defer,
+                        )
+                        .map_err(|_| Reason::Native.error(cli))?;
+                        for other in others {
+                            full.check_other_desktop_usage(&log.selection.desktop(), &other)
+                                .map_err(|_| Reason::Overlap.error(cli))?;
+                        }
+                    }
+                    binding = batch.summary();
+                    let mut events = output.events;
+                    events.extend(batch.facts);
+                    Ok(Cow::Owned(events))
+                },
+                || {
+                    if persist {
+                        crate::persist_producer_id(&target.id, name, log.file, &producer)?;
+                    }
+                    Ok(())
+                },
+                || {},
+            )
+            .map_err(|err| diagnostic::write_error(err, cli))?;
         if cli.json {
             println!(
                 "{}",

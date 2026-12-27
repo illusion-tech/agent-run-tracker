@@ -1,7 +1,7 @@
 //! Private upstream references are synthetic. Only opaque joins leave the reader.
 use super::{
-    AG, CODEX, CX, MONTH, ROOT, SESSION, Workspace, collect, command, preview, reject, started,
-    success, work_item,
+    AG, CODEX, CX, MONTH, ROOT, SESSION, Workspace, collect, command, preview, reject,
+    reject_other, started, success, work_item,
 };
 use serde_json::{Value, json};
 use std::{fs, process::Output};
@@ -239,25 +239,31 @@ fn same_count_wrong_keys_exposes_both_gaps_and_scope_mismatch_never_writes() {
     let original = inventory(&w, &run, vec![root()]);
     let path = w.runs().join(format!("{run}.jsonl"));
     let before = fs::read(&path).unwrap();
-    for (key, value) in [
-        ("exhausted", json!(false)),
-        ("total_requests", json!(2)),
-        ("scope", json!("root_only")),
-        ("ended_at_ms", json!(1)),
-        ("started_at_ms", json!(0)),
-        ("root_host_thread_id", json!("private-other")),
-        ("content", json!("private-sensitive")),
+    for (key, value, reason) in [
+        ("exhausted", json!(false), "invalid_inventory"),
+        ("total_requests", json!(2), "invalid_inventory"),
+        ("scope", json!("root_only"), "invalid_evidence_format"),
+        ("ended_at_ms", json!(1), "invalid_execution_evidence"),
+        ("started_at_ms", json!(0), "invalid_inventory_scope"),
+        (
+            "root_host_thread_id",
+            json!("private-other"),
+            "invalid_inventory_scope",
+        ),
+        (
+            "content",
+            json!("private-sensitive"),
+            "invalid_evidence_format",
+        ),
     ] {
         let mut bad = original.clone();
         bad[key] = value;
-        reject(evidence(&w, &run, &bad, None));
+        reject(evidence(&w, &run, &bad, None), reason);
     }
-    reject(evidence(
-        &w,
-        &run,
-        &inventory(&w, &run, vec![root(), root()]),
-        None,
-    ));
+    reject(
+        evidence(&w, &run, &inventory(&w, &run, vec![root(), root()]), None),
+        "invalid_execution_evidence",
+    );
     assert_eq!(fs::read(&path).unwrap(), before);
     append(&w, &run, &inventory(&w, &run, vec![child()]));
     assert_eq!(
@@ -650,30 +656,54 @@ fn an_earlier_cutoff_keeps_the_original_snapshot_and_excludes_late_receipts() {
 fn a_receipt_cannot_choose_a_member_by_timing_label_or_position() {
     let (w, run) = started("proof-target");
     let valid = model("gpt-5.4");
-    reject(evidence(&w, &run, &valid, None));
+    reject(evidence(&w, &run, &valid, None), "missing_hosted_member");
     ingest(&w, &run, CX);
     let path = w.runs().join(format!("{run}.jsonl"));
     let before = fs::read(&path).unwrap();
     for field in ["instance_id", "thread_id", "session_id"] {
         let mut wrong = valid.clone();
         wrong[field] = json!("private-wrong");
-        reject(evidence(&w, &run, &wrong, None));
+        reject(evidence(&w, &run, &wrong, None), "missing_hosted_member");
     }
-    for bad in [
-        json!({"object":"response","id":"private-other","model":"gpt-5.4"}),
-        json!({"object":"response","id":"private-response","input":"private-secret"}),
-        json!({"object":"response","id":"private-response","model":"private-path/name/here"}),
-        json!({"object":"response","id":"private-response","usage":{"input_tokens":1,"input_tokens_details":{"cached_tokens":2}}}),
-        json!({"object":"response","id":"private-response","usage":{"output_tokens":1,"output_tokens_details":{"reasoning_tokens":2}}}),
-        json!({"object":"response","id":"private-response","usage":{"input_tokens":1,"output_tokens":1,"total_tokens":1}}),
+    for (bad, reason) in [
+        (
+            json!({"object":"response","id":"private-other","model":"gpt-5.4"}),
+            "missing_hosted_member",
+        ),
+        (
+            json!({"object":"response","id":"private-response","input":"private-secret"}),
+            "invalid_evidence_format",
+        ),
+        (
+            json!({"object":"response","id":"private-response","model":"private-path/name/here"}),
+            "invalid_execution_evidence",
+        ),
+        (
+            json!({"object":"response","id":"private-response","usage":{"input_tokens":1,"input_tokens_details":{"cached_tokens":2}}}),
+            "invalid_execution_evidence",
+        ),
+        (
+            json!({"object":"response","id":"private-response","usage":{"output_tokens":1,"output_tokens_details":{"reasoning_tokens":2}}}),
+            "invalid_execution_evidence",
+        ),
+        (
+            json!({"object":"response","id":"private-response","usage":{"input_tokens":1,"output_tokens":1,"total_tokens":1}}),
+            "invalid_provider_receipt",
+        ),
     ] {
-        reject(evidence(&w, &run, &receipt(bad), None));
+        reject(evidence(&w, &run, &receipt(bad), None), reason);
     }
     let stale = success(evidence(&w, &run, &valid, None));
-    reject(evidence(&w, &run, &amount(1), stale["selection"].as_str()));
+    reject(
+        evidence(&w, &run, &amount(1), stale["selection"].as_str()),
+        "stale_selection",
+    );
     assert_eq!(fs::read(&path).unwrap(), before);
     append(&w, &run, &amount(100));
-    reject(evidence(&w, &run, &valid, stale["selection"].as_str()));
+    reject(
+        evidence(&w, &run, &valid, stale["selection"].as_str()),
+        "stale_selection",
+    );
     append(&w, &run, &valid);
     let text = fs::read_to_string(&path).unwrap();
     let stripped = text
@@ -682,6 +712,6 @@ fn a_receipt_cannot_choose_a_member_by_timing_label_or_position() {
         .collect::<Vec<_>>()
         .join("\n");
     fs::write(&path, stripped).unwrap();
-    reject(command(&w, &["validate"]));
+    reject_other(command(&w, &["validate"]), "missing_hosted_member");
     assert!(!command(&w, &["sync", "rebuild"]).status.success());
 }

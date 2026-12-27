@@ -202,6 +202,13 @@ fn runtime_discovery_and_host_capabilities_are_separate_offline_checks() {
     assert_eq!(unsupported["supported"], false);
     assert_eq!(unsupported["sources"], serde_json::json!([]));
     filter(t3, "openai/codex/cli", 2);
+    let claude = filter(t3, "anthropic/claude-code", 2);
+    assert!(
+        claude["error"]
+            .as_str()
+            .unwrap()
+            .contains("unregistered_runtime")
+    );
 }
 
 #[test]

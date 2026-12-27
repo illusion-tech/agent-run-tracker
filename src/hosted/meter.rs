@@ -1,13 +1,13 @@
 //! Private same-launch witness for a direct Codex exec and its rollout.
 //! All measured fields come from the normal native readers, never the witness.
-use super::{Guard, read, stale, usable};
+use super::{Guard, Reason, check_record, check_run, read, stale, usable};
 use crate::{CliAdapterKind, CliError, CodexUsage, CopilotScope, GlobalOpts, RunTarget, SourceLog};
 use agent_run_tracker::{
     codex_meter::{self as meter, Fact, Ledger, Primary, Reading, Request, Scope, Turn},
     execution,
     identity::{CODEX_CLI, CODEX_DESKTOP, DesktopRecord, ExecutionDigest, RecordKey},
     observations::codex_response,
-    rules::{RunChecker, record_violations},
+    rules::RunChecker,
     schema::{EventEnvelope, EventPayload, ExecutionFact},
     usage,
 };
@@ -20,10 +20,7 @@ use std::{
 };
 
 pub(crate) fn invalid(cli: &GlobalOpts) -> CliError {
-    CliError::Validation(cli.error_text(
-        "codex-meter-invalid",
-        "无法核实 Codex 进程、主来源或计量范围 (invalid_codex_meter)",
-    ))
+    Reason::Meter.error(cli)
 }
 
 #[derive(Deserialize)]
@@ -106,7 +103,7 @@ pub(crate) struct Input<'a> {
 }
 
 impl Input<'_> {
-    fn readings(&self, w: &Witness, scope: &Scope, raw: &str) -> Option<Vec<Reading>> {
+    fn readings(&self, w: &Witness, scope: &Scope, raw: &str) -> Result<Vec<Reading>, Reason> {
         let log = self.log;
         let parsed = crate::read_source(
             log,
@@ -117,19 +114,19 @@ impl Input<'_> {
             None,
             CopilotScope::default(),
         )
-        .ok()?;
-        let diag = parsed.codex.as_ref()?;
+        .map_err(|_| Reason::Native)?;
+        let diag = parsed.codex.as_ref().ok_or(Reason::Native)?;
         if diag.incomplete_tail
             || diag.usage_summaries != 0
             || diag.gap_reasons.contains("missing_compaction_response")
         {
-            return None;
+            return Err(Reason::Native);
         }
         let mut records = vec![];
         for event in parsed.events {
             if let EventPayload::RequestCompleted { usage, .. } = &event.payload {
                 records.push((
-                    RecordKey::decode(&event.ingest_event_id).ok()?,
+                    RecordKey::decode(&event.ingest_event_id).map_err(|_| Reason::Native)?,
                     usage::fields(usage),
                 ));
             }
@@ -148,34 +145,41 @@ impl Input<'_> {
                     || log.selection.from_ordinal.is_some()
                     || log.selection.to_ordinal.is_some()
                 {
-                    return None;
+                    return Err(Reason::MeterExec);
                 }
                 let execution = ExecutionDigest::derive(CODEX_CLI, execution_id);
                 let mut positions = vec![];
                 let mut open = false;
                 for (n, line) in raw.lines().filter(|s| !s.trim().is_empty()).enumerate() {
-                    let obj: Value = serde_json::from_str(line).ok()?;
+                    let obj: Value = serde_json::from_str(line).map_err(|_| Reason::Native)?;
                     if obj
                         .get("missing_initial_baseline")
                         .is_some_and(|v| v != false)
                         || obj.get("thread_id").is_some_and(|id| id != &w.thread_id)
                     {
-                        return None;
+                        return Err(Reason::MeterExec);
                     }
-                    match (n, obj.get("type")?.as_str()?) {
-                        (0, "thread.started") if obj.get("thread_id")? == &w.thread_id => (),
-                        (0, _) => return None,
+                    match (
+                        n,
+                        obj.get("type")
+                            .and_then(Value::as_str)
+                            .ok_or(Reason::MeterExec)?,
+                    ) {
+                        (0, "thread.started")
+                            if obj.get("thread_id").and_then(Value::as_str)
+                                == Some(w.thread_id.as_str()) => {}
+                        (0, _) => return Err(Reason::Thread),
                         (_, "turn.started") if !open => open = true,
                         (_, "turn.completed") => {
-                            positions.push(u64::try_from(n).ok()?);
+                            positions.push(u64::try_from(n).map_err(|_| Reason::Position)?);
                             open = false;
                         }
                         (_, "item.started" | "item.updated" | "item.completed") => (),
-                        _ => return None,
+                        _ => return Err(Reason::MeterExec),
                     }
                 }
                 if open || records.len() != positions.len() {
-                    return None;
+                    return Err(Reason::MeterExec);
                 }
                 let mut turns = vec![];
                 for ((key, fields), pos) in records.into_iter().zip(positions) {
@@ -185,10 +189,10 @@ impl Input<'_> {
                         ordinal,
                     } = key
                     else {
-                        return None;
+                        return Err(Reason::MeterExec);
                     };
                     if anchor != scope.cli_thread || ex != execution || pos != ordinal {
-                        return None;
+                        return Err(Reason::MeterExec);
                     }
                     turns.push(Turn { ordinal, fields });
                 }
@@ -207,7 +211,7 @@ impl Input<'_> {
                         predecessor: scope.launch(predecessor_launch_id),
                         prefix_included: *prefix_included,
                     }),
-                    _ => return None,
+                    _ => return Err(Reason::MeterBaseline),
                 }
             }
             Evidence::Rollout {
@@ -224,7 +228,7 @@ impl Input<'_> {
                     || log.selection.to_ordinal != Some(*to)
                     || records.len() != requests.len()
                 {
-                    return None;
+                    return Err(Reason::MeterRollout);
                 }
                 let native = Guard::window(
                     raw,
@@ -236,7 +240,7 @@ impl Input<'_> {
                     None,
                 )?;
                 if native.version.as_deref() != Some(meter::VERSION) {
-                    return None;
+                    return Err(Reason::MeterVersion);
                 }
                 let mut details = vec![];
                 for ((key, fields), m) in records.into_iter().zip(requests) {
@@ -245,13 +249,16 @@ impl Input<'_> {
                         record: DesktopRecord::Position(ordinal),
                     } = key
                     else {
-                        return None;
+                        return Err(Reason::MeterRollout);
                     };
-                    if anchor != scope.native_thread
-                        || ordinal != m.position
-                        || native.responses.get(&ordinal) != Some(&m.response_id)
-                    {
-                        return None;
+                    if anchor != scope.native_thread {
+                        return Err(Reason::Thread);
+                    }
+                    if ordinal != m.position {
+                        return Err(Reason::Position);
+                    }
+                    if native.responses.get(&ordinal) != Some(&m.response_id) {
+                        return Err(Reason::Response);
                     }
                     details.push(Request {
                         ordinal,
@@ -264,7 +271,7 @@ impl Input<'_> {
                 if let Some(list) = run_inventory {
                     // The Run checker binds both times to the immutable lifecycle.
                     if !list.exhausted || !list.response_ids.iter().all(|id| usable(id)) {
-                        return None;
+                        return Err(Reason::Inventory);
                     }
                     let mut ids: Vec<_> = list
                         .response_ids
@@ -280,20 +287,28 @@ impl Input<'_> {
                 }
             }
         }
-        Some(out)
+        Ok(out)
     }
 
-    fn check(&self, contents: &str, proof: &str, raw: &str) -> Option<Batch> {
-        let w: Witness = serde_json::from_str(proof).ok()?;
-        if w.schema_version != 1
-            || w.run_id != self.target.id
-            || w.runtime_version != meter::VERSION
-            || w.session_id != w.thread_id
-            || ![&w.instance_id, &w.thread_id, &w.launch_id]
-                .into_iter()
-                .all(|s| usable(s))
-        {
-            return None;
+    fn check(&self, contents: &str, proof: &str, raw: &str) -> Result<Batch, Reason> {
+        let w: Witness = serde_json::from_str(proof).map_err(|_| Reason::Format)?;
+        if w.schema_version != 1 {
+            return Err(Reason::Version);
+        }
+        if w.run_id != self.target.id {
+            return Err(Reason::Run);
+        }
+        if w.runtime_version != meter::VERSION {
+            return Err(Reason::MeterVersion);
+        }
+        if w.session_id != w.thread_id {
+            return Err(Reason::Session);
+        }
+        if !usable(&w.instance_id) {
+            return Err(Reason::Instance);
+        }
+        if ![&w.thread_id, &w.launch_id].into_iter().all(|s| usable(s)) {
+            return Err(Reason::Identity);
         }
         let scope = Scope::root(&w.instance_id, &w.thread_id, self.primary);
         let launch = scope.launch(&w.launch_id);
@@ -302,7 +317,7 @@ impl Input<'_> {
             .filter(|s| !s.trim().is_empty())
             .map(serde_json::from_str::<EventEnvelope>)
             .collect::<Result<Vec<_>, _>>()
-            .ok()?;
+            .map_err(|_| Reason::Held)?;
         let mut checker = RunChecker::new(&self.target.id);
         let mut ledger = Ledger::default();
         let mut known = BTreeMap::new();
@@ -310,7 +325,7 @@ impl Input<'_> {
         for (i, e) in held.iter().enumerate() {
             checker.push(i + 1, e);
             if let Some(f) = meter::fact(e) {
-                ledger.insert(&e.run_id, f).ok()?;
+                ledger.insert(&e.run_id, f).map_err(Reason::Rule)?;
             }
             if matches!(
                 &e.payload,
@@ -329,33 +344,31 @@ impl Input<'_> {
             };
             let mut event =
                 ExecutionFact::CodexMeter(Box::new(f)).event(&w.run_id, crate::now_ms());
-            if !record_violations(&event).is_empty() {
-                return None;
-            }
+            check_record(&event)?;
             if let Some(old) = known.get(&event.ingest_event_id) {
                 event.recorded_at_ms = old.recorded_at_ms;
                 if !old.same_record(&event) {
-                    return None;
+                    return Err(Reason::Changed);
                 }
             } else {
-                ledger.insert(&w.run_id, meter::fact(&event)?).ok()?;
+                ledger
+                    .insert(&w.run_id, meter::fact(&event).ok_or(Reason::Meter)?)
+                    .map_err(Reason::Rule)?;
                 checker.push(0, &event);
             }
             events.push(event);
         }
-        if !checker.finish().is_empty() {
-            return None;
-        }
+        check_run(checker)?;
         let root = &self.target.root;
-        execution::check_other_claims(root, &w.run_id, events.iter()).ok()?;
+        execution::check_other_claims(root, &w.run_id, events.iter()).map_err(Reason::claim)?;
         meter::add_context(
             &mut ledger,
             &agent_run_tracker::layout::repos_dir(root),
             &HashSet::from([w.run_id.clone()]),
         )
-        .ok()?;
-        let projections = ledger.project().ok()?;
-        let row = projections.get(&launch)?;
+        .map_err(|_| Reason::Held)?;
+        let projections = ledger.project().map_err(Reason::Rule)?;
+        let row = projections.get(&launch).ok_or(Reason::Meter)?;
         let summary = json!({
             "run_request_coverage": ledger.coverage(&w.run_id),
             "meter":scope.meter, "primary_source":scope.primary, "runtime_version":meter::VERSION,
@@ -375,8 +388,8 @@ impl Input<'_> {
             &summary,
             &row.rows,
         ))
-        .ok()?;
-        Some(Batch {
+        .map_err(|_| Reason::Projection)?;
+        Ok(Batch {
             events,
             selection: format!("sel_{}", crate::bytes_digest(&bytes)),
             summary,
@@ -402,7 +415,7 @@ impl Input<'_> {
         }
         let inspect = |contents: &str| {
             self.check(contents, &read(self.proof, cli)?, &read(log.file, cli)?)
-                .ok_or_else(|| invalid(cli))
+                .map_err(|r| r.error(cli))
         };
         let batch = inspect(&self.target.contents()?)?;
         let mut result = json!({"ok":true,"adapter":"codex","run_id":self.target.id,"dry_run":expected.is_none(),

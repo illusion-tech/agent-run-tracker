@@ -1,5 +1,5 @@
 //! #188 A04, A05, A08, A09 and A11. These processes and receipts are synthetic.
-use super::{CX, MONTH, SESSION, Workspace, command, reject, success, work_item};
+use super::{CX, MONTH, SESSION, Workspace, command, reject, reject_other, success, work_item};
 use serde_json::{Value, json};
 use std::{fs, process::Output};
 
@@ -219,7 +219,7 @@ fn a09_unproven_first_turn_never_enters_lower_bound() {
     y.append(&w);
     amount(&w, "two", 340);
     y.proof["evidence"]["start"] = fresh();
-    reject(y.call(&w, None));
+    reject(y.call(&w, None), "conflicting_codex_launch");
 }
 
 // #188 section 7. Only the private identifiers have been changed.
@@ -262,7 +262,7 @@ fn a04_one_primary_source_in_both_orders() {
         n.primary = primary;
         x.primary = primary;
         let (first, second) = if primary == CLI { (&x, &n) } else { (&n, &x) };
-        reject(second.call(&w, None));
+        reject(second.call(&w, None), "missing_primary_source");
         first.append(&w);
         let r = amount(&w, "one", 400);
         if primary == CLI {
@@ -277,9 +277,23 @@ fn a04_one_primary_source_in_both_orders() {
         let b = closed(&w, "two");
         let mut other = exec(&b, "private-A", fresh(), &[(300, 100)]);
         other.primary = primary;
-        reject(other.call(&w, None));
+        reject(
+            other.call(&w, None),
+            if other.primary == CLI {
+                "conflicting_host_claim"
+            } else {
+                "missing_primary_source"
+            },
+        );
         other.primary = if primary == CLI { NATIVE } else { CLI };
-        reject(other.call(&w, None));
+        reject(
+            other.call(&w, None),
+            if other.primary == CLI {
+                "conflicting_host_claim"
+            } else {
+                "missing_primary_source"
+            },
+        );
     }
 }
 
@@ -358,9 +372,9 @@ fn a05_reject_ambiguous_overlap_until_instances_and_launches_are_bound() {
     x.append(&w);
     let mut detail = rollout(&w, &a, &[(300, 100, false)]);
     detail.proof["instance_id"] = json!("");
-    reject(detail.call(&w, None));
+    reject(detail.call(&w, None), "invalid_provider_instance");
     detail.proof["instance_id"] = json!("private-other");
-    reject(detail.call(&w, None));
+    reject(detail.call(&w, None), "missing_primary_source");
     amount(&w, "one", 400);
     detail.proof["instance_id"] = json!("private-engine");
     let inventory = detail.proof["evidence"]["run_inventory"].take();
@@ -381,7 +395,7 @@ fn a05_reject_ambiguous_overlap_until_instances_and_launches_are_bound() {
     assert!(amount(&w, "one", 400)["request_coverage"]["exact_request_count"].is_null());
     let mut y = rollout(&w, &b, &[(300, 100, false)]);
     y.primary = NATIVE;
-    reject(y.call(&w, None));
+    reject(y.call(&w, None), "conflicting_host_claim");
     y.proof["instance_id"] = json!("private-other");
     y.append(&w);
     success(command(&w, &["sync", "rebuild"]));
@@ -412,12 +426,12 @@ fn a04_conflicting_first_writers_and_offline_reunion_are_checked() {
     });
     let (id, before, other) = if l.status.success() {
         success(l);
-        reject(r);
+        reject(r, "conflicting_host_claim");
         assert_eq!(fs::read(path(&b)).unwrap(), old_b);
         (&a, old_a, &right as &dyn Fn() -> Output)
     } else {
         success(r);
-        reject(l);
+        reject(l, "conflicting_host_claim");
         assert_eq!(fs::read(path(&a)).unwrap(), old_a);
         (&b, old_b, &left as &dyn Fn() -> Output)
     };
@@ -435,7 +449,7 @@ fn a04_conflicting_first_writers_and_offline_reunion_are_checked() {
             String::from_utf8_lossy(&out.stdout).contains("anchor_source_conflict"),
             "{out:?}"
         );
-        reject(out);
+        reject_other(out, "anchor_source_conflict");
     }
     assert!(!command(&w, &["sync", "rebuild"]).status.success());
 }
@@ -450,19 +464,27 @@ fn a09_stale_predecessor_and_unsupported_origins_fail_without_a_write() {
     exec(&a, "private-A", fresh(), &[(300, 100)]).append(&w);
     let path = w.runs().join(format!("{b}.jsonl"));
     let held = fs::read(&path).unwrap();
-    reject(y.call(&w, p["selection"].as_str()));
+    reject(y.call(&w, p["selection"].as_str()), "stale_selection");
     let original = y.proof.clone();
-    for (field, value) in [
-        ("runtime_version", json!("0.178.0")),
-        ("session_id", json!("private-fork")),
-        ("usage", json!(800)),
+    for (field, value, reason) in [
+        (
+            "runtime_version",
+            json!("0.178.0"),
+            "unsupported_meter_version",
+        ),
+        (
+            "session_id",
+            json!("private-fork"),
+            "evidence_session_mismatch",
+        ),
+        ("usage", json!(800), "invalid_evidence_format"),
     ] {
         y.proof[field] = value;
-        reject(y.call(&w, None));
+        reject(y.call(&w, None), reason);
         y.proof = original.clone();
     }
     y.proof["evidence"]["start"]["continuous"] = json!(false);
-    reject(y.call(&w, None));
+    reject(y.call(&w, None), "invalid_codex_baseline");
     assert_eq!(fs::read(&path).unwrap(), held);
     y.proof = original;
     y.append(&w);
@@ -543,7 +565,10 @@ fn a08_explicit_delta_resume_carries_the_endpoint_and_cycles_are_rejected() {
     exec(&b, "private-B", delta, &[(225, 75)]).append(&w);
     let mut after_b = resume();
     after_b["predecessor_launch_id"] = json!("private-B");
-    reject(exec(&a, "private-A", after_b.clone(), &[(525, 175)]).call(&w, None));
+    reject(
+        exec(&a, "private-A", after_b.clone(), &[(525, 175)]).call(&w, None),
+        "cyclic_codex_predecessor",
+    );
     exec(&c, "private-C", after_b, &[(975, 325)]).append(&w);
     amount(&w, "two", 300);
     amount(&w, "three", 0);
@@ -607,25 +632,33 @@ fn a04_private_fields_history_and_mutated_public_facts_fail_closed() {
     let a = closed(&w, "one");
     let mut x = exec(&a, "private-A", fresh(), &[(300, 100)]);
     x.proof["evidence"]["start"]["note"] = json!("private-free-text");
-    reject(x.call(&w, None));
+    reject(x.call(&w, None), "invalid_evidence_format");
     x.proof["evidence"]["start"] = fresh();
     x.append(&w);
     let mut n = rollout(&w, &a, &[(300, 100, false)]);
     let original = n.log.clone();
-    for (field, value) in [
-        ("parent_thread_id", json!("private-parent")),
-        ("history_base", json!({"ordinal":0})),
-        ("forked_from_id", json!("private-base")),
-        ("cli_version", json!("0.178.0")),
+    for (field, value, reason) in [
+        (
+            "parent_thread_id",
+            json!("private-parent"),
+            "invalid_delegation",
+        ),
+        ("history_base", json!({"ordinal":0}), "invalid_native_input"),
+        (
+            "forked_from_id",
+            json!("private-base"),
+            "invalid_native_history",
+        ),
+        ("cli_version", json!("0.178.0"), "unsupported_meter_version"),
     ] {
         let mut meta: Value = serde_json::from_str(original.lines().next().unwrap()).unwrap();
         meta["payload"][field] = value;
         n.log = format!("{}\n{}", meta, original.lines().nth(1).unwrap());
-        reject(n.call(&w, None));
+        reject(n.call(&w, None), reason);
     }
     n.log = original;
     n.proof["evidence"]["requests"][0]["response_id"] = json!("private-wrong");
-    reject(n.call(&w, None));
+    reject(n.call(&w, None), "evidence_response_mismatch");
     let file = w.runs().join(format!("{a}.jsonl"));
     let text = fs::read_to_string(&file).unwrap();
     let edited = text.replace(
@@ -634,7 +667,7 @@ fn a04_private_fields_history_and_mutated_public_facts_fail_closed() {
     );
     assert_ne!(text, edited);
     fs::write(&file, edited).unwrap();
-    reject(command(&w, &["validate"]));
+    reject_other(command(&w, &["validate"]), "unknown field");
     assert!(!command(&w, &["sync", "rebuild"]).status.success());
 }
 
@@ -645,7 +678,10 @@ fn only_a_native_bound_response_can_receive_a_direct_outcome() {
     let receipt = json!({"source":"openai_responses","instance_id":"private-engine","session_id":SESSION,
         "thread_id":SESSION,"response":{"object":"response","id":"private-response-0","status":"failed"}});
     exec(&run, "private-A", fresh(), &[(300, 100)]).append(&w);
-    reject(super::evidence::evidence(&w, &run, &receipt, None));
+    reject(
+        super::evidence::evidence(&w, &run, &receipt, None),
+        "unbound_request_result",
+    );
     rollout(&w, &run, &[(300, 100, false)]).append(&w);
     super::evidence::append(&w, &run, &receipt);
     success(command(&w, &["validate"]));
@@ -673,12 +709,10 @@ fn late_tool_result_stays_with_the_original_run_across_resume_and_offline_rebuil
     // A second preview can be valid before the first writer commits.
     let preview = success(super::evidence::evidence(&w, &b, &call, None));
     super::evidence::append(&w, &a, &call);
-    reject(super::evidence::evidence(
-        &w,
-        &b,
-        &call,
-        preview["selection"].as_str(),
-    ));
+    reject(
+        super::evidence::evidence(&w, &b, &call, preview["selection"].as_str()),
+        "conflicting_host_claim",
+    );
     super::super::run_git(&w.data, &["init", "-q", "--initial-branch=main"]);
     let base = super::super::super::validate_base::commit(&w.data, "tool started");
     call["tool"]["result"] = json!({"status":"cancelled","started_at_ms":400,"ended_at_ms":410});
@@ -707,8 +741,11 @@ fn late_tool_result_stays_with_the_original_run_across_resume_and_offline_rebuil
         dry["selection"].as_str(),
     ));
     fs::write(path(&a), saved).unwrap();
-    reject(command(&w, &["validate"]));
-    reject(command(&w, &["validate", "--base", &base]));
+    reject_other(command(&w, &["validate"]), "record_owned_by_other_run");
+    reject_other(
+        command(&w, &["validate", "--base", &base]),
+        "record_owned_by_other_run",
+    );
     assert!(!command(&w, &["sync", "rebuild"]).status.success());
 }
 
@@ -728,6 +765,27 @@ fn a23_known_codex_work_can_gain_a_root_without_a_provider_model_or_more_usage()
         ))
     };
     let initial = report();
+    // The rollout labels the sampling choice. The process meter admits
+    // outcomes for bound responses, but no provider-model receipts yet.
+    let receipt = json!({"source":"openai_responses","instance_id":"private-engine",
+        "session_id":SESSION,"thread_id":SESSION,
+        "response":{"object":"response","id":"private-response-0","model":"gpt-5.4"}});
+    reject(
+        super::evidence::evidence(&w, &run, &receipt, None),
+        "conflicting_codex_meter",
+    );
+    let by_model = success(command(
+        &w,
+        &["report", "breakdown", &work_item("one"), "--by", "model"],
+    ));
+    assert_eq!(
+        by_model["by"]["model"]["unattributed_tokens"], 400,
+        "{}",
+        by_model["by"]["model"]
+    );
+    for field in ["estimated_cost_usd", "observed_estimated_cost_usd"] {
+        assert_eq!(initial.get(field), Some(&Value::Null), "{field}");
+    }
     let member = &initial["member_work"]["members"][0];
     assert_eq!(initial["member_work"]["by_agent"]["unknown"]["tokens"], 400);
     let change = json!({"source":"member_change","dataset":"demo","evidence_id":"private-process","reason":"bind",

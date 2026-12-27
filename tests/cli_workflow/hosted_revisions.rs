@@ -127,14 +127,14 @@ fn a21_replacing_an_original_requires_a_complete_native_revision_and_the_same_st
     ingest(&w, &id, AG);
     let revision = json!({"sequence":1,"replaces":"native"});
     snapshot(&w, &id, None, Some(100), revision.clone());
-    reject(collect(&w, &id, AG, None));
+    reject(collect(&w, &id, AG, None), "incomplete_usage_revision");
     snapshot(&w, &id, Some(300), Some(100), revision.clone());
     fs::write(
         w.tree.join("ag.jsonl"),
         ANTI.replace("gemini-4-neon-medium", "other-model"),
     )
     .unwrap();
-    reject(collect(&w, &id, AG, None));
+    reject(collect(&w, &id, AG, None), "invalid_usage_revision");
     snapshot(&w, &id, Some(300), Some(100), revision);
     let key = update(&w, &id);
     snapshot(
@@ -144,7 +144,7 @@ fn a21_replacing_an_original_requires_a_complete_native_revision_and_the_same_st
         Some(120),
         json!({"sequence":1,"replaces":{"observation":key}}),
     );
-    reject(collect(&w, &id, AG, None));
+    reject(collect(&w, &id, AG, None), "invalid_usage_revision");
     close(&w);
     rebuild(&w);
     assert_eq!(task(&w)["total_tokens"], 400);
@@ -195,18 +195,24 @@ fn s08_zero_work_and_unexpected_members_require_an_explicit_inventory_revision()
             item["inventory_id"] = json!(new);
             item
         };
-        reject(evidence(
-            &w,
-            &id,
-            &revision("private-none", "private-x", full.clone()),
-            None,
-        ));
-        reject(evidence(
-            &w,
-            &id,
-            &revision("private-book", "private-book", full.clone()),
-            None,
-        ));
+        reject(
+            evidence(
+                &w,
+                &id,
+                &revision("private-none", "private-x", full.clone()),
+                None,
+            ),
+            "unknown_inventory_predecessor",
+        );
+        reject(
+            evidence(
+                &w,
+                &id,
+                &revision("private-book", "private-book", full.clone()),
+                None,
+            ),
+            "conflicting_inventory_identity",
+        );
         append(
             &w,
             &id,

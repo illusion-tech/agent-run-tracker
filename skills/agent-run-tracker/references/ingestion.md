@@ -104,6 +104,13 @@ Ordinary conflicting readings should remain visible.
    missing, a group is unsupported or another meter overlaps, stop the
    import and retain the gap. Never shorten a group to make it pass.
 
+For evidence validation failures (exit 2), check the JSON `code` or the
+localized hint. On `stale_selection`, repeat the preview. On identity,
+position or range mismatch, recheck the independent observation. On
+`unsupported_hosted_tools` or `conflicting_host_claim`, keep the gap until
+the range or ownership can be verified and supported. Never copy native
+IDs or private evidence into a public report.
+
 ### Independent evidence
 
 Check `ingest evidence --help` on the installed build. Confirm the target
