@@ -17,20 +17,28 @@ are described on their GitHub Release pages.
   Reports distinguish observed requests from an independently established
   total. Leave unresolved overlap and unsupported history in preview.
 - **Follow one task across engine switches** (#188). Preview and import
-  a T3 interval with `art ingest t3`. Each change of root engine or
-  provider instance uses a separate ART Run linked to the same task.
+  a T3 interval with `art ingest t3`. Each change of root engine,
+  provider instance or native session uses a separate ART Run linked
+  to the same task. Overlapping imports count a launch once.
   Review per-turn observed usage in `report runs --json`. A skipped
   launch can change an apparent total to a lower bound. Matched Claude
   messages and Antigravity steps keep partial coverage visible.
   With an authorized ACP server log and full transcript, ART can now
   match Antigravity responses even when native tool IDs are missing.
+  A completed Claude Code tail with a stop reason can now count. The
+  preview shows pending messages and accepts server web search IDs.
 - **Collect one Codex turn in T3** (#188). On Codex 0.180.0, match a
   completed T3 activity item to the authorized native file. Pass the
   minimal T3 record on stdin or in a private file. Preview observed
   token counts without listing every response. Collect a running turn
   through that item and repeat after completion to pick up the tail.
   Missing compaction usage keeps the observed amounts visible as lower
-  bounds. There is no background collection.
+  bounds. Failed, cancelled and interrupted turns retain verified
+  requests and an open tail. Check tools, sampling, compaction gaps
+  and conflicting Desktop claims before writing. Compatible numbered
+  records from newer stable 0.x versions can supply usage. Sampling
+  and revert support cover 0.179.0 and 0.180.0. There is no background
+  collection.
 - **Codex tools in T3 selections** (#188). Include calls that start in a
   verified request range. Later results can resolve the original attempt
   even outside that range or after a partial end. Missing output stays
@@ -105,6 +113,12 @@ are described on their GitHub Release pages.
   Re-preview authorized native inputs to add them. Direct Claude
   message keys stay unchanged. Rebuilding the catalog protects their
   hosted equivalents from duplicate import.
+- **Member and comparison totals.** A historical usage gap can now
+  change `member_work.total_tokens` to `null` and mark per-accepted
+  amounts as lower bounds. The report retains observed tokens. A
+  measured launch on another task can clear a gap between separate
+  imports without adding its tokens. Gaps inside an explicit selection
+  still prevent a total. Rebuild the local projection for these changes.
 - **Historical reports change too.** Without an independent inventory,
   the default `report task` display can change from a total of 37 requests
   to 37 observed and an unknown total. The original records and token

@@ -57,8 +57,10 @@ one line.
 
 ## Check or install the CLI
 
-This Skill targets `art 0.11.0`. Use the CLI and the Skill of the same release
-or reviewed revision. With another version, check that `--help` of a command
+The released `art 0.11.0` lacks T3 Code Desktop. The T3 procedures here
+require a reviewed build with the advertised capabilities. Check its
+revision even if it still reports 0.11.0. Use the CLI and Skill from
+the same release or revision. With another version, check that `--help` of a command
 lists an option before you use it. Never start a Run to test an ID.
 
 `art --version` appends where the build comes from: the commit and its UTC
@@ -196,8 +198,11 @@ file and range with the same host and engine. When the source advertises
 `guarded_import`, follow the [hosted procedure](references/ingestion.md#hosted-t3-requests).
 When the task switches engines or uses Claude Code, check for
 `timeline.schema_version = 5` and [collect the T3 task across engines](references/ingestion.md#collect-a-t3-task-across-engines).
-Bind one ART Run per root provider segment to the same work item. Keep
-unmeasured launches visible in the selected interval.
+Start a new ART Run on the same work item for each change of engine,
+provider instance or native session. For long threads, [collect in
+overlapping intervals](references/ingestion.md#long-t3-threads) before
+earlier launch metadata leaves the recent window. Keep unmeasured
+launches visible in the selected interval.
 If `guarded_import.turn_evidence` is available, [collect the selected
 Codex turn](references/ingestion.md#collect-a-t3-codex-turn) using one
 T3 item and the original file. A running prefix can be extended after

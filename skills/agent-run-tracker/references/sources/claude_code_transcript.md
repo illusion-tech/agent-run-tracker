@@ -6,7 +6,9 @@ Files written by an engine older than 2.1.335 are refused.
 
 For T3 Code Desktop use [the T3 task procedure](../ingestion.md#collect-a-t3-task-across-engines)
 on the main file. Include tool and thinking items, even if a response
-has no visible text. Check the selected message counts and token fields.
+has no visible text. Include server web search IDs. Check the selected
+message counts, token fields and `pending_requests`. Recheck a pending
+last message when the launch ends.
 The direct commands below cannot assign a transcript to a T3 Run.
 
 ## Find the files

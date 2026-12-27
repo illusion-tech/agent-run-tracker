@@ -59,8 +59,9 @@ automatic directory search.
 
 Check for `timeline.schema_version = 5` in the T3 capabilities. Use the
 normal ART lifecycle on the same verified work item. Keep the Run when
-only the model changes in the same session. When the root engine or
-provider instance changes, end the preceding Run and use a new one.
+only the model changes in the same session. When the root engine,
+provider instance or native session changes, end the preceding Run and
+use a new one.
 Returning to Codex after Claude Code is another segment. Preserve the
 earlier Run IDs and their months. Only use this procedure for one
 continuous task interval on the root thread. Handle delegated work with
@@ -76,7 +77,7 @@ its own launch evidence.
 2. Confirm the first and last T3 ordinals for this work item. Include
    unmeasured turns. Check actual engine switches in ascending ordinal
    order. Do not assign a neighboring task to this one to fill a gap.
-   Obtain a separate ART Run ID for each consecutive provider segment.
+   Obtain a separate ART Run ID for each segment, including restarts.
    Use a verified driver for named instances. Do not infer it from
    `model` or from the current thread settings.
 3. Supply only authorized native files. Build a local `Map` named
@@ -85,10 +86,12 @@ its own launch evidence.
    verified `driverKind` if needed. For Codex also set `itemId` to one
    matching completed item as described below. For Claude Code pass
    the main transcript, including messages with only tool or thinking
-   blocks. For Antigravity use the native conversation's transcript
+   blocks and server search results. Check `pending_requests` for an
+   unsettled last message. For Antigravity use the native conversation's transcript
    with matching planner tool IDs. For ACP without matching IDs, use
    `transcript_full.jsonl` and pass the authorized ACP server log as
-   another `--file`. Set `acpLogIndex` to its zero-based index. Check the
+   another `--file`. Check for `timeline.acp_log_index` and set
+   `acpLogIndex` to that file's zero-based index. Check the
    T3 provider's own Antigravity data directory for `brain/` and `log/`.
    ART verifies response IDs using the T3 message step and the ACP send.
    A changed diagnostic requires a fresh preview. Alternatively, supply
@@ -100,12 +103,27 @@ its own launch evidence.
    the returned string. Use it as stdin for both preview and write.
 
 ```js
-function taskProof(view, pages, artRun, first, last, bindings) {
+function taskProof(view, pages, artRun, first, last, bindings, previous) {
   const { threadId, activeRunId, runCount } = view.thread
   if (!threadId || !Number.isSafeInteger(runCount) || last > runCount ||
       pages.some(p => p.thread.threadId !== threadId)) throw Error("Check thread")
   const items = [], recentRuns = []
-  const all = new Map()
+  const all = new Map(), launches = new Map()
+  const closed = new Set(["completed", "failed", "cancelled", "interrupted"])
+  if (previous) {
+    if (previous.run_id !== artRun || previous.fromOrdinal !== first || previous.toOrdinal > last ||
+        previous.thread.threadId !== threadId || previous.thread.runCount > runCount)
+      throw Error("Check checkpoint")
+    for (const r of previous.recentRuns) {
+      if (closed.has(r.status)) launches.set(r.ordinal, r)
+    }
+  }
+  for (const r of view.recentRuns) {
+    const old = launches.get(r.ordinal)
+    if (old && (old.runId !== r.runId || old.providerInstanceId !== r.providerInstanceId ||
+                old.status !== r.status)) throw Error("Conflicting launch")
+    launches.set(r.ordinal, r)
+  }
   for (const page of pages) {
     for (const row of page.items) {
       if (!row.runId || (row.visibility && row.visibility !== "local")) continue
@@ -116,7 +134,7 @@ function taskProof(view, pages, artRun, first, last, bindings) {
       all.set(itemId, { runId, type, itemId })
     }
   }
-  for (const r of view.recentRuns) {
+  for (const r of [...launches.values()].sort((a, b) => a.ordinal - b.ordinal)) {
     const { runId, ordinal, status, providerInstanceId } = r
     if (ordinal < first || ordinal > last) continue
     const { driverKind, fileIndex, itemId, steps, acpLogIndex } = bindings.get(ordinal) ?? {}
@@ -159,11 +177,37 @@ Report `missing_t3_turn`, `partial_t3_turn`, any remaining tail and
 observed usage. A matched subset is a lower bound. If this capability
 is absent, preserve the gaps and report the installed version.
 
+#### Long T3 threads
+
+The agent can collect on an authorized task without asking the user to
+record each switch. At task start, note the first ordinal. Recheck on
+handoff, periodically while working and at the end. With a 50-Run
+window, a practical interval is 25 new launches. There is no background
+listener.
+
+Prefer small, overlapping imports. For example, on one continuous task,
+collect 1–35 and then 31–60. Reuse the original ART Run for a continuing
+segment. Recheck any previously running tail. Use the report after each
+write. A launch in both batches counts once. When another task intervenes,
+give it its own interval. A measured launch for that task explains a hole
+between two imports, never a hole inside an explicitly requested interval.
+
+For a batch yet to be written, keep the parsed result of `taskProof`
+privately in memory as `previous`. Pass it as the last argument on the
+next call, include it in `pages` for its local items and retain the
+verified bindings for the whole requested range. Use only checkpoints
+from the same task, starting Run and thread. The example carries forward closed
+launches only. It checks overlaps against the fresh header and rebuilds
+file indexes from the current bindings. Discard raw activity pages and
+file contents. If launch headers were lost, include the missing ordinals
+in the requested range. Report the gap until evidence is available.
+
 ### Collect a T3 Codex turn
 
 For a T3 Code Desktop task with root runtime `openai/codex`, first
 check for `guarded_import.turn_evidence.schema_version = 4` and the
-advertised runtime version 0.180.0. A new task needs the ordinary
+advertised runtime or `compatible_numbered_records` range. Verify
+sampling and Code Mode support separately. A new task needs the ordinary
 authorized ART Run with its own task ID, host and runtime. Use the
 returned ART Run ID as `$run`. A single ART Run can span more than one
 T3 Run in that thread. Only select work belonging to the task.
@@ -226,6 +270,9 @@ gaps and redaction. Use the local selection from that exact preview.
 If a match is missing, wait for the completed item and its usage
 to persist or leave a gap. Never guess an ID or supply token amounts.
 
+For `failed`, `interrupted` or `cancelled`, check for
+`turn_evidence.interrupted_prefix`. Keep the verified usage and report
+an open tail even when the source contains `turn_aborted`.
 For `running` select a completed item after a usage row. Expect
 `active_prefix: true` and a projected `uncollected_tail` gap.
 Do not finalize that prefix or add the projected gap to the end by
@@ -264,7 +311,8 @@ initiations. Inspect pending, unknown and conflicting results separately.
 Re-preview the same range when an output arrives later, even after a
 partial end. Never infer a response link or success from nearby text.
 
-For a Codex 0.179.0 revert, require version 3 in the advertised list.
+For a Codex revert, require version 3 in the advertised list and verify
+the runtime against `guarded_import.history_versions`.
 Use it only with a separately verified new `history.rollout_id`.
 Compare `history.base` to the native header's `history_base`, including
 the predecessor log in `thread_id` and both exclusive positions.

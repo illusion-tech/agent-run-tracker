@@ -262,9 +262,12 @@ completed item and import the remainder once the turn ends. See
 launch records. Antigravity version 2 evidence also covers pending tools.
 When you [switch engines in T3](docs/cli-design.md#collect-a-t3-task-across-engines),
 use `ingest t3` to collect Codex, Claude Code and Antigravity segments
-under one task. Supply a separate ART Run for each provider segment.
-Missing turns keep the total unknown. The preview shows what each
-native file actually supplied. Collection is explicit.
+under one task. Start a new ART Run when the engine, provider instance
+or native session changes. ART can match Antigravity steps automatically
+from an authorized full transcript and ACP server log. Interrupted Codex
+turns retain observed usage. Missing turns keep the total unknown.
+The agent can [collect in batches](skills/agent-run-tracker/references/ingestion.md#long-t3-threads)
+before older launches leave the host window. No background service runs.
 Compare the work with `report breakdown --by runtime` or `--by agent`.
 If an independent upstream inventory or an OpenAI response receipt is
 available, [preview the evidence](docs/cli-design.md#independent-request-evidence)

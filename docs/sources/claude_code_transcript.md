@@ -14,7 +14,12 @@ For a [T3 task interval](../cli-design.md#collect-a-t3-task-across-engines)
 use `ingest t3` and the explicitly authorized main file. Its message,
 block and tool identifiers can link an assistant response to one T3
 launch. The transcript reader combines repeated blocks of that response
-before projecting usage. A matched subset gives no evidence of whole-file
+before projecting usage. The hosted reader also matches a `srvtoolu_`
+identifier to the corresponding server web search. It requires a nonempty
+`stop_reason` and a settled request, including for the last message when
+the host launch has ended. A running or unterminated tail remains visible
+in `pending_requests`. No tool outcome is implied by the match.
+A matched subset gives no evidence of whole-file
 coverage. Hosted requests have derived message keys and reserve the
 corresponding direct claims. Never import the same message through both
 paths. The remaining instructions describe direct imports.

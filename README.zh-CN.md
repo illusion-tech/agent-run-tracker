@@ -206,7 +206,8 @@ art registry lookup --harness "Codex"
 直接预览已观测的 token 分项。进行中可先采集到已完成的条目，轮次结束后再补齐，重复导入不会重复统计。
 其他启动证据仍可按[预览复核流程](docs/cli-design.md#guarded-t3-imports)导入。
 在 T3 中[切换执行引擎](docs/cli-design.md#collect-a-t3-task-across-engines)时，可用 `ingest t3` 将 Codex、Claude Code、Antigravity 各段用量归入同一工作项。
-每次切换根引擎或提供方实例都使用独立 ART Run。预览按轮次显示从原生文件核实的用量，漏采时总量保持未知。需要主动采集。
+根引擎、提供方实例或原生会话发生变化时，新建一个 ART Run。提供已授权的完整转录和 ACP 服务端日志后，ART 会自动关联 Antigravity 的响应。
+Codex 中断前已核实的用量仍会保留，漏采时总量保持未知。Agent 可以在早期轮次移出窗口前[分批采集](skills/agent-run-tracker/references/ingestion.md#long-t3-threads)，无需用户在每次切换时手动登记。ART 不会在后台自动读取日志。
 用 `report breakdown --by runtime` 或 `--by agent` 查看各引擎或执行主体的投入。
 已有上游独立清单或 OpenAI 响应回执时，可[预览补证结果](docs/cli-design.md#independent-request-evidence)，
 核对请求是否收齐，以及提供方实报的执行模型。回执可以补齐用量，同一请求仍只计一次。

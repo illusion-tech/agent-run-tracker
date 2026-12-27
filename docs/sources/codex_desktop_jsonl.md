@@ -81,8 +81,11 @@ import is supported. The direct CLI format is a different source.
 
 [Guarded T3 imports](../cli-design.md#guarded-t3-imports) require native
 ordinals and per-request response IDs. A [T3 activity item](../cli-design.md#select-a-codex-turn-from-t3)
-can identify the root turn in a numbered 0.180.0 log with `source=vscode`,
+can identify the root turn in a numbered log with `source=vscode`,
 `thread_source=user` and identical header session and thread IDs.
+The reference version is 0.180.0. Newer stable 0.x versions must pass
+the same structural checks. Interrupted turns retain their observed
+usage and an open tail. Additional evidence has separate version limits.
 Match `assistant_message` to `AgentMessage`, `command_execution` to
 `CommandExecution` or `dynamic_tool` to `McpToolCall` by exact native ID.
 The [T3 timeline](../cli-design.md#collect-a-t3-task-across-engines)
@@ -102,8 +105,10 @@ for calls between requests.
 
 ## Reverted threads
 
-For version 0.179.0, the [history position](https://github.com/openai/codex/blob/def35dcf1e9d26e96d542cbe87d9db15d088cb6b/codex-rs/protocol/src/protocol.rs#L3603-L3616)
-identifies a predecessor log in `thread_id`. The native thread itself
+For 0.179.0, the [history position](https://github.com/openai/codex/blob/def35dcf1e9d26e96d542cbe87d9db15d088cb6b/codex-rs/protocol/src/protocol.rs#L3603-L3616)
+identifies a predecessor log in `thread_id`. Version 0.180.0 also
+supports [history base evidence](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/protocol/src/protocol.rs#L3464).
+The native thread itself
 survives a revert. The [new ordinal sequence](https://github.com/openai/codex/blob/def35dcf1e9d26e96d542cbe87d9db15d088cb6b/codex-rs/rollout/src/ordinal.rs#L23-L32)
 starts at the exclusive prefix boundary. Require a separately verified
 new rollout ID and a version 3 private launch. Match both exclusive
@@ -116,7 +121,7 @@ outside this path.
 
 ## Sampling and tool evidence
 
-For a bound request on version `0.179.0`, `turn_context.model` supplies
+For a bound request on `0.179.0` or `0.180.0`, `turn_context.model` supplies
 `configured`. An explicit `token_usage_record.model` supplies `requested`.
 The client may have fallen back to the turn model before recording this
 choice. ART's own fallback cannot establish a sampling choice. An

@@ -1,6 +1,9 @@
 # Execution attribution acceptance
 
-This is the local verification map for [issue 188](https://github.com/illusion-tech/agent-run-tracker/issues/188).
+This record covers [issue 188](https://github.com/illusion-tech/agent-run-tracker/issues/188)
+and its review. For ongoing reader behavior and version limits see
+[CLI design](cli-design.md#collect-a-t3-task-across-engines) and
+[compatibility](compatibility.md).
 The automated cases use synthetic, explicitly supplied records. No live T3
 database, user conversation, account, provider receipt or public data
 repository is required. Private launch and revision evidence is a reader
@@ -23,7 +26,7 @@ cargo test --locked --workspace --no-fail-fast -- --test-threads=8
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps
 bash .github/scripts/release_test.sh
 bash -c 'source .github/scripts/release.sh && VERSION=Unreleased release_notes < CHANGELOG.md'
-cargo test --locked --release --jobs 4 --test cli_workflow -- hosted:: --test-threads=8
+cargo test --locked --release --jobs 4 --test cli_workflow -- hosted:: --test-threads=6
 cargo test --locked --release --jobs 4 --test context --test counter_projection -- --ignored --test-threads=1
 ```
 
@@ -34,13 +37,16 @@ assertions share a fixture. The 33 rows count scenarios, not test functions.
 
 ## Verification record
 
-The 2026-12-27 Windows workspace run passed 1,189 tests with no failures,
+The initial Windows workspace run on 2026-12-27 passed 1,189 tests,
 including 552 CLI workflow tests. The 115 hosted cases are part of that
 total and also passed in release mode. Both opt-in timing comparisons
 passed separately in release mode. Formatting, Clippy and Rustdoc with
 warnings denied, the release note tests and generation of the Unreleased
 section passed.
-No release or publication of telemetry was part of this check.
+The follow-up review increased the hosted suite to 125 cases. All passed
+in release mode, along with both timing checks. The [draft PR](https://github.com/illusion-tech/agent-run-tracker/pull/189)
+records the complete workspace result for its revision. These checks
+do not publish a release or any telemetry.
 
 ### Evidence rejections
 
@@ -60,10 +66,18 @@ and provider instance. The [timeline item](https://github.com/pingdotgg/t3code/b
 belongs to that Run. The [Codex adapter](https://github.com/pingdotgg/t3code/blob/v0.1.18/apps/server/src/orchestration-v2/Adapters/CodexAdapter.ts#L705-L710)
 marks a native item reference as strong. Match the item ID and kind to
 one [native completion](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/protocol/src/protocol.rs#L2269-L2277).
-Its thread and turn identify the [usage records](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/protocol/src/protocol.rs#L2678-L2692)
+Its thread and turn identify the [usage records](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/protocol/src/protocol.rs#L2499-L2507)
 to check against the root lifecycle. Version 4 builds the ordered
 request witnesses from this independently selected turn. The caller
 still verifies the host observation and which task the work served.
+
+A read-only preview of an interrupted host attempt retained all matched
+Codex requests. Their input and output sums agreed with independent
+native readings. The missing compaction response remained a gap.
+Synthetic cases exercise aborts, missing terminal records, 0.180.0
+sampling, history and overlapping Desktop claims. The 0.180.1 and
+0.181.0 inputs are synthetic compatibility checks for numbered usage
+only. They cannot verify the behavior of another release.
 
 Other launch formats need their own ordered positions and response
 identities. A delegation requires separate evidence. The following
@@ -171,14 +185,19 @@ session use four ART Runs. Each session starts its own native positions.
 The task observes 1,200 input and 350 output tokens. Its three runtime
 groups and four root agents each conserve 1,550 tokens. A continuing
 Codex session can change model in one Run. Switching provider instances
-requires another target.
+or starting a new native session on the same instance requires another
+target.
 
 The tests omit an intermediate launch, omit its file, truncate the
 metadata window and provide later observations. A missing turn blocks
 a total even between separate imports. Replay, opposite import orders,
 direct Claude overlap, stale selections and the privacy of the ledger
 are checked after rebuilding the projection. A whole-task preview checks
-all targets before writes. Interrupted writes recover per Run.
+all targets before writes. Interrupted writes recover per Run. Member
+and comparison reports preserve missing usage. An interleaved task can
+explain a measured ordinal between batches without transferring tokens.
+The Claude tests distinguish terminal messages from a pending tail and
+match server web search IDs.
 
 A separate read-only preview followed a real switch from Codex to
 Claude Code and back. It assigned the three consecutive segments to
@@ -208,7 +227,13 @@ a lower bound without proving complete coverage.
 - **Coverage.** The [T3 Run view](https://github.com/pingdotgg/t3code/blob/v0.1.18/packages/contracts/src/orchestratorMcp.ts#L629-L672)
   lists at most 50 recent Runs. Older activity pages cannot recover all
   missing Run metadata. Neither model/day totals nor context occupancy
-  can assign usage to a skipped launch.
+  can assign usage to a skipped launch. The CLI test
+  `overlapping_host_windows_keep_early_turns_when_they_roll_out_of_view`
+  imports 1–35 and 31–60. A rebuild returns 60 requests and 24,000 tokens.
+  A separate check of the [agent example](../skills/agent-run-tracker/references/ingestion.md#long-t3-threads)
+  combined three overlapping windows of 50 synthetic launches into 100
+  unique entries, rejected inconsistent identities and omitted a stale
+  running entry.
 
 ### Other reader limits
 
@@ -216,7 +241,7 @@ a lower bound without proving complete coverage.
   unassigned by model even after attaching a verified rollout and binding
   the root agent. Both estimates are null. A model receipt is rejected
   with `conflicting_codex_meter`. This scope is specific to the optional
-  0.179.0 process meter. The [Codex 0.180.0 protocol](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/protocol/src/protocol.rs#L2678-L2692)
+  0.179.0 process meter. The [Codex 0.180.0 protocol](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/protocol/src/protocol.rs#L2499-L2507)
   also describes the native label as the sampling choice.
 
 ## Request, attribution and result checks
