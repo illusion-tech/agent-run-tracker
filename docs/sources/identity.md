@@ -37,7 +37,10 @@ transcript.
 ## Notes by source
 
 - **Codex Desktop**: later metadata for a response becomes a revision of its
-  record. A direct tool keeps the entity at `<anchor>:ord:<n>` for the life
+  record. A revision reserves the original response position even when
+  imported first. A direct tool and a T3 tool cannot both claim the same
+  native position. A verified rollback log has its own positions.
+  A direct tool keeps the entity at `<anchor>:ord:<n>` for the life
   of the call. The `native_item_id` of a joinable tool is a one-way digest
   of the source session, the call or search namespace and the private ID.
   A digest cannot move to another position or Run. Stronger observations

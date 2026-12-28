@@ -561,6 +561,10 @@ can fill in the history without replacing a stronger result. The same
 stage cannot change the terminal status or end time. The projection
 retains the call digest, a digest of the immutable initiation fields,
 the original and lowest update stages and the terminal outcome, if any.
+T3 tool facts also reserve their native positions. The ledger uses the
+same position keys as the writer's claim catalog. After a rollback,
+requests and tools use the verified log and ordinal. Two logs can
+reuse an ordinal, but a request and a tool cannot share it in one log.
 These checks and the SQL changes share a transaction.
 
 Reports state two durations of tool calls. Both use the top-level calls, those
@@ -626,7 +630,7 @@ Reports estimate the cost of requests that state none from the public
 The computation runs when a report is queried and changes no stored data:
 
 - Published Run files are never rewritten.
-- The projection (`CACHE_SCHEMA_VERSION = 44`) stores only the facts of the
+- The projection (`CACHE_SCHEMA_VERSION = 45`) stores only the facts of the
   records, such as `cost_basis`, `started_at_ms`, `ended_at_ms` and
   `recorded_at_ms`.
 - Version 1 link bindings (`TelemetryDb::binding_measurements`) never read the

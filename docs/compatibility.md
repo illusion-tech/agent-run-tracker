@@ -34,8 +34,8 @@ any other.
 Version 0.11.0 cannot validate T3 Code Desktop or read the new
 `execution_evidence` event. Upgrade readers and validators, then move the
 data repository pin before publishing either change. Rebuild the local
-projection for layout 44. Writers refresh the derived claim catalog at
-version 17. Released v3 events, their identities and v1 link
+projection for layout 45. Writers refresh the derived claim catalog at
+version 18. Released v3 events, their identities and v1 link
 bindings require no migration. A Run without an explicit root declaration
 keeps that field absent. Its models and file formats cannot establish the
 missing declaration.
@@ -131,9 +131,9 @@ revert evidence. Code Mode result decoding still requires 0.180.0.
 Existing observations retain their meaning. Re-preview the source
 before adding newly supported evidence. Require
 `guarded_import.native_tools = "scoped_attempts"` on the Codex source. The member projection stores verified thread and position
-references. Layout 44 stores admission claims for shared prefixes, direct
-tools and planner evidence alongside per-task launch coverage. Rebuild even if
-you used an earlier development layout.
+references. Layout 45 stores admission claims for shared prefixes,
+direct and guarded tools, and planner evidence alongside per-task launch
+coverage. Rebuild even if you used an earlier development layout.
 Direct Desktop imports keep their ordinal keys. An existing ordinal
 claim, including a metadata revision, blocks a second owner in either
 import order. Revert origins and cycles are checked across Runs. Avoid importing
@@ -253,9 +253,18 @@ existing contracts.
 
 Rust callers using `TelemetryDb::ingest_events` must supply the original
 call before or in the same batch as any update. Rebuild development
-caches from layout 43 before importing updates. Layout 44 retains the
-original evidence across batches and database reopens. An orphan or
-conflicting update rejects the whole batch, including on replay.
+caches from layouts 43 and 44 before importing updates. Layout 45 retains
+both the original direct evidence and the positions of tools imported
+through T3. An orphan, a conflicting update or a second owner of the
+same position rejects the whole batch, including after reopening the
+database. A verified rollback log keeps its own positions.
+
+A metadata revision reserves the original response position even if
+the first import contains only the revision. Writers reject conflicting
+snapshots before appending. An existing conflict needs reconciliation
+against the source before a rebuild can succeed. A running web search
+with a terminal flag is rejected even without an item ID. This check
+does not change the outcomes already recorded by older collectors.
 
 Rebuild includes recorded historical calls in task outcomes. It preserves
 their status and time, including intervals that older collectors measured

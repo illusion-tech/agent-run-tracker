@@ -208,10 +208,15 @@ The count `attempts` equals `confirmed + pending + unknown`. The top-level
 
 | Native evidence | Classification | What can resolve it |
 | --- | --- | --- |
-| No result yet or an explicit running state | `pending` | A matched result |
+| No result yet or an explicit running state on an identifiable call | `pending` | A matched result |
 | Text only or an unmapped result | `unknown` | A matched structured outcome |
 | Finalized without a result | `unknown` and `missing_tool_result` | A matched structured outcome |
 | Verified success, failure, cancellation or timeout | `confirmed` | A contradictory terminal fails the import |
+
+A web search without an item ID can only be tracked by position. A
+nonterminal state alone leaves its outcome unknown. A nonterminal state
+and a `success` flag contradict each other, so preview and import reject
+the record with or without an ID.
 
 Check both unresolved counts. A successful work outcome can coexist with
 incomplete evidence. Use `run end --status succeeded --completeness partial

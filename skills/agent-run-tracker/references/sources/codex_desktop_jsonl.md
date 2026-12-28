@@ -61,6 +61,12 @@ A result beyond the upper bound can resolve that call. Check
 `report task` and `outcomes.tools.results` after import. Add `--finalize`
 only when the log has stopped growing. Unanswered calls then become unknown.
 
+Keep each native position with one owner. Do not reimport a tool already
+collected through T3 as a direct Desktop tool. A response revision still
+occupies its first position. For a position conflict, check the session
+and source snapshot before retrying. A running web search with a
+`success` flag is inconsistent even if the item has no ID.
+
 On `ambiguous_usage_overlap`, the usage at a bound cannot be divided, or a
 record already counts it. Try again when the file holds later evidence, with
 bounds that contain the whole affected interval. Keep the ranges disjoint, and

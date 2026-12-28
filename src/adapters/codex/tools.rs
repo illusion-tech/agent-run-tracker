@@ -1,6 +1,7 @@
 //! Direct Codex Desktop tools keep one ordinal entity for the entire attempt.
 //! Result revisions are immutable and may only strengthen its evidence.
-use crate::identity::{DesktopRecord, PublicAnchor, RecordKey};
+use crate::identity::{DesktopRecord, PublicAnchor, RecordKey, desktop_request_position};
+use crate::outcomes::{self, Fact};
 use crate::schema::{
     Completeness, EventEnvelope, EventPayload, MetricMode, MetricScope, ToolStatus,
 };
@@ -142,17 +143,36 @@ struct Attempt {
     terminal: Option<(ToolStatus, Option<i64>)>,
 }
 
-/// Indexed by the public position, independent of Run and result stage.
-/// A legacy tool owns its position but cannot authenticate supplements.
+/// Direct and guarded imports must not count the same native position.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
-pub(crate) struct Ledger(HashMap<String, Option<Attempt>>);
+pub(crate) struct Ledger {
+    // A legacy tool owns its position but cannot authenticate supplements.
+    direct: HashMap<String, Option<Attempt>>,
+    // The public fact ID identifies both the owning Run and the attempt.
+    guarded: HashMap<String, String>,
+}
 
 impl Ledger {
-    pub(crate) fn claims(&self, position: &str) -> bool {
-        self.0.get(position).is_some_and(Option::is_some)
-    }
-
     pub(crate) fn observe(&mut self, e: &EventEnvelope) -> Result<(), &'static str> {
+        if let Some(Fact::CodexToolPosition {
+            thread,
+            log,
+            ordinal,
+            ..
+        }) = outcomes::fact(e)
+        {
+            // Use the exact same namespace as the catalog. A verified
+            // rollback log can reuse an ordinal in a different history.
+            let key = outcomes::position_key(thread, log.as_ref(), *ordinal);
+            if self
+                .guarded
+                .insert(key, e.ingest_event_id.clone())
+                .is_some_and(|held| held != e.ingest_event_id)
+            {
+                return Err("conflicting_desktop_tool");
+            }
+            return Ok(());
+        }
         let EventPayload::ToolCallCompleted {
             request_id,
             parent_tool_call_id,
@@ -178,7 +198,7 @@ impl Ledger {
                 return Err("invalid_desktop_tool");
             }
             if self
-                .0
+                .direct
                 .entry(e.ingest_event_id.clone())
                 .or_default()
                 .is_some()
@@ -215,7 +235,7 @@ impl Ledger {
             &serde_json::to_string(&initiation(e)).map_err(|_| "invalid_desktop_tool")?,
         );
         let attempt = self
-            .0
+            .direct
             .entry(key.described().encode())
             .or_insert_with(|| {
                 Some(Attempt {
@@ -261,9 +281,22 @@ impl Ledger {
 
     /// Defer presence and ordering checks until the complete batch is known.
     /// Intermediate updates can arrive late but must improve on the original.
-    pub(crate) fn check(&self) -> Result<(), &'static str> {
+    pub(crate) fn check(
+        &self,
+        mut requests: impl Iterator<Item = impl AsRef<str>>,
+    ) -> Result<(), &'static str> {
+        if self.direct.is_empty() && self.guarded.is_empty() {
+            return Ok(());
+        }
+        if self.guarded.keys().any(|key| self.direct.contains_key(key))
+            || requests.any(|key| {
+                self.direct.contains_key(key.as_ref()) || self.guarded.contains_key(key.as_ref())
+            })
+        {
+            return Err("conflicting_desktop_tool");
+        }
         let mut calls = HashSet::new();
-        for attempt in self.0.values().flatten() {
+        for attempt in self.direct.values().flatten() {
             let base = attempt.original.ok_or("missing_desktop_tool")?;
             if !calls.insert(&attempt.call) || attempt.first_update.is_some_and(|rank| rank <= base)
             {
@@ -277,17 +310,17 @@ impl Ledger {
 /// A Run file must be self-contained. Unlike API retries, duplicate
 /// physical lines in the same file are invalid even when identical.
 pub(crate) fn check<'a>(
-    events: impl Iterator<Item = &'a EventEnvelope>,
+    events: impl Iterator<Item = &'a EventEnvelope> + Clone,
 ) -> Result<(), &'static str> {
     let mut ledger = Ledger::default();
     let mut seen = HashSet::new();
-    for event in events {
+    for event in events.clone() {
         if call_key(event).is_some() && !seen.insert(&event.ingest_event_id) {
             return Err("duplicate_identity");
         }
         ledger.observe(event)?;
     }
-    ledger.check()
+    ledger.check(events.filter_map(desktop_request_position))
 }
 
 /// Called under the Run lock. Replays reuse the original key and facts,

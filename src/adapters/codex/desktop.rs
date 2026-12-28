@@ -701,18 +701,21 @@ impl<'a> Rollout<'a> {
 
     fn web_search(&mut self, at: Position, item: Item<'_>) -> Result<(), String> {
         let id = item.id.filter(|id| !id.is_empty());
-        let pending = id.is_some()
-            && (matches!(
-                item.status.as_deref(),
-                Some("in_progress" | "queued" | "searching")
-            ) || matches!(item.status.as_deref(), Some("pending" | "running"))
-                || (self.hosted.is_none() && item.status.is_none() && item.success.is_none()));
-        if pending && item.success.is_some() {
+        let running = matches!(
+            item.status.as_deref(),
+            Some("in_progress" | "queued" | "searching" | "pending" | "running")
+        );
+        // Result flags must agree with the state even for a positional
+        // search that has no ID to match a later result.
+        if running && item.success.is_some() {
             return Err(format!(
                 "Codex Desktop 序号 {} 工具结果状态冲突",
                 at.ordinal
             ));
         }
+        let pending = id.is_some()
+            && (running
+                || (self.hosted.is_none() && item.status.is_none() && item.success.is_none()));
         let key = id.map_or(ToolKey::Position(at.ordinal), ToolKey::WebSearch);
         let status = match item.status.as_deref() {
             Some("completed") => Some("succeeded"),

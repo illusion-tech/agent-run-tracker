@@ -56,7 +56,7 @@ use crate::schema::EventEnvelope;
 /// a reader, so a rule change never leaves results of the old rule behind.
 /// `tests::what_a_line_is_indexed_as_belongs_to_the_catalog_version` fails
 /// when the derivation changes without a new version.
-const CATALOG_VERSION: u32 = 17;
+const CATALOG_VERSION: u32 = 18;
 const CATALOG_FILE: &str = "catalog.sqlite";
 /// The stream of files that hold a cumulative record of no known stream.
 const SUSPECT_STREAM: &str = "";
@@ -917,9 +917,23 @@ mod tests {
 {"type":"response_item","payload":{"type":"function_call","call_id":"c1","name":"lookup"}}"#,
         )
         .unwrap();
+        let revision = crate::adapters::codex::parse_codex_jsonl(
+            &run,
+            None,
+            "prod",
+            None,
+            "0",
+            r#"{"type":"session_meta","payload":{"id":"th"}}
+{"type":"token_usage_record","payload":{"response_id":"r","usage":{"input_tokens":1,"output_tokens":1}}}
+{"type":"token_usage_record","payload":{"response_id":"r","model":"demo","usage":{"input_tokens":1,"output_tokens":1}}}"#,
+        ).unwrap().into_iter().find(|e| e.ingest_event_id.ends_with(":metadata:2")).unwrap();
         let cases = [
             ("reading", reading.to_string()),
             ("native tool", serde_json::to_string(&native[0]).unwrap()),
+            (
+                "response revision",
+                serde_json::to_string(&revision).unwrap(),
+            ),
             (
                 "forged owner",
                 edited(&|v| v["counter_stream"]["owner_id"] = "forged".into()),
@@ -989,7 +1003,7 @@ mod tests {
             .map(|(label, line)| (*label, indexed(line)))
             .collect();
         let expected: (u32, Vec<(&str, &str)>) = (
-            17,
+            18,
             vec![
                 (
                     "reading",
@@ -998,6 +1012,10 @@ mod tests {
                 (
                     "native tool",
                     "claims=[id:codex_desktop_jsonl:src_9734860a082e074b2c707dac72030b97:ord:1 msg:art-desktop-tool:src_42e8ebb5abf4db2f4761191818d6da6a] anchors=[codex_desktop_jsonl/src_9734860a082e074b2c707dac72030b97] streams=[] unclassified=false",
+                ),
+                (
+                    "response revision",
+                    "claims=[id:codex_desktop_jsonl:src_9734860a082e074b2c707dac72030b97:ord:1 id:codex_desktop_jsonl:src_9734860a082e074b2c707dac72030b97:ord:1:metadata:2] anchors=[codex_desktop_jsonl/codex-usage:src_9734860a082e074b2c707dac72030b97 codex_desktop_jsonl/src_9734860a082e074b2c707dac72030b97] streams=[] unclassified=false",
                 ),
                 (
                     "forged owner",

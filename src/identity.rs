@@ -1024,6 +1024,31 @@ impl Claim {
     }
 }
 
+pub(crate) fn rollout_position(log: &PublicAnchor, ordinal: u64) -> String {
+    format!("codex-rollout:{log}:{ordinal}")
+}
+
+/// A revision reserves the original response ordinal even without a base
+/// row. On a verified branch the binding carries the actual log position.
+pub(crate) fn desktop_request_position(event: &EventEnvelope) -> Option<String> {
+    if let Some(h) = crate::execution::member(event).and_then(|m| m.history.as_ref()) {
+        return Some(rollout_position(&h.log, h.ordinal));
+    }
+    if !matches!(&event.payload, EventPayload::RequestCompleted { provenance, .. }
+        if provenance.source == CODEX_DESKTOP)
+    {
+        return None;
+    }
+    let key = RecordKey::decode(&event.ingest_event_id).ok()?;
+    match key {
+        RecordKey::CodexDesktop {
+            record: DesktopRecord::Position(_) | DesktopRecord::Revision { .. },
+            ..
+        } => Some(key.described().encode()),
+        _ => None,
+    }
+}
+
 /// The claims of one record: its identity, for a per-request delta that names
 /// its upstream message, that message, and for the usage of a turn, that turn.
 /// Cumulative readings make no message claim, because one message may report
@@ -1033,6 +1058,12 @@ pub fn claims(event: &EventEnvelope) -> Vec<Claim> {
     // A retired record is no usage: it claims its own line only.
     if retired_source(&event.ingest_event_id).is_some() {
         return out;
+    }
+    // A response may describe a native position other than its record ID.
+    if let Some(position) = desktop_request_position(event)
+        && position != event.ingest_event_id
+    {
+        out.push(Claim::Record(position));
     }
     if let Some(f) = crate::codex_meter::fact(event) {
         out.extend(f.claims());
@@ -1067,12 +1098,6 @@ pub fn claims(event: &EventEnvelope) -> Vec<Claim> {
                 message: send.to_string(),
             });
         }
-    }
-    if let Some(h) = crate::execution::member(event).and_then(|m| m.history.as_ref()) {
-        out.push(Claim::Record(format!(
-            "codex-rollout:{}:{}",
-            h.log, h.ordinal
-        )));
     }
     if let Some(response) = crate::execution::member(event).and_then(|m| m.response.as_ref()) {
         out.push(Claim::Message {
