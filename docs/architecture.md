@@ -571,8 +571,17 @@ requests and tools use the verified log and ordinal. Two verified logs
 can reuse an ordinal. The claim catalog indexes direct tools and verified
 suffix positions separately. Each writer checks the opposite index by
 thread and ordinal because a direct tool has no verified log identity.
-The projection checks the same aliases in the transaction that writes
-the observations.
+For identified tools the catalog also compares the thread-scoped
+call digest across the two import paths. A copied call can move to a
+different ordinal. The digest cannot merge independently scoped T3
+attempts. The projection checks the same aliases in the transaction
+that writes the observations.
+
+An identified direct replay with unchanged admissions, credits and
+usage can reconcile a result against a separate T3 rollback request.
+The binding supplies the ordinal only after the source session, history
+boundary, response ID and original record agree. The reader then
+verifies the published token counts at that ordinal as usual.
 
 Reports state two durations of tool calls. Both use the top-level calls, those
 without a `parent_tool_call_id`, that state both times, as half-open intervals
@@ -637,7 +646,7 @@ Reports estimate the cost of requests that state none from the public
 The computation runs when a report is queried and changes no stored data:
 
 - Published Run files are never rewritten.
-- The projection (`CACHE_SCHEMA_VERSION = 46`) stores only the facts of the
+- The projection (`CACHE_SCHEMA_VERSION = 47`) stores only the facts of the
   records, such as `cost_basis`, `started_at_ms`, `ended_at_ms` and
   `recorded_at_ms`.
 - Version 1 link bindings (`TelemetryDb::binding_measurements`) never read the
@@ -1346,8 +1355,11 @@ instance, native session, native thread and verified call or item ID.
 Use one initial attempt with the local label `native`. An extra attempt of
 that call needs a verified retry edge. A `codex_tool_position` observation
 reserves the original Desktop position or the verified post-revert log
-position for that attempt. It contributes no measurement. Another position
-in the same log can identify the same attempt. Another call cannot occupy
+position for that attempt. Its optional `desktop_call` digest binds the
+same private ID and namespace as a direct import. A legacy locator
+and its corroboration can coexist for the same attempt. Neither adds
+usage. Another position in the same log can identify the same attempt.
+Another call cannot occupy
 that position. Reject reuse of one call ID across ambiguous branches.
 Check the scoped attempt against a bound thread and any suffix boundary
 on validation and cold rebuild.

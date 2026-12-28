@@ -1049,6 +1049,13 @@ pub(crate) fn desktop_request_position(event: &EventEnvelope) -> Option<String> 
     }
 }
 
+pub(crate) fn desktop_tool_claim(call: &str) -> Claim {
+    Claim::Message {
+        source: "art-desktop-tool".into(),
+        message: call.to_owned(),
+    }
+}
+
 /// The claims of one record: its identity, for a per-request delta that names
 /// its upstream message, that message, and for the usage of a turn, that turn.
 /// Cumulative readings make no message claim, because one message may report
@@ -1072,10 +1079,7 @@ pub fn claims(event: &EventEnvelope) -> Vec<Claim> {
         out.extend(f.claims());
     }
     if let Some(call) = crate::adapters::codex::tools::call_key(event) {
-        out.push(Claim::Message {
-            source: "art-desktop-tool".into(),
-            message: call.to_owned(),
-        });
+        out.push(desktop_tool_claim(call));
     }
     if let Some(origin) = crate::observations::planner::origin(event) {
         for id in origin.tools.iter().chain(&origin.interval) {

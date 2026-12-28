@@ -62,7 +62,9 @@ A result beyond the upper bound can resolve that call. Check
 only when the log has stopped growing. Unanswered calls then become unknown.
 
 Keep each native position with one owner. Do not reimport a tool already
-collected through T3 as a direct Desktop tool. After a rollback, use
+collected through T3 as a direct Desktop tool, even if the ordinal
+changed. When supplementing a direct call on a reverted suffix, keep
+the numbered header and any bound T3 responses intact. After a rollback, use
 verified log evidence to distinguish reused ordinals. Direct tools
 cannot disambiguate them. Keep a search without an item ID in its
 original Run with its original state. A response revision still

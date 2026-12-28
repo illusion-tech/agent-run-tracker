@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use agent_run_tracker::execution::{self, HostedMember};
+use agent_run_tracker::execution::{self, HistoryBase, HostedMember};
 use agent_run_tracker::identity::{
     ANTIGRAVITY, CODEX_CLI, CODEX_DESKTOP, DesktopRecord, PublicAnchor, RecordKey, T3_DESKTOP,
 };
@@ -90,38 +90,9 @@ struct Branch {
     base: HistoryBase,
 }
 
-#[derive(Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-struct HistoryBase {
-    thread_id: String,
-    end_ordinal_exclusive: u64,
-    end_byte_offset: u64,
-}
-
 impl Branch {
     fn history(&self, instance: &PublicAnchor, ordinal: u64) -> execution::History {
-        let anchor = |log: &str| {
-            PublicAnchor::derive(
-                "art-codex-rollout-v1",
-                &serde_json::to_string(&(instance, log)).expect("scoped rollout"),
-            )
-        };
-        execution::History {
-            log: anchor(&self.rollout_id),
-            predecessor: anchor(&self.base.thread_id),
-            boundary: PublicAnchor::derive(
-                "art-codex-base-v1",
-                &serde_json::to_string(&(
-                    instance,
-                    &self.base.thread_id,
-                    self.base.end_ordinal_exclusive,
-                    self.base.end_byte_offset,
-                ))
-                .expect("scoped boundary"),
-            ),
-            first: self.base.end_ordinal_exclusive,
-            ordinal,
-        }
+        self.base.bind(instance, &self.rollout_id, ordinal)
     }
 }
 

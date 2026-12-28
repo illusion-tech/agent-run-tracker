@@ -28,13 +28,14 @@ impl Counts {
     }
 }
 
-/// The native key is only meaningful within one source, session and namespace.
-pub(super) fn call_digest(thread: &PublicAnchor, namespace: &str, id: &str) -> String {
-    PublicAnchor::derive(
-        "codex-desktop-tool-v1",
-        &format!("{thread}:{namespace}:{id}"),
-    )
-    .to_string()
+pub(crate) fn guarded_call(e: &EventEnvelope) -> Option<&str> {
+    match outcomes::fact(e)? {
+        Fact::CodexToolPosition {
+            desktop_call: Some(call),
+            ..
+        } => Some(call.as_str()),
+        _ => None,
+    }
 }
 
 pub(crate) fn call_key(e: &EventEnvelope) -> Option<&str> {
@@ -179,8 +180,10 @@ enum Direct {
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Ledger {
     direct: HashMap<String, Direct>,
-    // The public fact ID identifies both the owning Run and the attempt.
-    guarded: HashMap<String, String>,
+    // Ownership also checks the Run for each scoped attempt. An older
+    // locator and its later corroboration have different fact IDs.
+    guarded: HashMap<String, PublicAnchor>,
+    guarded_calls: HashMap<PublicAnchor, PublicAnchor>,
     suffixes: HashSet<String>,
 }
 
@@ -193,7 +196,8 @@ impl Ledger {
             thread,
             log,
             ordinal,
-            ..
+            attempt,
+            desktop_call,
         }) = outcomes::fact(e)
         {
             // Use the exact same namespace as the catalog. A verified
@@ -201,8 +205,16 @@ impl Ledger {
             let key = outcomes::position_key(thread, log.as_ref(), *ordinal);
             if self
                 .guarded
-                .insert(key, e.ingest_event_id.clone())
-                .is_some_and(|held| held != e.ingest_event_id)
+                .insert(key, attempt.clone())
+                .is_some_and(|held| held != *attempt)
+            {
+                return Err("conflicting_desktop_tool");
+            }
+            if let Some(call) = desktop_call
+                && self
+                    .guarded_calls
+                    .insert(attempt.clone(), call.clone())
+                    .is_some_and(|held| held != *call)
             {
                 return Err("conflicting_desktop_tool");
             }
@@ -335,7 +347,9 @@ impl Ledger {
         {
             return Err("conflicting_desktop_tool");
         }
-        let mut calls = HashSet::new();
+        // Two guarded scopes need not be the same provider instance.
+        // Only a direct import lacks the evidence to distinguish them.
+        let mut calls: HashSet<_> = self.guarded_calls.values().collect();
         for tool in self.direct.values() {
             let Direct::Tracked(attempt) = tool else {
                 continue;
@@ -368,10 +382,11 @@ pub(crate) fn check<'a>(
 
 /// Called under the Run lock. Replays reuse the original key and facts,
 /// even if the caller read a less informative snapshot before taking the lock.
+/// Returns true only for a selection made up entirely of known, identified tools.
 pub(super) fn reconcile(
     existing: &[EventEnvelope],
     incoming: &mut [EventEnvelope],
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let mut latest = HashMap::<&str, &EventEnvelope>::new();
     for e in existing {
         if let EventPayload::ToolCallCompleted {
@@ -387,17 +402,21 @@ pub(super) fn reconcile(
             latest.insert(tool_call_id, e);
         }
     }
+    let mut replay = !incoming.is_empty();
     for e in incoming {
         if call_key(e).is_none() {
+            replay = false;
             continue;
         }
         let EventPayload::ToolCallCompleted { tool_call_id, .. } = &e.payload else {
             continue;
         };
         let Some(&old) = latest.get(tool_call_id.as_str()) else {
+            replay = false;
             continue;
         };
         if call_key(old).is_none() {
+            replay = false;
             // Old records have no call digest. An unchanged historical row
             // may replay, but the ordinal alone cannot prove a new result.
             let mut legacy = e.clone();
@@ -450,5 +469,5 @@ pub(super) fn reconcile(
         }
         .encode();
     }
-    Ok(())
+    Ok(replay)
 }

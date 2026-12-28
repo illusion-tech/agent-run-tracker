@@ -405,7 +405,8 @@ pub struct TelemetryDb {
 // Layout 44 checks original tool identities and results across incremental batches.
 // Layout 45 retains guarded Codex tool positions for incremental admission.
 // Layout 46 also retains untracked tools, suffix aliases and attempt owners.
-const CACHE_SCHEMA_VERSION: u32 = 46;
+// Layout 47 also checks scoped attempts against direct calls at other ordinals.
+const CACHE_SCHEMA_VERSION: u32 = 47;
 
 /// The fewest hexadecimal digits by which the cache resolves an abbreviated
 /// commit link: Git's shortest default abbreviation.

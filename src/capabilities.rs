@@ -405,6 +405,7 @@ pub(super) fn execute(
                 }
                 if s.source == CODEX_DESKTOP {
                     value["guarded_import"]["native_tools"] = json!("scoped_attempts");
+                    value["guarded_import"]["desktop_call"] = json!(agent_run_tracker::adapters::codex::DESKTOP_TOOLS_VERSION);
                     value["guarded_import"]["sampling_versions"] = json!(agent_run_tracker::observations::CODEX_SAMPLING_VERSIONS);
                     value["guarded_import"]["history_versions"] = json!(agent_run_tracker::observations::CODEX_HISTORY_VERSIONS);
                     value["guarded_import"]["code_mode"] = json!({"runtime_version":"0.180.0","results":"script_and_wait","poll":"nonterminal_poll"});

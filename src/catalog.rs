@@ -56,7 +56,7 @@ use crate::schema::EventEnvelope;
 /// a reader, so a rule change never leaves results of the old rule behind.
 /// `tests::what_a_line_is_indexed_as_belongs_to_the_catalog_version` fails
 /// when the derivation changes without a new version.
-const CATALOG_VERSION: u32 = 19;
+const CATALOG_VERSION: u32 = 20;
 const CATALOG_FILE: &str = "catalog.sqlite";
 /// The stream of files that hold a cumulative record of no known stream.
 const SUSPECT_STREAM: &str = "";
@@ -723,10 +723,19 @@ fn tool_aliases(event: &EventEnvelope) -> Option<(Claim, Claim)> {
     })
 }
 
+// Scoped attempts already have their own claims. This additional index
+// compares them only with a direct reader, even at different ordinals.
+fn guarded_alias(call: &str) -> Claim {
+    Claim::Record(format!("guarded-desktop-call:{call}"))
+}
+
 pub(crate) fn conflicting_claims(event: &EventEnvelope) -> impl Iterator<Item = Claim> {
+    use crate::adapters::codex::tools;
     crate::identity::claims(event)
         .into_iter()
         .chain(tool_aliases(event).map(|(_, other)| other))
+        .chain(tools::call_key(event).map(guarded_alias))
+        .chain(tools::guarded_call(event).map(crate::identity::desktop_tool_claim))
 }
 
 /// What one Run file holds.
@@ -761,6 +770,9 @@ impl Indexed {
                 .extend(crate::identity::claims(&event).iter().map(Claim::key));
             if let Some((alias, _)) = tool_aliases(&event) {
                 out.claims.insert(alias.key());
+            }
+            if let Some(call) = crate::adapters::codex::tools::guarded_call(&event) {
+                out.claims.insert(guarded_alias(call).key());
             }
             // A record of a retired source is never read as usage, so its
             // anchor joins nothing.
@@ -966,6 +978,12 @@ mod tests {
                     .unwrap(),
                 log: Some(crate::identity::PublicAnchor::derive("test", "suffix")),
                 ordinal: 1,
+                desktop_call: Some(
+                    crate::identity::PublicAnchor::parse(
+                        crate::adapters::codex::tools::call_key(&native[0]).unwrap(),
+                    )
+                    .unwrap(),
+                ),
             },
         ))
         .event(&run, 1);
@@ -1046,7 +1064,7 @@ mod tests {
             .map(|(label, line)| (*label, indexed(line)))
             .collect();
         let expected: (u32, Vec<(&str, &str)>) = (
-            19,
+            20,
             vec![
                 (
                     "reading",
@@ -1058,7 +1076,7 @@ mod tests {
                 ),
                 (
                     "suffix tool",
-                    "claims=[id:art_cli:run_01mcc5rm01040g2081040g2081:execution:ctx_ff56516c5cfb886ef94098da70618bb9 id:bound-suffix:codex_desktop_jsonl:src_9734860a082e074b2c707dac72030b97:ord:1 id:codex-rollout:src_f4591f93a86ef8ae0e8ef3656a5a667d:1] anchors=[] streams=[] unclassified=false",
+                    "claims=[id:art_cli:run_01mcc5rm01040g2081040g2081:execution:ctx_da39e77fd715e0dcef72ac32e5c03526 id:bound-suffix:codex_desktop_jsonl:src_9734860a082e074b2c707dac72030b97:ord:1 id:codex-rollout:src_f4591f93a86ef8ae0e8ef3656a5a667d:1 id:guarded-desktop-call:src_42e8ebb5abf4db2f4761191818d6da6a] anchors=[] streams=[] unclassified=false",
                 ),
                 (
                     "response revision",

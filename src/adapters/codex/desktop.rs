@@ -43,6 +43,7 @@ struct Session {
     session_id: Option<String>,
     parent_thread_id: Option<String>,
     cli_version: Option<serde_json::Value>,
+    history_base: Option<serde_json::Value>,
     #[serde(default)]
     missing_initial_baseline: bool,
 }
@@ -226,6 +227,22 @@ enum ToolKey {
     Position(u64),
 }
 
+impl ToolKey {
+    /// The common identity survives a change in ordinal. A scoped T3
+    /// attempt still has its own provider, session and thread identity.
+    fn desktop_call(&self, thread: &PublicAnchor) -> Option<PublicAnchor> {
+        let (namespace, id) = match self {
+            Self::Call(id) => ("call", id),
+            Self::WebSearch(id) => ("search", id),
+            Self::Position(_) => return None,
+        };
+        Some(PublicAnchor::derive(
+            "codex-desktop-tool-v1",
+            &format!("{thread}:{namespace}:{id}"),
+        ))
+    }
+}
+
 pub(super) struct Rollout<'a> {
     preview: crate::adapters::preview::Evidence,
     run: &'a str,
@@ -237,6 +254,7 @@ pub(super) struct Rollout<'a> {
     first: Option<u64>,
     last: Option<u64>,
     numbered: Option<bool>,
+    history_base: Option<crate::execution::HistoryBase>,
     recognized: bool,
     resumed: bool,
     session: Option<String>,
@@ -276,6 +294,7 @@ impl<'a> Rollout<'a> {
             first: None,
             last: None,
             numbered: None,
+            history_base: None,
             recognized: false,
             resumed: false,
             session: None,
@@ -346,9 +365,25 @@ impl<'a> Rollout<'a> {
         match kind {
             "session_meta" => {
                 let session: Session = decode(payload, ordinal)?;
-                if self.hosted.is_some()
-                    && session.cli_version.as_ref().and_then(|v| v.as_str()) == Some("0.180.0")
+                let version = session.cli_version.as_ref().and_then(|v| v.as_str());
+                // Unknown metadata remains readable, but cannot attest a
+                // rollback response. A suffix has one numbered header.
+                self.history_base = if index == 0
+                    && self.numbered == Some(true)
+                    && !session.missing_initial_baseline
+                    && version
+                        .is_some_and(|v| crate::observations::CODEX_HISTORY_VERSIONS.contains(&v))
                 {
+                    session
+                        .history_base
+                        .and_then(|base| {
+                            serde_json::from_value::<crate::execution::HistoryBase>(base).ok()
+                        })
+                        .filter(|base| base.end_ordinal_exclusive == ordinal)
+                } else {
+                    None
+                };
+                if self.hosted.is_some() && version == Some("0.180.0") {
                     self.code_mode = Some(code_mode::Cells::default());
                 }
                 self.preview.observe_version(
@@ -860,13 +895,12 @@ impl<'a> Rollout<'a> {
     }
 
     fn tool_event(&self, key: &ToolKey, call: &Call) -> EventEnvelope {
-        let digest = self.public_anchor.as_ref().and_then(|thread| match key {
-            ToolKey::Call(id) if !call.unsupported => {
-                Some(super::tools::call_digest(thread, "call", id))
-            }
-            ToolKey::WebSearch(id) => Some(super::tools::call_digest(thread, "search", id)),
-            _ => None,
-        });
+        let digest = self
+            .public_anchor
+            .as_ref()
+            .filter(|_| !call.unsupported)
+            .and_then(|thread| key.desktop_call(thread))
+            .map(|call| call.to_string());
         let mut outcome = call.outcome.unwrap_or(Outcome {
             status: if self.filter.finalize {
                 ToolStatus::Unknown
@@ -1041,15 +1075,20 @@ impl<'a> Rollout<'a> {
             }
         }
         diag.preview = std::mem::take(&mut self.preview);
-        if let Some(scope) = &self.hosted {
-            if let Some(thread) = &self.thread {
-                for (id, &index) in &self.response_ids {
-                    diag.hosted_responses.insert(
-                        self.responses[index].at.ordinal,
-                        crate::observations::codex_response(thread, id),
-                    );
-                }
+        if let (Some(base), Some(session)) = (self.history_base.take(), &self.native_session) {
+            diag.history_base = Some((base, PublicAnchor::derive(SOURCE_NAME, session)));
+        }
+        if (self.hosted.is_some() || diag.history_base.is_some())
+            && let Some(thread) = self.thread.as_ref().or(self.session.as_ref())
+        {
+            for (id, &index) in &self.response_ids {
+                diag.hosted_responses.insert(
+                    self.responses[index].at.ordinal,
+                    crate::observations::codex_response(thread, id),
+                );
             }
+        }
+        if let Some(scope) = &self.hosted {
             diag.hosted_tools = self.project_tools(scope, diag);
         } else {
             let mut counts = super::tools::Counts::default();

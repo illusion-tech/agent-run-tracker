@@ -187,7 +187,9 @@ exclusively on this host. The numbers describe private
 launch formats. They are independent of the registry and public event
 schema versions. For mixed Codex ranges check for
 `guarded_import.native_tools = "scoped_attempts"` in addition to the
-launch version. For version 4 check `guarded_import.turn_evidence`
+launch version. For cross-source call identity check
+`guarded_import.desktop_call = "codex-desktop-tools-1"`.
+For version 4 check `guarded_import.turn_evidence`
 before [selecting a Codex turn](cli-design.md#select-a-codex-turn-from-t3).
 The reader needs a projection of the host activity and an explicit
 native file. Check `sampling_versions`, `history_versions` and

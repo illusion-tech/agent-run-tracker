@@ -224,6 +224,7 @@ impl Diagnostics {
         existing: &str,
         incoming: &mut Vec<EventEnvelope>,
     ) -> Result<Option<EventEnvelope>, String> {
+        self.tool_replay = false;
         let (Some(source), Some(current), Some(anchor)) = (
             &self.desktop_totals,
             self.current_range(filter),
@@ -232,8 +233,8 @@ impl Diagnostics {
             return Ok(None);
         };
         let events = read_run(existing)?;
-        super::tools::reconcile(&events, incoming)?;
-        check_published_responses(source, &events, |id, _| id == anchor)?;
+        let replay = super::tools::reconcile(&events, incoming)?;
+        check_published_responses(source, &events, |id, _| id == anchor, |_| None)?;
         self.refresh_request_metadata(anchor, filter, &events, incoming)?;
         let revisions = latest_revisions(&events)?;
         let previous = revisions.get(anchor);
@@ -335,6 +336,9 @@ impl Diagnostics {
             && old.usage == usage.as_ref()
             && old.gap_reason == gap_reason.as_deref()
         {
+            // A matched result can coexist with an independently bound
+            // request only when no claim, credit or usage is being added.
+            self.tool_replay = replay && incoming.iter().all(super::tools::is_direct);
             return Ok(Some(old.event.clone()));
         }
         let revision = previous
@@ -551,13 +555,44 @@ impl Diagnostics {
                 }
             }
         }
-        let request_anchors = check_published_responses(source, events, |id, event| {
-            // A hosted prefix cannot attest to future bound turns. The
-            // longer snapshot must still agree on the entire shared prefix.
-            id == target
-                && !(bound.contains(event.ingest_event_id.as_str())
-                    && desktop_request_identity(event).is_some_and(|(n, _)| n > source_last))
-        })?;
+        // A rollback request is keyed by its subject. Recover its ordinal
+        // only from the immutable binding to this exact response and base.
+        // The ordinary measurement and overlapping range checks still apply.
+        let mut suffix = BTreeMap::new();
+        if self.tool_replay
+            && let Some((base, session)) = &self.history_base
+        {
+            for event in events {
+                if let Some(m) = crate::execution::member(event)
+                    && let Some(h) = &m.history
+                    && !current.includes(h.ordinal)
+                    && &m.session == session
+                    && base.matches(&m.instance, h)
+                    && m.valid_shape()
+                    && self.hosted_responses.get(&h.ordinal) == m.response.as_ref()
+                    && suffix
+                        .insert(m.record_id.as_str(), (&event.run_id, m, h.ordinal))
+                        .is_some()
+                {
+                    return Err(format!("Codex Desktop 回退响应绑定冲突 ({OVERLAP})"));
+                }
+            }
+        }
+        let request_anchors = check_published_responses(
+            source,
+            events,
+            |id, event| {
+                // A hosted prefix cannot attest to future bound turns. The
+                // longer snapshot must still agree on the entire shared prefix.
+                id == target
+                    && !(bound.contains(event.ingest_event_id.as_str())
+                        && desktop_request_identity(event).is_some_and(|(n, _)| n > source_last))
+            },
+            |event| {
+                let &(run, member, ordinal) = suffix.get(event.ingest_event_id.as_str())?;
+                (run == &event.run_id && member.matches(event)).then_some(ordinal)
+            },
+        )?;
         let declared_gap = events.iter().any(|event| {
             matches!(&event.payload, EventPayload::RunEnded { provenance, .. }
                 if has_declared_usage_gap(provenance.gap_reason.as_deref()))
@@ -628,6 +663,7 @@ fn check_published_responses<'a>(
     source: &totals::Totals,
     events: &'a [EventEnvelope],
     includes: impl Fn(&str, &EventEnvelope) -> bool,
+    bound_ordinal: impl Fn(&EventEnvelope) -> Option<u64>,
 ) -> Result<BTreeSet<&'a str>, String> {
     let mut anchors = BTreeSet::new();
     for event in events {
@@ -644,7 +680,9 @@ fn check_published_responses<'a>(
         {
             continue;
         }
-        let ordinal = desktop_request_identity(event).map(|(ordinal, _)| ordinal);
+        let ordinal = desktop_request_identity(event)
+            .map(|(ordinal, _)| ordinal)
+            .or_else(|| bound_ordinal(event));
         if !ordinal.is_some_and(|ordinal| source.supports_response(ordinal, usage)) {
             return Err(format!(
                 "Codex Desktop 已发布的响应测量与当前日志不符 ({OVERLAP})"

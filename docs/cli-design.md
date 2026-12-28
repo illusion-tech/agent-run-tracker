@@ -1808,6 +1808,9 @@ tools. For Codex versions 1, 3 and 4, check that `guarded_import.native_tools`
 is `scoped_attempts`. Keep the whole range, including tool initiations,
 in both commands. The ordered `requests` list names only responses.
 Version 4 derives that list. At least one verified request is required.
+For calls that may also appear in Desktop snapshots, check that
+`guarded_import.desktop_call` is `codex-desktop-tools-1`. The writer
+can then compare an identified call across sources even if it moves.
 
 Review `binding.native_tools` in the preview and write receipt.
 The counts for `pending`, `unknown`, `confirmed`, `conflicts` and
