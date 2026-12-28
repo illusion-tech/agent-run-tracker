@@ -42,15 +42,24 @@ art --json ingest inspect codex --file "$log" --from-ordinal "$first" --to-ordin
 | `range.first_ordinal`, `range.last_ordinal` | Must match the saved positions. The top-level ordinals describe the whole file. |
 | `usage_summaries` | Summaries of the cumulative usage, which are not requests |
 | `gap_reasons` | Known gaps of the selection |
-| `pending_tools`, `incomplete_tail` | Calls without an outcome, and a last line that is still being written |
+| `native_tools` | `attempts` includes `confirmed`, `pending` and `unknown`. Check both unresolved groups. |
+| `pending_tools`, `incomplete_tail` | Repeats the pending subset, and flags an unfinished last line |
 
 ```sh
 art --json ingest codex --file "$log" --from-ordinal "$first" --to-ordinal "$last"
 ```
 
-To collect pending calls, import the grown file again with the same lower bound.
-A result after the upper bound still completes a selected call. Add `--finalize`
-to both commands only when the log has stopped growing.
+For a direct import, check that `art --json ingest capabilities --harness
+openai/codex/desktop` advertises `direct_tools` as `codex-desktop-tools-1`.
+An older writer can omit unanswered calls even when the receipt lists them.
+Save both bounds and the owning Run. If a call lacks a result or its text
+cannot prove a status, seek a matching structured outcome. To end with
+that gap use `--completeness partial --gap-reason unresolved_tool_results`.
+Keep missing model responses separate. When the file grows, preview and
+reimport the original interval into its original `--run`, even after handoff.
+A result beyond the upper bound can resolve that call. Check
+`report task` and `outcomes.tools.results` after import. Add `--finalize`
+only when the log has stopped growing. Unanswered calls then become unknown.
 
 On `ambiguous_usage_overlap`, the usage at a bound cannot be divided, or a
 record already counts it. Try again when the file holds later evidence, with

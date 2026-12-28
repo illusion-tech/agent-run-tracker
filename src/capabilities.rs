@@ -373,6 +373,9 @@ pub(super) fn execute(
             value["version_target"] = json!(s.version_source.map(|_| {
                 if harness == T3 { "runtime_version" } else { "harness_version" }
             }));
+            if harness != T3 && s.source == CODEX_DESKTOP {
+                value["direct_tools"] = json!(agent_run_tracker::adapters::codex::DESKTOP_TOOLS_VERSION);
+            }
             if harness == T3 {
                 value["guarded_import"] = json!({
                     "scope": "bounded_requests",

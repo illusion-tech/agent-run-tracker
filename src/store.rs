@@ -400,7 +400,9 @@ pub struct TelemetryDb {
 // Layout 39 reconciles hosted request gaps and tool retry attribution.
 // Layout 40 retains the same ownership checks for subsequent incremental imports.
 // Layout 41 rechecks Desktop ownership and withholds unproven CLI prefixes.
-const CACHE_SCHEMA_VERSION: u32 = 42;
+// Layout 42 verifies shared response prefixes and planner evidence.
+// Layout 43 retains direct tool identities and the strongest observed stage.
+const CACHE_SCHEMA_VERSION: u32 = 43;
 
 /// The fewest hexadecimal digits by which the cache resolves an abbreviated
 /// commit link: Git's shortest default abbreviation.
@@ -899,7 +901,8 @@ impl TelemetryDb {
                     ended_at_ms INTEGER,
                     completeness TEXT NOT NULL,
                     gap_reason TEXT,
-                    request_id TEXT
+                    request_id TEXT,
+                    desktop_stage INTEGER
                 );
                 CREATE TABLE IF NOT EXISTS desktop_usage (
                     run_id TEXT NOT NULL,
@@ -2292,11 +2295,16 @@ impl TelemetryDb {
             } => {
                 self.conn
                     .execute(
-                        "INSERT OR IGNORE INTO tool_calls (
+                        "INSERT INTO tool_calls (
                             tool_call_id, run_id, parent_tool_call_id, tool_name, tool_category,
                             status, attempt_count, started_at_ms, ended_at_ms,
-                            completeness, gap_reason, request_id
-                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                            completeness, gap_reason, request_id, desktop_stage
+                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                        ON CONFLICT(tool_call_id) DO UPDATE SET
+                            status=excluded.status, ended_at_ms=excluded.ended_at_ms,
+                            completeness=excluded.completeness, gap_reason=excluded.gap_reason,
+                            desktop_stage=excluded.desktop_stage
+                        WHERE excluded.desktop_stage > tool_calls.desktop_stage",
                         params![
                             tool_call_id,
                             event.run_id,
@@ -2310,6 +2318,8 @@ impl TelemetryDb {
                             completeness_str(provenance.completeness),
                             provenance.gap_reason,
                             request_id,
+                            (provenance.source == crate::identity::CODEX_DESKTOP)
+                                .then(|| crate::adapters::codex::tools::stage(event)),
                         ],
                     )
                     .map_err(|err| format!("写入 tool_call_completed 失败: {err}"))?;
@@ -3207,7 +3217,9 @@ impl TelemetryDb {
                 delete(marker(ordinal), "更新 Codex Desktop 用量覆盖")?;
                 Ok(false)
             }
-            DesktopRecord::Response(_) | DesktopRecord::Usage { .. } => Ok(false),
+            DesktopRecord::Response(_)
+            | DesktopRecord::Usage { .. }
+            | DesktopRecord::ToolUpdate { .. } => Ok(false),
         }
     }
 
@@ -3418,6 +3430,7 @@ impl TelemetryDb {
                 require_event_version(&ev, file, idx + 1)?;
                 admission.observe(&ev)?;
                 if (crate::outcomes::fact(&ev).is_some()
+                    || crate::adapters::codex::tools::call_key(&ev).is_some()
                     || crate::observations::planner::binding(&ev).is_some()
                     || crate::observations::planner::origin(&ev).is_some()
                     || crate::execution::member(&ev).is_some())
@@ -3446,6 +3459,11 @@ impl TelemetryDb {
                 if let Some((line, violation)) = checker.finish().first() {
                     return Err(format!("{}:{line}: {violation}", file.display()));
                 }
+            } else {
+                // Direct files otherwise use the per-record projection rules.
+                // A supplement still needs its original in this same file.
+                crate::adapters::codex::tools::check(events.iter())
+                    .map_err(|code| format!("{}: {code}", file.display()))?;
             }
             if events.iter().any(crate::attribution::cross_run) {
                 let expected = file.file_stem().and_then(|s| s.to_str());
@@ -4311,7 +4329,7 @@ impl TelemetryDb {
                 .prepare(
                     "SELECT attempt_count, started_at_ms, ended_at_ms
                      FROM tool_calls
-                     WHERE run_id = ?1 AND parent_tool_call_id IS NULL",
+                     WHERE run_id = ?1 AND parent_tool_call_id IS NULL AND desktop_stage IS NULL",
                 )
                 .map_err(|err| format!("准备 tool_calls 查询失败: {err}"))?;
             let mut intervals = outcomes.intervals(&r.run_id);

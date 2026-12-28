@@ -544,6 +544,15 @@ repository.
 
 ### 3.3 Tool Time Accounting
 
+For direct Codex Desktop imports, `tool_call_completed` is the historical
+event envelope for one tool observation. Its status can be pending.
+Fold the [observations](sources/identity.md#notes-by-source) by
+`tool_call_id` before counting calls, attempts or intervals. An update
+keeps its original member, role and work item. The strongest admissible
+state wins in either insertion order. Only a verified terminal can supply
+an end for a new direct tool. Rebuilding retains any timing already
+recorded by older adapters.
+
 Reports state two durations of tool calls. Both use the top-level calls, those
 without a `parent_tool_call_id`, that state both times, as half-open intervals
 `[started_at_ms, ended_at_ms)`. An empty or inverted interval counts zero.
@@ -607,7 +616,7 @@ Reports estimate the cost of requests that state none from the public
 The computation runs when a report is queried and changes no stored data:
 
 - Published Run files are never rewritten.
-- The projection (`CACHE_SCHEMA_VERSION = 42`) stores only the facts of the
+- The projection (`CACHE_SCHEMA_VERSION = 43`) stores only the facts of the
   records, such as `cost_basis`, `started_at_ms`, `ended_at_ms` and
   `recorded_at_ms`.
 - Version 1 link bindings (`TelemetryDb::binding_measurements`) never read the

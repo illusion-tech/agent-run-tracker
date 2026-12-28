@@ -9,6 +9,9 @@ use super::{init_empty_repo, run_art, temp_dir};
 #[path = "codex_desktop/acceptance.rs"]
 mod acceptance;
 
+#[path = "codex_desktop/evidence.rs"]
+mod evidence;
+
 struct Desktop {
     root: PathBuf,
     run: PathBuf,
@@ -456,7 +459,7 @@ fn desktop_response_and_its_snapshot_count_once_on_import_and_rebuild() {
         .unwrap();
     assert_eq!(tool["tool_name"], "exec");
     assert_eq!(tool["status"], "unknown");
-    test.json(&["run", "end", "--status", "succeeded"]);
+    test.json(evidence::PARTIAL);
     test.json(&["validate"]);
     assert_eq!(
         test.json(&["sync", "rebuild", "--db", "cache.sqlite"])["events_ingested"],
@@ -510,7 +513,7 @@ fn slices_keep_context_baseline_and_only_the_selected_calls_even_when_results_ar
     assert_eq!(initial["range"]["last_ordinal"], 18);
     assert!(!initial.to_string().contains("SECRET"));
     let written = test.json(&import);
-    assert_eq!(written["events_written"], 3);
+    assert_eq!(written["events_written"], 5);
     assert_eq!(written["pending_tools"], 2);
 
     let tail = r#"{"ordinal":19,"timestamp":"2026-12-01T00:00:00.030Z","type":"response_item","payload":{"type":"function_call_output","call_id":"SECRET-b","success":false,"output":"SECRET-result"}}
@@ -520,15 +523,16 @@ fn slices_keep_context_baseline_and_only_the_selected_calls_even_when_results_ar
 {"ordinal":23,"type":"token_usage_record","payload":{"response_id":"SECRET-later","usage":{"input_tokens":1000,"output_tokens":100}}}"#;
     test.write(&format!("{prefix}{tail}"));
     let dry = test.json(&preview);
-    assert_eq!(dry["pending_tools"], 1);
-    assert_eq!(dry["tools"], 1);
+    assert_eq!(dry["pending_tools"], 0);
+    assert_eq!(dry["native_tools"]["unknown"], 1);
+    assert_eq!(dry["native_tools"]["confirmed"], 1);
+    assert_eq!(dry["tools"], 2);
     let next = test.json(&import);
     assert_eq!(next["producer_id"], written["producer_id"]);
-    assert_eq!(next["events_written"], 1);
+    assert_eq!(next["events_written"], 2);
     assert_eq!(next["events_skipped_duplicate"], 3);
     assert_eq!(test.json(&import)["events_written"], 0);
     let finalized = options(&import, &["--finalize"]);
-    assert_eq!(test.json(&finalized)["events_written"], 1);
     assert_eq!(test.json(&finalized)["events_written"], 0);
     // A duplicate response and a covering snapshot in the adjacent range
     // belong to the earlier consumption, as do the two delayed results.
@@ -544,10 +548,22 @@ fn slices_keep_context_baseline_and_only_the_selected_calls_even_when_results_ar
         1
     );
     let events = test.events();
-    let tool = |name| events.iter().find(|e| e["tool_name"] == name).unwrap();
+    let tool = |name| {
+        events
+            .iter()
+            .rev()
+            .find(|e| e["tool_name"] == name)
+            .unwrap()
+    };
     assert_eq!(tool("exec")["status"], "unknown");
     assert_eq!(tool("lookup")["status"], "failed");
-    assert!(tool("lookup")["native_item_id"].is_null());
+    assert!(
+        tool("lookup")["native_item_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("src_")
+    );
+    assert!(tool("exec")["ended_at_ms"].is_null());
     let report = test.json(TASK);
     assert_eq!(report["single_model_requests"], 2);
     assert_eq!(report["total_tokens"], 22);
@@ -556,8 +572,9 @@ fn slices_keep_context_baseline_and_only_the_selected_calls_even_when_results_ar
     assert_eq!(report["reasoning_output_tokens"], 3);
     assert_eq!(report["effort_distribution"]["openai/gpt-demo[low]"], 1);
     assert_eq!(report["effort_distribution"]["demo-2[high]"], 1);
-    assert_eq!(report["tool_cumulative_time_ms"], 120);
-    assert_eq!(report["tool_active_time_ms"], 100);
+    // The text at 100 ms establishes no terminal. Only lookup has an interval.
+    assert_eq!(report["tool_cumulative_time_ms"], 20);
+    assert_eq!(report["tool_active_time_ms"], 20);
     for output in [
         initial,
         written,
@@ -859,7 +876,12 @@ fn native_search_is_counted_and_unmapped_native_tools_leave_a_coverage_gap() {
     assert_eq!(test.events()[2]["tool_name"], "web_search");
     assert_eq!(test.events()[2]["status"], "succeeded");
     assert!(test.events()[2]["started_at_ms"].is_null());
-    assert!(test.events()[2]["native_item_id"].is_null());
+    assert!(
+        test.events()[2]["native_item_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("src_")
+    );
     assert_eq!(test.json(TASK)["tool_logical_calls"], 1);
 
     let unsupported = r#"{"ordinal":1,"type":"response_item","payload":{"type":"image_generation_call","id":"SECRET-image","status":"completed","revised_prompt":"SECRET-prompt","result":"SECRET-result"}}
@@ -870,7 +892,7 @@ fn native_search_is_counted_and_unmapped_native_tools_leave_a_coverage_gap() {
     test.write(&format!("{search}\n{unsupported}"));
     assert_eq!(test.json(IMPORT)["events_written"], 4);
     assert_eq!(test.json(IMPORT)["events_written"], 0);
-    test.json(&["run", "end", "--status", "succeeded"]);
+    test.json(evidence::PARTIAL);
     test.json(&["validate"]);
     let task = test.json(TASK);
     assert_eq!(task["tool_logical_calls"], 4);
@@ -2620,13 +2642,14 @@ fn growing_tool_logs_replay_unknown_outcomes_until_terminal_evidence_arrives() {
         let preview = options(INSPECT, range);
         let ingest = options(IMPORT, range);
         test.write(prefix);
-        assert_eq!(test.json(&preview)["pending_tools"], 1, "{status}");
-        assert_eq!(test.json(&ingest)["events_written"], 1, "{status}");
-        assert!(
-            test.events()
-                .iter()
-                .all(|event| event["event_type"] != "tool_call_completed")
-        );
+        let initial = if status == "failed" {
+            "unknown"
+        } else {
+            "pending"
+        };
+        assert_eq!(test.json(&preview)["native_tools"][initial], 1, "{status}");
+        assert_eq!(test.json(&ingest)["events_written"], 2, "{status}");
+        assert_eq!(test.json(TASK)["outcomes"]["tools"]["results"][initial], 1);
 
         let complete = format!("{prefix}\n{terminal}");
         test.write(&complete);
@@ -2672,7 +2695,9 @@ fn waiting_finalization_and_cli_compatibility() {
         assert_eq!(test.json(IMPORT)["events_written"], admitted);
     }
     test.write(r#"{"type":"turn.completed","usage":{"input_tokens":2,"output_tokens":1}}"#);
-    assert_eq!(test.json(INSPECT)["source"], "codex_cli_jsonl");
+    let cli = test.json(INSPECT);
+    assert_eq!(cli["source"], "codex_cli_jsonl");
+    assert!(cli.get("native_tools").is_none());
     assert_eq!(test.json(IMPORT)["events_written"], 1);
     assert_eq!(test.json(IMPORT)["events_written"], 0);
     for cmd in [INSPECT, IMPORT] {
@@ -2681,7 +2706,8 @@ fn waiting_finalization_and_cli_compatibility() {
     }
     test.write(r#"{"type":"response_item","payload":{"type":"function_call","name":"lookup","call_id":"a"}}"#);
     assert_eq!(test.json(INSPECT)["pending_tools"], 1);
-    assert_eq!(test.json(IMPORT)["events_written"], 0);
+    assert_eq!(test.json(IMPORT)["events_written"], 1);
+    assert_eq!(test.events().last().unwrap()["status"], "pending");
     assert_eq!(
         test.command(&options(
             IMPORT,

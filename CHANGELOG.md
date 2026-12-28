@@ -9,6 +9,13 @@ are described on their GitHub Release pages.
 
 ### Highlights
 
+- **Keep open Codex Desktop calls** (#185). Direct imports now save each
+  tool attempt as soon as it starts. Preview, import and task reports
+  distinguish pending calls, outputs of unknown status and confirmed
+  outcomes. An unresolved call prevents complete closure. To close with
+  that gap, use `--completeness partial --gap-reason unresolved_tool_results`.
+  Reimport the initiating range into the same Run to add late results
+  without counting the call or its time twice.
 - **Hosted engines and request coverage** (#188). Look up T3 Code Desktop
   separately from Codex, Claude Code and Antigravity. Declare the engine at
   Run start, and preview an authorized native file against that combination.
@@ -89,16 +96,24 @@ are described on their GitHub Release pages.
 
 ### Upgrading
 
+- **Direct Codex Desktop tools** (#185). Upgrade readers, validators and
+  the data repository pin before publishing `pending` or `:tool:` revisions.
+  After a rebuild, task outcome counts include older recorded Desktop
+  calls. Older text-only outputs retain their recorded time and unknown
+  status. New imports exclude that unverified time, so measured tool time
+  can be lower. Calls omitted by earlier writers need the original log.
+  A published call without a native identity digest cannot safely accept
+  a changed result. The `codex exec --json` format is unchanged.
 - Upgrade readers, validation and the data repository pin before publishing
   T3 Runs or the new v3 `execution_evidence` records. Rebuild the local
   projection with `art sync rebuild`. Existing Run files and links stay as
   written. Older Runs have no declared root runtime. Historical default
   statuses do not count as confirmation in the new outcome report.
-  Refresh the projection to layout 42. For member changes and work results,
+  Refresh the projection to layout 43. For member changes and work results,
   review the files and dependencies with `publish --dry-run` and confirm
   with `--expect-scope`. Keep the original cohort and acceptance snapshot.
   Compare the new member totals separately from historical Run labels.
-  The claim catalog refreshes to version 16. Validation and rebuild
+  The claim catalog refreshes to version 17. Validation and rebuild
   reject attempts assigned to another Run's logical tool call. Before
   sharing Codex tool positions, verify that all readers support the new
   `codex_tool_position` observation. The writer advertises

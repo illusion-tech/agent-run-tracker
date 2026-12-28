@@ -720,6 +720,13 @@ impl Run {
                 }
                 _ => return Ok(()),
             },
+            // A later Desktop result refines the original member. It cannot
+            // acquire another agent, phase or work item of its own.
+            EventPayload::ToolCallCompleted { .. }
+                if crate::adapters::codex::tools::is_update(e) =>
+            {
+                return Ok(());
+            }
             EventPayload::ToolCallCompleted { .. } => true,
             EventPayload::RequestCompleted { provenance, .. }
                 if provenance.metric_mode == MetricMode::Delta

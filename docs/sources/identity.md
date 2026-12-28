@@ -37,7 +37,14 @@ transcript.
 ## Notes by source
 
 - **Codex Desktop**: later metadata for a response becomes a revision of its
-  record.
+  record. A direct tool keeps the entity at `<anchor>:ord:<n>` for the life
+  of the call. The `native_item_id` of a joinable tool is a one-way digest
+  of the source session, the call or search namespace and the private ID.
+  A digest cannot move to another position or Run. Stronger observations
+  append `:tool:<stage>` to the original record key. Stage 1 finalizes a
+  missing result, 2 adds a statusless output and 3 confirms a terminal.
+  Intermediate stages may be absent. The initiation, name, kind, start
+  and digest must agree. Replays preserve the original record and member.
 - **Claude Code session transcript**: a request keyed by `message.id` carries
   that `native_message_id`. A compaction call binds its request ID
   (`compact_req`) or the fallback UUID (`compact_attempt`) in `native_event_id`,

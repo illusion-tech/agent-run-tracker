@@ -819,6 +819,13 @@ art run end --status <STATUS> [--completeness <LEVEL>] [--gap-reason <TEXT>]
   from the records of the linked Runs each time. `report summary` gives counts
   across work items and the model distribution, not tokens or cost.
 
+**Unresolved tools.** Direct Codex Desktop imports and guarded tool
+attempts provide durable evidence. ART checks the Run file under lock.
+For pending, unknown or conflicting results, complete the evidence or use
+`--completeness partial --gap-reason unresolved_tool_results`. Otherwise
+the end fails with `unresolved_tools_at_end` (exit code 2). A later import
+can refine a result without changing the original end declaration.
+
 **Pending records.** ART checks a new end against the
 [pending records](#pending-records) of this worktree while it holds the lock
 of the Run file, so no import commits between the check and the end. When a
@@ -1206,7 +1213,10 @@ requests to a T3 Run.
 log that is unrecognized or mixed exits with code `2`. A recognized log with no
 completed events can succeed. The CLI format rejects the range options and
 `--finalize`. [Codex Desktop](sources/codex_desktop_jsonl.md) states the range,
-baseline and pending-tool rules of its logs.
+baseline and pending-tool rules of its logs. For ordinary Desktop imports
+check both `native_tools.pending` and `native_tools.unknown`. The selection
+counts initiations, even when a replay writes zero events. Read
+`outcomes.tools` in the task or Run report for accumulated results.
 
 **Bounds.** Bounds are inclusive and select whole units, as
 [Range import](sources/ranges.md) states. `--since-ms` and `--until-ms` are

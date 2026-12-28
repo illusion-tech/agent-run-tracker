@@ -7,16 +7,6 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Default)]
 pub(super) struct Results(BTreeMap<u64, BTreeSet<(State, Option<i64>)>>);
 
-fn state(status: ToolStatus) -> State {
-    match status {
-        ToolStatus::Succeeded => State::Succeeded,
-        ToolStatus::Failed => State::Failed,
-        ToolStatus::TimedOut => State::TimedOut,
-        ToolStatus::Cancelled => State::Cancelled,
-        ToolStatus::Unknown => State::Unknown,
-    }
-}
-
 impl Results {
     pub(super) fn poll(&mut self, call: &Call) {
         self.0
@@ -30,7 +20,7 @@ impl Results {
             (State::Pending, None)
         } else {
             (
-                state(status),
+                status.into(),
                 at.ms.filter(|_| status != ToolStatus::Unknown),
             )
         };
@@ -86,7 +76,7 @@ impl Rollout<'_> {
                 .cloned()
                 .unwrap_or_default();
             if let Some(result) = call.outcome {
-                results.insert((state(result.status), result.ended_at_ms));
+                results.insert((result.status.into(), result.ended_at_ms));
             }
             if results.is_empty() {
                 results.insert((State::Pending, None));

@@ -232,6 +232,7 @@ impl Diagnostics {
             return Ok(None);
         };
         let events = read_run(existing)?;
+        super::tools::reconcile(&events, incoming)?;
         check_published_responses(source, &events, |id, _| id == anchor)?;
         self.refresh_request_metadata(anchor, filter, &events, incoming)?;
         let revisions = latest_revisions(&events)?;

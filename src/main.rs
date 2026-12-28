@@ -2817,6 +2817,11 @@ fn print_codex_diagnostics(lang: Lang, diag: &codex::Diagnostics) {
         lang.field("log-ordinals", 13, format_args!("{first}..={last}"));
         lang.field("usage-summaries", 16, diag.usage_summaries);
         lang.field("pending-tools", 16, diag.pending_tools);
+        if let Some(tools) = &diag.native_tools {
+            lang.field("desktop-attempts", 18, tools.attempts);
+            lang.field("desktop-confirmed", 18, tools.confirmed);
+            lang.field("host-unknown-tools", 18, tools.unknown);
+        }
         if let Some(tools) = &diag.hosted_tools {
             if tools.nonterminal_polls > 0 {
                 lang.field("host-live-polls", 18, tools.nonterminal_polls);

@@ -33,6 +33,11 @@ impl Lang {
         let mut fields = message.split('`').skip(1).step_by(2);
         let detail = match code {
             "anchor_source_conflict" => self.text("anchor-source-conflict"),
+            "unverified_desktop_tool" => self.text("unverified-desktop-tool"),
+            "conflicting_desktop_tool" => self.text("conflicting-desktop-tool"),
+            "invalid_desktop_tool" | "missing_desktop_tool_identity" | "missing_desktop_tool" => {
+                self.text("invalid-desktop-tool")
+            }
             "dataset_undeclared" => msg!(self, "missing-data-config", dataset = fields.next()?),
             "work_item_elsewhere" => msg!(
                 self,

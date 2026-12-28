@@ -12,6 +12,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 struct Native {
     // Ordinary Desktop record IDs cannot establish branch identity.
     positions: HashMap<String, String>,
+    // The entity includes the initiating Run and position. A result
+    // can refine that entity, even when projected in another batch.
+    #[serde(default)]
+    tools: HashMap<String, String>,
     bound: HashSet<String>,
     summary: bool,
 }
@@ -164,6 +168,16 @@ impl Ownership {
         {
             let thread = self.native.entry(anchor.to_owned()).or_default();
             match &event.payload {
+                EventPayload::ToolCallCompleted { tool_call_id, .. } => {
+                    if let Some(call) = crate::adapters::codex::tools::call_key(event)
+                        && thread
+                            .tools
+                            .insert(call.to_owned(), tool_call_id.clone())
+                            .is_some_and(|old| old != *tool_call_id)
+                    {
+                        return Err("conflicting_desktop_tool");
+                    }
+                }
                 EventPayload::RequestCompleted { provenance, .. }
                     if provenance.scope == MetricScope::Request =>
                 {
