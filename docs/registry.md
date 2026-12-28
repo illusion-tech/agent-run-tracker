@@ -189,6 +189,8 @@ schema versions. For mixed Codex ranges check for
 `guarded_import.native_tools = "scoped_attempts"` in addition to the
 launch version. For cross-source call identity check
 `guarded_import.desktop_call = "codex-desktop-tools-1"`.
+Consumers must join each such digest to its native attempt before
+checking uniqueness within the provider instance, session and thread.
 For version 4 check `guarded_import.turn_evidence`
 before [selecting a Codex turn](cli-design.md#select-a-codex-turn-from-t3).
 The reader needs a projection of the host activity and an explicit

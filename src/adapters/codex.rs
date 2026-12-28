@@ -31,8 +31,8 @@ mod desktop;
 mod projection;
 pub(crate) mod tools;
 mod totals;
-pub use desktop::SOURCE_NAME as DESKTOP_SOURCE;
 pub(crate) use desktop::model_label;
+pub use desktop::{HistoryHeader, SOURCE_NAME as DESKTOP_SOURCE, breaks_history};
 pub use tools::VERSION as DESKTOP_TOOLS_VERSION;
 pub(crate) use totals::complete_summary_usage;
 

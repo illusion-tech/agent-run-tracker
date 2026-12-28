@@ -51,12 +51,12 @@ use crate::rules::CounterClass;
 use crate::schema::EventEnvelope;
 
 /// The version of the catalog: its layout, and every rule whose result it
-/// stores for an unchanged file, namely what [`Indexed::of`] derives from a
-/// line. A catalog of another version is rebuilt by a writer and not used by
+/// stores for an unchanged file, namely what [`Indexed::of`] derives from its
+/// records. A catalog of another version is rebuilt by a writer and not used by
 /// a reader, so a rule change never leaves results of the old rule behind.
 /// `tests::what_a_line_is_indexed_as_belongs_to_the_catalog_version` fails
 /// when the derivation changes without a new version.
-const CATALOG_VERSION: u32 = 20;
+const CATALOG_VERSION: u32 = 21;
 const CATALOG_FILE: &str = "catalog.sqlite";
 /// The stream of files that hold a cumulative record of no known stream.
 const SUSPECT_STREAM: &str = "";
@@ -752,6 +752,7 @@ struct Indexed {
 impl Indexed {
     fn of(text: &str) -> Result<Self, CatalogError> {
         let mut out = Self::default();
+        let mut calls = crate::adapters::codex::tools::GuardedCalls::default();
         for (idx, line) in text.lines().enumerate() {
             if line.trim().is_empty() {
                 continue;
@@ -768,6 +769,9 @@ impl Indexed {
             };
             out.claims
                 .extend(crate::identity::claims(&event).iter().map(Claim::key));
+            if let Err(code) = calls.observe(&event) {
+                out.unclassified.get_or_insert_with(|| code.to_owned());
+            }
             if let Some((alias, _)) = tool_aliases(&event) {
                 out.claims.insert(alias.key());
             }
@@ -791,6 +795,7 @@ impl Indexed {
                 }
             }
         }
+        out.claims.extend(calls.claims().map(|claim| claim.key()));
         Ok(out)
     }
 
@@ -843,7 +848,7 @@ mod tests {
     use super::{CATALOG_VERSION, Indexed, SUSPECT_STREAM, path_from_key, path_key};
     use std::path::Path;
 
-    /// What [`Indexed::of`] derives from one line, in a stable form.
+    /// What [`Indexed::of`] derives from a Run file, in a stable form.
     fn indexed(line: &str) -> String {
         match Indexed::of(line) {
             Ok(i) => {
@@ -971,9 +976,20 @@ mod tests {
 {"type":"token_usage_record","payload":{"response_id":"r","usage":{"input_tokens":1,"output_tokens":1}}}
 {"type":"token_usage_record","payload":{"response_id":"r","model":"demo","usage":{"input_tokens":1,"output_tokens":1}}}"#,
         ).unwrap().into_iter().find(|e| e.ingest_event_id.ends_with(":metadata:2")).unwrap();
+        let scope = crate::identity::PublicAnchor::derive("test", "scope");
+        let call = crate::outcomes::call(&scope, "call");
+        let attempt = crate::outcomes::native_attempt(&call);
+        let initiation =
+            crate::schema::ExecutionFact::Outcome(Box::new(crate::outcomes::Fact::ToolAttempt {
+                scope,
+                call,
+                attempt: attempt.clone(),
+                request: None,
+            }))
+            .event(&run, 1);
         let suffix = crate::schema::ExecutionFact::Outcome(Box::new(
             crate::outcomes::Fact::CodexToolPosition {
-                attempt: crate::identity::PublicAnchor::derive("test", "attempt"),
+                attempt,
                 thread: crate::identity::PublicAnchor::parse(native[0].source_anchor().unwrap())
                     .unwrap(),
                 log: Some(crate::identity::PublicAnchor::derive("test", "suffix")),
@@ -987,10 +1003,18 @@ mod tests {
             },
         ))
         .event(&run, 1);
+        // The scope and digest live on different lines, in arbitrary order.
+        let suffix = serde_json::to_string(&suffix).unwrap();
+        let initiation = serde_json::to_string(&initiation).unwrap();
+        let joined = format!("{suffix}\n{initiation}");
+        assert_eq!(
+            indexed(&joined),
+            indexed(&format!("{initiation}\n{suffix}"))
+        );
         let cases = [
             ("reading", reading.to_string()),
             ("native tool", serde_json::to_string(&native[0]).unwrap()),
-            ("suffix tool", serde_json::to_string(&suffix).unwrap()),
+            ("suffix tool", joined),
             (
                 "response revision",
                 serde_json::to_string(&revision).unwrap(),
@@ -1064,7 +1088,7 @@ mod tests {
             .map(|(label, line)| (*label, indexed(line)))
             .collect();
         let expected: (u32, Vec<(&str, &str)>) = (
-            20,
+            21,
             vec![
                 (
                     "reading",
@@ -1076,7 +1100,7 @@ mod tests {
                 ),
                 (
                     "suffix tool",
-                    "claims=[id:art_cli:run_01mcc5rm01040g2081040g2081:execution:ctx_da39e77fd715e0dcef72ac32e5c03526 id:bound-suffix:codex_desktop_jsonl:src_9734860a082e074b2c707dac72030b97:ord:1 id:codex-rollout:src_f4591f93a86ef8ae0e8ef3656a5a667d:1 id:guarded-desktop-call:src_42e8ebb5abf4db2f4761191818d6da6a] anchors=[] streams=[] unclassified=false",
+                    "claims=[id:art_cli:run_01mcc5rm01040g2081040g2081:execution:ctx_158e442703962064599b6083edbf81dd id:art_cli:run_01mcc5rm01040g2081040g2081:execution:ctx_251a4b277c66953467022489d3432d50 id:bound-suffix:codex_desktop_jsonl:src_9734860a082e074b2c707dac72030b97:ord:1 id:codex-rollout:src_f4591f93a86ef8ae0e8ef3656a5a667d:1 id:guarded-desktop-call:src_42e8ebb5abf4db2f4761191818d6da6a id:scoped-desktop-call:src_584f0a83c9b12a84f7ef0b5255f3df6f:src_42e8ebb5abf4db2f4761191818d6da6a id:tool-attempt:src_bd386d28d7386f25ff307b9d5090ee43 msg:art-tool-call:src_8b761556c24629b328925d77e1b88703] anchors=[] streams=[] unclassified=false",
                 ),
                 (
                     "response revision",

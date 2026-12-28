@@ -49,7 +49,9 @@ transcript.
   of the source thread anchor, the call or search namespace and the private ID.
   A guarded locator's `desktop_call` uses the same digest. It prevents a
   direct claim at a different position while preserving the scoped T3 ID.
-  A direct call digest cannot move to another position or Run. Stronger observations
+  For T3, the pair of scope and digest identifies a single native attempt.
+  The scope includes provider instance, session and thread. A direct call
+  digest cannot move to another position or Run. Stronger observations
   append `:tool:<stage>` to the original record key. Stage 1 finalizes a
   missing result, 2 adds a statusless output and 3 confirms a terminal.
   Intermediate stages may be absent. The initiation, name, kind, start

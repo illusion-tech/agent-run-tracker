@@ -1,6 +1,6 @@
 //! Direct Codex Desktop tools keep one ordinal entity for the entire attempt.
 //! Result revisions are immutable and may only strengthen its evidence.
-use crate::identity::{DesktopRecord, PublicAnchor, RecordKey, desktop_request_position};
+use crate::identity::{Claim, DesktopRecord, PublicAnchor, RecordKey, desktop_request_position};
 use crate::outcomes::{self, Fact};
 use crate::schema::{
     Completeness, EventEnvelope, EventPayload, MetricMode, MetricScope, ToolStatus,
@@ -176,6 +176,64 @@ enum Direct {
     Tracked(Attempt),
 }
 
+/// The scope comes from the native attempt and the digest comes from
+/// its locator. Either can occur first in a batch or in a Run file.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct GuardedCalls {
+    scopes: HashMap<PublicAnchor, PublicAnchor>,
+    digests: HashMap<PublicAnchor, PublicAnchor>,
+}
+
+impl GuardedCalls {
+    pub(crate) fn observe(&mut self, e: &EventEnvelope) -> Result<(), &'static str> {
+        let (index, attempt, value) = match outcomes::fact(e) {
+            Some(Fact::ToolAttempt {
+                scope,
+                call,
+                attempt,
+                request: None,
+            }) if *attempt == outcomes::native_attempt(call) => (&mut self.scopes, attempt, scope),
+            Some(Fact::CodexToolPosition {
+                attempt,
+                desktop_call: Some(call),
+                ..
+            }) => (&mut self.digests, attempt, call),
+            _ => return Ok(()),
+        };
+        if index
+            .insert(attempt.clone(), value.clone())
+            .is_some_and(|held| held != *value)
+        {
+            return Err("conflicting_desktop_tool");
+        }
+        Ok(())
+    }
+
+    fn scoped(&self) -> impl Iterator<Item = Option<(&PublicAnchor, &PublicAnchor)>> {
+        self.digests
+            .iter()
+            .map(|(attempt, call)| self.scopes.get(attempt).map(|scope| (scope, call)))
+    }
+
+    pub(crate) fn claims(&self) -> impl Iterator<Item = Claim> {
+        self.scoped()
+            .flatten()
+            .map(|(scope, call)| Claim::Record(format!("scoped-desktop-call:{scope}:{call}")))
+    }
+
+    fn check(&self) -> Result<(), &'static str> {
+        // Each identified attempt needs a scope. Within that scope the
+        // same digest must point back to just one attempt, even across logs.
+        let mut seen = HashSet::new();
+        for identity in self.scoped() {
+            if !seen.insert(identity.ok_or("conflicting_desktop_tool")?) {
+                return Err("conflicting_desktop_tool");
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Direct and guarded imports must not count the same native position.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Ledger {
@@ -183,12 +241,13 @@ pub(crate) struct Ledger {
     // Ownership also checks the Run for each scoped attempt. An older
     // locator and its later corroboration have different fact IDs.
     guarded: HashMap<String, PublicAnchor>,
-    guarded_calls: HashMap<PublicAnchor, PublicAnchor>,
+    guarded_calls: GuardedCalls,
     suffixes: HashSet<String>,
 }
 
 impl Ledger {
     pub(crate) fn observe(&mut self, e: &EventEnvelope) -> Result<(), &'static str> {
+        self.guarded_calls.observe(e)?;
         if let Some(key) = suffix_position(e) {
             self.suffixes.insert(key);
         }
@@ -197,7 +256,7 @@ impl Ledger {
             log,
             ordinal,
             attempt,
-            desktop_call,
+            ..
         }) = outcomes::fact(e)
         {
             // Use the exact same namespace as the catalog. A verified
@@ -207,14 +266,6 @@ impl Ledger {
                 .guarded
                 .insert(key, attempt.clone())
                 .is_some_and(|held| held != *attempt)
-            {
-                return Err("conflicting_desktop_tool");
-            }
-            if let Some(call) = desktop_call
-                && self
-                    .guarded_calls
-                    .insert(attempt.clone(), call.clone())
-                    .is_some_and(|held| held != *call)
             {
                 return Err("conflicting_desktop_tool");
             }
@@ -347,9 +398,9 @@ impl Ledger {
         {
             return Err("conflicting_desktop_tool");
         }
-        // Two guarded scopes need not be the same provider instance.
-        // Only a direct import lacks the evidence to distinguish them.
-        let mut calls: HashSet<_> = self.guarded_calls.values().collect();
+        self.guarded_calls.check()?;
+        // A direct import lacks the evidence to distinguish guarded scopes.
+        let mut calls: HashSet<_> = self.guarded_calls.digests.values().collect();
         for tool in self.direct.values() {
             let Direct::Tracked(attempt) = tool else {
                 continue;
@@ -382,7 +433,8 @@ pub(crate) fn check<'a>(
 
 /// Called under the Run lock. Replays reuse the original key and facts,
 /// even if the caller read a less informative snapshot before taking the lock.
-/// Returns true only for a selection made up entirely of known, identified tools.
+/// Returns true only for known tools. An unkeyed neighbor must be an exact
+/// replay of its original evidence and cannot acquire a result by position.
 pub(super) fn reconcile(
     existing: &[EventEnvelope],
     incoming: &mut [EventEnvelope],
@@ -404,17 +456,18 @@ pub(super) fn reconcile(
     }
     let mut replay = !incoming.is_empty();
     for e in incoming {
-        if call_key(e).is_none() {
-            replay = false;
-            continue;
-        }
         let EventPayload::ToolCallCompleted { tool_call_id, .. } = &e.payload else {
+            replay = false;
             continue;
         };
         let Some(&old) = latest.get(tool_call_id.as_str()) else {
             replay = false;
             continue;
         };
+        if call_key(e).is_none() {
+            replay &= old.same_record(e);
+            continue;
+        }
         if call_key(old).is_none() {
             replay = false;
             // Old records have no call digest. An unchanged historical row

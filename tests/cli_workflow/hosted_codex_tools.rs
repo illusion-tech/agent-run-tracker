@@ -3,6 +3,9 @@ use super::super::{T3, cx};
 use super::outcomes::{partial_end, submit, tool};
 use super::*;
 
+#[path = "hosted_codex_replay.rs"]
+mod replay;
+
 fn request(n: u64, id: &str) -> Value {
     let mut r: Value = serde_json::from_str(CODEX.lines().nth(1).unwrap()).unwrap();
     r["ordinal"] = json!(n);

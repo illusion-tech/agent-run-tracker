@@ -34,8 +34,8 @@ any other.
 Version 0.11.0 cannot validate T3 Code Desktop or read the new
 `execution_evidence` event. Upgrade readers and validators, then move the
 data repository pin before publishing either change. Rebuild the local
-projection for layout 47. Writers refresh the derived claim catalog at
-version 20. Released v3 events, their identities and v1 link
+projection for layout 48. Writers refresh the derived claim catalog at
+version 21. Released v3 events, their identities and v1 link
 bindings require no migration. A Run without an explicit root declaration
 keeps that field absent. Its models and file formats cannot establish the
 missing declaration.
@@ -131,7 +131,7 @@ revert evidence. Code Mode result decoding still requires 0.180.0.
 Existing observations retain their meaning. Re-preview the source
 before adding newly supported evidence. Require
 `guarded_import.native_tools = "scoped_attempts"` on the Codex source. The member projection stores verified thread and position
-references. Layout 47 stores admission claims for shared prefixes,
+references. Layout 48 stores admission claims for shared prefixes,
 direct and guarded tools, and planner evidence alongside per-task launch
 coverage. Rebuild even if you used an earlier development layout.
 Direct Desktop imports keep their ordinal keys. An existing ordinal
@@ -150,6 +150,10 @@ Reading an older locator preserves its original identity. Reimporting
 the verified T3 selection into the same Run can append a corroborating
 locator without creating another attempt. Rebuilding alone cannot
 match moved calls across sources if either side lacks a digest.
+One digest can describe only one native attempt within a provider
+instance, session and thread. This holds when a later locator supplies
+the first digest for an earlier attempt. Conflicting records must be
+reconciled with the original source before validation or rebuild.
 
 Version 5 takes an explicit T3 task interval, one ART Run per consecutive
 segment and authorized native files. A native restart splits a segment
@@ -263,12 +267,13 @@ The separate `codex exec --json` reader keeps its existing contract.
 Guarded Codex locators can now include the optional digest described above.
 
 Rust callers using `TelemetryDb::ingest_events` must supply the original
-call before or in the same batch as any update. Rebuild development
-caches from layouts 43 through 46 before importing updates. Layout 47
-retains the original direct evidence, T3 call and attempt owners,
-verified rollback positions and the cross-source digest of each
-identified native attempt. An orphan, a conflicting
-update or a second owner rejects the whole batch, including after
+call before or in the same batch as any update. A T3 locator with a
+Desktop digest also requires its native attempt in that batch or a
+previous one. Rebuild development caches from layouts 43 through 47
+before importing updates. Layout 48 retains the original direct
+evidence, T3 call and attempt owners, verified rollback positions
+and the scope and digest of each identified native attempt. An orphan,
+a conflicting update or a second owner rejects the whole batch, even after
 reopening the database. A tool without a native ID can be replayed
 only with the same Run and original evidence. Changing the importer
 alone is harmless.

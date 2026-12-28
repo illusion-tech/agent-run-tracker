@@ -636,18 +636,6 @@ impl Guard {
             kind: String,
         }
         #[derive(Deserialize)]
-        struct Meta {
-            id: String,
-            session_id: Option<String>,
-            parent_thread_id: Option<String>,
-            #[serde(default)]
-            missing_initial_baseline: bool,
-            history_base: Option<HistoryBase>,
-            forked_from_ordinal_exclusive: Option<u64>,
-            forked_from_id: Option<String>,
-            cli_version: Option<Value>,
-        }
-        #[derive(Deserialize)]
         struct Response {
             session_id: String,
             thread_id: String,
@@ -670,16 +658,16 @@ impl Guard {
             let position = if thread_id.is_some() {
                 // Even beyond the selected end, a rollback changes the
                 // meaning of positions in this previously observed history.
-                if line.missing_initial_baseline
-                    || line.kind == "thread_rolled_back"
-                    || (line.kind == "event_msg"
-                        && serde_json::from_str::<Message>(
-                            line.payload.ok_or(Reason::Native)?.get(),
-                        )
-                        .map_err(|_| Reason::Native)?
-                        .kind
-                            == "thread_rolled_back")
-                {
+                let message;
+                let kind = if line.kind == "event_msg" && !line.missing_initial_baseline {
+                    message =
+                        serde_json::from_str::<Message>(line.payload.ok_or(Reason::Native)?.get())
+                            .map_err(|_| Reason::Native)?;
+                    &message.kind
+                } else {
+                    &line.kind
+                };
+                if codex::breaks_history(kind, line.missing_initial_baseline) {
                     return Err(Reason::History);
                 }
                 line.ordinal.ok_or(Reason::Position)?
@@ -704,7 +692,7 @@ impl Guard {
             if let Some(thread) = thread_id {
                 match line.kind.as_str() {
                     "session_meta" => {
-                        let m: Meta =
+                        let m: codex::HistoryHeader =
                             serde_json::from_str(line.payload.ok_or(Reason::Native)?.get())
                                 .map_err(|_| Reason::Native)?;
                         if meta || m.id != *thread {
@@ -718,16 +706,8 @@ impl Guard {
                         {
                             return Err(Reason::Delegation);
                         }
-                        if m.missing_initial_baseline
+                        if !m.valid_at(position)
                             || m.history_base.as_ref() != branch.map(|b| &b.base)
-                            || branch.is_some_and(|b| {
-                                position != b.base.end_ordinal_exclusive
-                                    || !m.cli_version.as_ref().and_then(Value::as_str).is_some_and(
-                                        |v| observations::CODEX_HISTORY_VERSIONS.contains(&v),
-                                    )
-                            })
-                            || m.forked_from_ordinal_exclusive.is_some()
-                            || m.forked_from_id.is_some()
                         {
                             return Err(Reason::History);
                         }
