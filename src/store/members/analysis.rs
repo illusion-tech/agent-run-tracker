@@ -414,7 +414,7 @@ fn identities(run: &Run, owner: &str, key: &str) -> BTreeSet<String> {
         {
             names.insert(format!("native:{}:{anchor}", host.instance));
         }
-    } else if host.agent_ref == "root" || host.delegation.is_some() {
+    } else if host.agent_ref == "root" || host.delegation.is_some() || run.seeds[key].delegated {
         names.insert(format!(
             "host:{}:{}:{}",
             host.instance, host.host_thread, host.session
@@ -466,12 +466,17 @@ impl Analysis {
                 let owner = owner.map_err(super::sql)?;
                 let run = db.member_scope(&owner)?;
                 for (key, seed) in &run.seeds {
-                    if (phase(&run, &owner, key) == Some(Phase::Repair)
-                        || links[task].repair_runs.contains(&owner)
-                        || links[task]
+                    // A verified request link proves participation even
+                    // while its amount is still in the shared pool.
+                    let linked = !seed.tool
+                        && links[task]
                             .repair_requests
-                            .contains(&links::request_ref(&owner, &format!("{owner}:{key}"))))
-                        && run.assigned(&owner, key, task)
+                            .contains(&links::request_ref(&owner, &format!("{owner}:{key}")))
+                        && run.cursors(&owner, key)[0].value.tasks().contains(task);
+                    if linked
+                        || ((phase(&run, &owner, key) == Some(Phase::Repair)
+                            || links[task].repair_runs.contains(&owner))
+                            && run.assigned(&owner, key, task))
                     {
                         let at = times.of(&owner, key, seed.tool)?;
                         for subject in identities(&run, &owner, key) {

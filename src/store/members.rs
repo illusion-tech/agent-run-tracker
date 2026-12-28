@@ -427,7 +427,13 @@ impl TelemetryDb {
                 let [tasks, _, _] = run.cursors(&id, record);
                 if let Value::Tasks { tasks, .. } = tasks.value {
                     unresolved |= tasks.is_empty();
-                    for task in tasks.into_iter().filter(|t| selected.contains(t)) {
+                    // An unresolved correction also concerns the last
+                    // recipients, which need never have linked this Run.
+                    for task in tasks
+                        .into_iter()
+                        .chain(seed.withdrawn_from.iter().cloned())
+                        .filter(|t| selected.contains(t))
+                    {
                         relevant = true;
                         current_tasks.insert(task);
                     }
@@ -509,6 +515,9 @@ impl TelemetryDb {
                 let Value::Phase { phase: stage } = &phase.value else {
                     unreachable!()
                 };
+                let unassigned_here = recipients.is_empty()
+                    && (!run.linked.is_disjoint(&selected)
+                        || seed.withdrawn_from.iter().any(|t| selected.contains(t)));
                 let intersects = recipients.iter().any(|t| selected.contains(t));
                 let pending = recipients.len() > 1 && !explicit;
                 let subset = recipients.iter().all(|t| selected.contains(t));
@@ -525,7 +534,7 @@ impl TelemetryDb {
                 }
                 if !seed.tool {
                     same_scope &= !relevant || included;
-                    missing |= relevant && (recipients.is_empty() || (intersects && !included));
+                    missing |= relevant && (unassigned_here || (intersects && !included));
                     if included {
                         observed.observe_record(record_id);
                     }
@@ -533,7 +542,7 @@ impl TelemetryDb {
                 if pending && intersects {
                     pooled.add(item);
                     out.gaps.unallocated_members += 1;
-                } else if recipients.is_empty() {
+                } else if unassigned_here {
                     unassigned.add(item);
                     out.gaps.unallocated_members += 1;
                 }
@@ -579,8 +588,7 @@ impl TelemetryDb {
                         .or_default()
                         .add(item);
                 }
-                if details
-                    && (intersects || recipients.is_empty() || !run.linked.is_disjoint(&selected))
+                if details && (intersects || unassigned_here || !run.linked.is_disjoint(&selected))
                 {
                     let mut single = Sum::default();
                     single.add(item);
