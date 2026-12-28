@@ -44,7 +44,7 @@ passed separately in release mode. Formatting, Clippy and Rustdoc with
 warnings denied, the release note tests and generation of the Unreleased
 section passed.
 The follow-up review increased the hosted suite to 125 cases. All passed
-in release mode, along with both timing checks. The [draft PR](https://github.com/illusion-tech/agent-run-tracker/pull/189)
+in release mode, along with both timing checks. The [PR](https://github.com/illusion-tech/agent-run-tracker/pull/189)
 records the complete workspace result for its revision. These checks
 do not publish a release or any telemetry.
 
@@ -199,7 +199,12 @@ direct Claude overlap, stale selections and the privacy of the ledger
 are checked after rebuilding the projection. A whole-task preview checks
 all targets together before writes. Conflicting Desktop summary and
 reconnect owners are rejected in either incremental order and on
-offline rebuild. Interrupted writes recover per Run. Member
+offline rebuild. `offline_revert_suffix` also rejects an unbound ordinal
+that could duplicate a hosted response. `timelines_preflight_all` checks a
+changed amount, a newly disclosed output and a matching short prefix.
+The first two leave every target untouched. `filling_a_same_session_gap`
+replays three Codex turns on their original two targets after backfill.
+Interrupted writes recover per Run. Member
 and comparison reports preserve missing usage. An interleaved task can
 explain a measured ordinal between batches without transferring tokens.
 The Claude tests distinguish terminal messages from a pending tail and
@@ -233,7 +238,10 @@ a lower bound without proving complete coverage.
   `respects_message_intervals` tests check that tool and explicit
   selections count only the witnessed request. Inserting a user input
   between it and a mapped message blocks preview and write and leaves
-  all Run files byte-identical.
+  all Run files byte-identical. `late_response_id_on_an_unselected_step`
+  keeps 600 tokens from becoming 1,200 in either order.
+  `a_full_transcript_rechecks` rejects a newly visible intervening user
+  input across tool, explicit and ACP selections.
 - **Coverage.** The [T3 Run view](https://github.com/pingdotgg/t3code/blob/v0.1.18/packages/contracts/src/orchestratorMcp.ts#L629-L672)
   lists at most 50 recent Runs. Older activity pages cannot recover all
   missing Run metadata. Neither model/day totals nor context occupancy
@@ -271,7 +279,7 @@ loads the [evidence tests](../tests/cli_workflow/hosted_evidence.rs) and the
 | A06 | `a06_` | Pending, confirmed, conflicting and command-exit evidence update the same attempt. |
 | A07 | `a07_bound_preview`, `concurrent_replays` | A replacement or a competing owner invalidates a write. A compatible tail and an identical replay are safe. |
 | A08 | `a08_` | The endpoint includes all previous turns. 400 + 300 followed by 1,000 yields 700 and 300. |
-| A09 | `a09_` | An unproven initial reading contributes no lower bound. Discontinuities cannot authorize subtraction. |
+| A09 | `a09_` | A first 700 without proof adds zero to the lower bound, including ordinary CLI imports with a declared runtime. Verified fresh and continuous resume evidence yield 700 and 300 respectively. |
 | A10 | `a10_` | Registering a delegate before or after collection preserves the charge and the v1 binding. |
 | A11 | `a11_` | The compaction fixture reconciles 28,336, 29,092 and 32,217. Replays and covered compactions do not add 756 twice. |
 | A12 | `a12_late_response` | A late terminal moves effort between outcome groups without changing the number of requests or their sum. |
@@ -338,8 +346,14 @@ earlier snapshot independently.
   a tie and a verdict citing a record after the repair count as
   self-checks. A repair record without a native time leaves the earlier
   verdict unknown. `withdrawing_a_repair_label` checks the same ordering
-  after label withdrawal and a cold rebuild. Withdrawing a reviewer or
-  contributor label cannot produce an independent pass. These tests
+  after label withdrawal and a cold rebuild. `a_repair_link_precludes`
+  verifies a 300-token repair and a 400-token recheck on a shared Run.
+  `a_delegated_planner_still` preserves the repairer's identity through
+  partial registration and withdrawal. `native_tool_times_bound` covers
+  the inclusive entry and exclusive cutoff. `moving_the_last_output_member`
+  checks the detached receipt and the remaining 400 tokens across reports.
+  Withdrawing a reviewer or contributor label cannot produce an
+  independent pass. These tests
   exercise recorded handoffs. They leave the active worktree pointer
   unchanged during a handoff.
 

@@ -310,7 +310,10 @@ Follow these rules when you work with a Run:
   `--run`, the month defaults to the current UTC month.
 - Codex CLI imports need `--execution-id`: one stable value per `exec` or
   `exec resume` output, reused whenever that output is replayed. Keep native
-  session IDs private; ART publishes only digests.
+  session IDs private. ART publishes only digests. A replay ID and
+  `--counter-start` cannot prove zero initial usage. Check
+  [verified process metering](#verified-codex-process-metering) before
+  importing a first turn that needs launch evidence.
 - For a normal end, run `art run end` in the original worktree without `--run`
   and verify that the pointer clears. With `--run`, name the original
   destination and month; this explicit end leaves the pointer in place.
@@ -1513,8 +1516,11 @@ The T3 thread and launch identifiers are independent of ART Run IDs.
   also breaks continuity. For example, if only turns 1 and 3 are known,
   give them separate targets even when both use the same Codex session.
   If turn 2 later proves to be Claude Code, replay with three targets
-  in order, keeping the original targets for turns 1 and 3. A previously
-  measured turn keeps its evidence if its file becomes unavailable.
+  in order, keeping the original targets for turns 1 and 3. If turn 2
+  instead continues that same Codex session, supply the original two
+  targets. The first receives turn 2 and the second retains turn 3.
+  A previously measured turn keeps its evidence if its file becomes
+  unavailable.
 - **Files.** Reference repeatable `--file` arguments by zero-based
   `fileIndex`. A file may serve several turns. No path is read from the
   projection. Omit the index when the source or link is unavailable.
@@ -1548,7 +1554,9 @@ The T3 thread and launch identifiers are independent of ART Run IDs.
   to the same user input as the selection on all three paths. It cannot
   select an extra request. A missing message mapping leaves a verified
   tool or explicit step usable. An ACP turn number alone cannot identify
-  a planner step.
+  a planner step. ART rechecks steps already measured for this launch
+  when they appear in a fuller transcript. A duplicate response ID on
+  an unselected step can invalidate the selection.
 
 Review `turns` with the ART Run, ordinal, runtime, measured request
 count and observed token fields. Missing launch metadata leaves the
@@ -1560,9 +1568,12 @@ prevent exact accounting. `partial` includes running prefixes and matched
 Claude or Antigravity requests. `missing` has no selected requests.
 Inspect the individual files and re-run the same command with the same
 projection and `--expect-selection "$selection"` to write. The CLI
-checks all targets and existing cross-Run delegations before writing
-and rechecks each segment under its write
-lock. Each ART Run file commits separately. If interrupted, re-preview
+checks all targets and existing cross-Run delegations before writing.
+Two snapshots of the same Codex thread must agree on shared records.
+A matching shorter prefix is valid. A changed amount or a newly filled
+field on an earlier response requires reconciling the source snapshots
+before writing. ART rechecks each segment under its write lock.
+Each ART Run file commits separately. If interrupted, re-preview
 the full interval and replay it. Stored requests remain deduplicated.
 
 Use `report task` to see the task's observed lower bounds, `report runs
@@ -2256,8 +2267,10 @@ cannot prove adoption or independent approval. Positive independence
 evidence requires a distinct reviewer working in review or verification.
 A contributor to the output cannot provide that independent check. Nor
 can a reviewer who had begun a repair on the same item when the verdict
-was reached. That verdict counts as a self-check. Withdrawing a label
-leaves the verified native child identity intact. Unknown reviewer or
+was reached. That verdict counts as a self-check. A valid request-level
+repair link identifies the participant even on a shared Run. Changing
+or withdrawing a label preserves a verified native child, T3 delegate
+or T3 root identity for this check. Unknown reviewer or
 contributor labels cannot establish independence. A verdict reached
 before the reviewer's first repair record stays independent. Set
 `occurred_at_ms` to the time the verdict was reached, read on the clock
@@ -3236,7 +3249,10 @@ repository, imports the manifest, resolves its references or contacts GitHub,
 and it needs no integration with an acceptance system.
 
 Freeze all source files at the declared cutoff, including PR records and
-counter context. ART checks the available timestamps. It relies on you for the
+counter context. ART checks the available timestamps, including both
+ends of native tool results. A start before entry can put the Run
+outside the cohort. A start or end at or after the exclusive cutoff
+invalidates the snapshot. ART relies on you for the
 identity of the snapshot, undated facts, completeness and the independence of
 the review. A label cannot prove that a changing checkout matches a historical
 snapshot.

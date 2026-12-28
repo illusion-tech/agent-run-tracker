@@ -190,6 +190,13 @@ them blocks preview and write, in either order. An anchor by itself
 adds no usage. A missing mapping leaves a unique tool match or verified
 explicit step usable. ACP still needs its full message window.
 
+On a later import, ART rechecks previously measured steps of the same
+launch that appear in the supplied transcript. A newly visible input
+between those steps and the selected steps blocks the import. A response
+ID repeated on another step also blocks selection of either step, even
+when the second step is outside the requested range. These checks add
+no usage for unselected steps.
+
 A T3 match by ACP binds the blinded planner response to its session and
 step. Each selected launch requires a distinct send. Check every matching
 native tool against the selected response interval. A contradictory tool

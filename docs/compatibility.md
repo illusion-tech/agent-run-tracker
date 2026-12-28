@@ -34,7 +34,7 @@ any other.
 Version 0.11.0 cannot validate T3 Code Desktop or read the new
 `execution_evidence` event. Upgrade readers and validators, then move the
 data repository pin before publishing either change. Rebuild the local
-projection for layout 40. Writers refresh the derived claim catalog at
+projection for layout 41. Writers refresh the derived claim catalog at
 version 16. Released v3 events, their identities and v1 link
 bindings require no migration. A Run without an explicit root declaration
 keeps that field absent. Its models and file formats cannot establish the
@@ -62,10 +62,16 @@ missing delegated endpoints. For files with corrections use the
 The new v3 `work_result` and `gemini_response` facts require updated
 readers even for ended Runs. They do not replace native measurements.
 The member phase `repair` leaves the role on the original Run intact.
-Reports can now count a later verification by the same native child
-as a self-check even when the earlier repair label was withdrawn.
-This can remove an independent pass without changing the verdict or
-rewriting any member records.
+A later verification by the same native child, T3 delegate or T3 root
+can become a self-check even after a partial registration or label
+withdrawal. Active repair links to specific requests on a shared Run
+still establish participation. This can remove an independent pass
+without changing the verdict or allocating shared costs.
+If the last contributor moves to another task, summary and detailed
+views of the original task still count its detached evidence.
+Comparisons include native tool result start and end times. A Run can
+move to the entry boundary and a result at or past the exclusive cutoff
+invalidates the snapshot.
 Keep legacy `observed`, `plan_deviation` and Run totals for reproducibility.
 Use the member analysis and its coverage when comparing hosted work.
 A provider gap can reduce pricing coverage even when an old model label
@@ -139,7 +145,10 @@ New versions 4 and 5 both write `t3_run` observations. Readers of earlier
 drafts must upgrade first. Released event files require no migration.
 Older imported turns cannot reveal an omitted stage from their IDs
 alone. Re-preview the authorized sources and append evidence to the
-same targets. When the resulting interval has a hole, an earlier exact
+same targets. Keep the two original targets if a gap between them
+closes within one native session. The preview now checks overlapping
+Codex snapshots across targets before any append. When the resulting
+interval has a hole, an earlier exact
 task total can become an observed lower bound. Member and comparison
 views propagate the same usage gaps. Rebuilding can clear a gap between
 two imports if a measured launch on another task explains it. An
@@ -155,12 +164,32 @@ An Antigravity `planner_binding` ties a blinded response and, where
 available, its ACP send to the native step. The binding supplies no
 provider model. A separate `planner_origin` carries opaque references to
 the native user-input interval and tool calls when available. T3 checks
-message steps against these intervals during import. A rebuild cannot
+message steps against these intervals during import. A fuller transcript
+can disqualify a previous association by exposing a repeated response ID
+or a user input separating two steps of the same launch. A rebuild cannot
 recover omitted message steps or recheck the original selection.
 To check an existing import, preview the authorized inputs again.
 If a trial import merged disconnected
 segments or lacks the original identities, reimport authorized sources
 in a fresh trial root with a separate Run for each segment.
+
+Validation and rebuild reject mixed hosted and unbound Desktop usage
+on a single native thread with `ambiguous_usage_overlap`. A direct
+ordinal does not distinguish an original response from its copy on a
+reverted branch. This also applies to ordinary Desktop records written
+by 0.11.0. Keep the source copies separate if they cannot be reconciled.
+
+Ordinary Codex CLI snapshots, including records from 0.11.0 and earlier,
+retain their raw readings. A missing resume marker or an explicit
+`missing_initial_baseline: false` cannot establish a fresh process.
+After rebuilding, an unproven first reading of 525 input and 175 output
+contributes zero to both lower bounds. The total remains unknown.
+The same rule applies to a cumulative cost when present. A separate
+measured child cost can still establish a lower bound for the tree.
+`report doctor` lists the affected Run under `completeness_gaps` with
+`missing_initial_baseline`. An earlier compatible reading can restore
+provable growth. The v1 link digest still uses the original projection
+so existing links remain verifiable even when subtotals decrease.
 
 New ordinary CLI readings may carry `counter_stream.desktop_thread`.
 This public alias reserves the same thread on the direct Desktop path.
@@ -220,8 +249,8 @@ describes how a later sync retains or corrects a chain.
 
 **Reports can refine coverage** without changing a stored reading. For example,
 [Codex CLI counters](sources/codex_cli_jsonl.md#context-compaction) keep their
-observed increments and v1 link bindings, while the totals of their Runs now
-reflect that a remote compaction may be missing. A rebuild uses only the published
+proven increments and v1 link bindings. Their Run totals reflect both
+uncertain origins and possible missing remote compactions. A rebuild uses only the published
 records, so it cannot recover a compaction marker or an unrecorded growth that only
 the original Desktop rollout shows. New imports store such a gap with the Desktop
 usage, as `missing_compaction_response`. Older readers can overlook it: use a

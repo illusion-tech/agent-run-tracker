@@ -93,7 +93,22 @@ a `CounterStreamKey` of `(source, source_anchor, counter_start_time)`.
 [Counter attribution](../architecture.md#63-counter-identity-and-attribution)
 derives the usage of a Run from these readings.
 
+A plain import preserves the reading even when its origin is unknown.
+`thread.started` also appears on resume. Its thread ID, an execution ID,
+a runtime declaration and an absent or false resume marker supply no
+proof of a zero start. ART reports `missing_initial_baseline` for the
+uncertain first growth of each field, including on older ledgers.
+
+For example, a first reading of 525 input and 175 output adds zero
+to the lower bound. If an earlier reading of 300 input and 100 output
+establishes the preceding value in that stream, the later reading
+contributes 225 input and 75 output. The earlier prefix remains
+unresolved. An observed zero can establish subsequent growth. Choose
+[verified metering](#verified-processes) before import when launch
+evidence can establish the full first turn or same-process increments.
+
 - `counter_start_time` is the value of `--counter-start`, `0` by default.
+  It identifies the stream and supplies no token baseline.
 - The upstream thread owns the counter. The Run and the ART session only
   attribute it, so one counter can span Runs and worktrees.
 - A thread keeps one counter when the model or the effort changes, so the key
@@ -109,8 +124,8 @@ derives the usage of a Run from these readings.
 
 The latency of the record runs from `turn.started` to `turn.completed`. An
 `effort` in the event is both the configured and the requested effort. A record
-without a timestamp has the gap `missing_timestamp`, and a record that upstream
-marks as resumed has `missing_initial_baseline`.
+without a timestamp has the gap `missing_timestamp`. An explicit upstream
+`missing_initial_baseline` marker remains on the raw record.
 
 ### Context compaction
 

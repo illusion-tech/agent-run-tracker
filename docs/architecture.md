@@ -359,9 +359,10 @@ because stdout cannot prove compaction coverage (section 3.6).
   exactly 3 output tokens and, with 6 input tokens, 9 in total. If the first
   output is 2, the output may be 2 or 3 overall: the lower bound is 2, and the
   exact output and total stay unknown. Missing or tied times and exchanged
-  execution IDs change none of these results. A CLI test gives the same result
-  with and without six unmetered items between the readings, and both version 1
-  bindings stay valid.
+  execution IDs change none of these results. The control stream has
+  explicit baseline evidence. Ordinary Codex CLI readings of 1 and 3
+  without that proof establish only 2 output tokens of growth, with
+  or without six intervening unmetered items. Both v1 bindings stay valid.
 
 **Claude Code.** Each generated request is a `RequestCompleted` delta. The
 [transcript](sources/claude_code_transcript.md) identifies a message by
@@ -606,7 +607,7 @@ Reports estimate the cost of requests that state none from the public
 The computation runs when a report is queried and changes no stored data:
 
 - Published Run files are never rewritten.
-- The projection (`CACHE_SCHEMA_VERSION = 32`) stores only the facts of the
+- The projection (`CACHE_SCHEMA_VERSION = 41`) stores only the facts of the
   records, such as `cost_basis`, `started_at_ms`, `ended_at_ms` and
   `recorded_at_ms`.
 - Version 1 link bindings (`TelemetryDb::binding_measurements`) never read the
@@ -1167,11 +1168,14 @@ separate decisions. Keep opposing decisions visible. Require an explicit
 independence attestation and a distinct known review or verification
 agent. An agent that contributed to the output counts as a self-check.
 Inspect repairs on the same item across all storing Runs, including
-delegated work and bound repair links. A shared repair still identifies
-the contributor when the amount cannot be assigned. Compare both the
-current agent and a verified native identity scoped to its provider
-instance. A label correction or withdrawal leaves the native identity
-intact. It can still prove a self-check. Independence requires known
+delegated work and bound repair links. Track participation in whole-Run
+and request-level repairs separately from amount allocation. An active,
+unchanged selection on a shared Run still identifies the repairer.
+Compare current labels as well as verified identities. For a native
+Codex child use its provider instance and child thread. For a T3 root
+or delegate use the instance, host thread and native session. Unassigned
+records supply no such identity. A partial registration or withdrawal
+preserves this evidence of a self-check. Independence requires known
 labels for the reviewer and all contributors to the output.
 A verdict reached once its reviewer had begun such a repair counts as
 a self-check. An earlier verdict keeps its standing.
@@ -1187,6 +1191,9 @@ that belongs to the repair. A repair record without a native time leaves
 an otherwise earlier verdict unordered. Count that verdict neither as a
 self-check nor as independent. Registration time and arrival order never
 decide. Historical cohorts retain their frozen acceptance evidence.
+Keep the receipt with its original task even if all contributors move
+away. Count it as detached in summary and detailed reports without
+moving its former members' usage back to that task.
 
 Project the same selected members by agent, phase, runtime, declared
 entry surface, verified entry surface and reported model. A missing value
@@ -1566,8 +1573,19 @@ A cumulative snapshot carries a `CounterStreamKey` without a producer:
 - `counter_start_time` is the upstream start of the counter when the source
   reports one. Otherwise it is `"0"`, and the anchor alone separates streams.
 
-An adapter writes `missing_initial_baseline` only when the upstream log states
-that a resumed counter lost its earlier readings.
+The CLI adapter preserves an upstream `missing_initial_baseline` marker.
+Projection also detects an unproven origin on ordinary Codex CLI readings,
+including legacy snapshots. Both fresh and resumed processes emit
+`thread.started`. No ordinary CLI reading attests to a zero origin.
+The first observed value bounds the first growth. Later values can
+establish differences within the same counter. A verified process meter
+applies its own launch and resume evidence.
+
+For v1 whole-Run link validation only, reconstruct the original shares
+with the former origin rule and the five projected token fields. Keep
+the recorded uncached input field as it stood. Report subtotals use the
+current lower bounds. This preserves the digest even when the subtotal
+falls after a rebuild.
 
 #### Attribution Model
 
