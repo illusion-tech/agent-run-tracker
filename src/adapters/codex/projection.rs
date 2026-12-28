@@ -446,6 +446,46 @@ impl Diagnostics {
         Ok(())
     }
 
+    /// Bind the response history up to this hosted turn. Later imports may
+    /// select a shorter prefix without access to this snapshot. Keep only
+    /// opaque comparisons, never native IDs or additional usage records.
+    pub fn hosted_prefix(
+        &self,
+        last: u64,
+        selected: &[EventEnvelope],
+    ) -> Vec<(PublicAnchor, PublicAnchor)> {
+        if self.reverted {
+            return Vec::new();
+        }
+        let originals: BTreeMap<_, _> = selected
+            .iter()
+            .filter_map(|e| Some((desktop_request_identity(e)?.0, e)))
+            .collect();
+        self.desktop_requests
+            .range(..=last)
+            .filter_map(|(&ordinal, event)| {
+                let record = originals.get(&ordinal).copied().unwrap_or(event);
+                let EventPayload::RequestCompleted { usage, .. } = &record.payload else {
+                    return None;
+                };
+                let key = PublicAnchor::derive(
+                    "art-codex-position-v1",
+                    &format!("{}:{ordinal}", self.source_anchor.as_deref()?),
+                );
+                let digest = PublicAnchor::derive(
+                    "art-codex-prefix-v1",
+                    &serde_json::to_string(&(
+                        &key,
+                        self.hosted_responses.get(&ordinal),
+                        crate::usage::fields(usage),
+                    ))
+                    .expect("response fields"),
+                );
+                Some((key, digest))
+            })
+            .collect()
+    }
+
     /// Check whether the new admission would overlap another Run's recorded usage.
     ///
     /// # Errors
@@ -497,6 +537,17 @@ impl Diagnostics {
                     .all(|e| held.iter().any(|m| m.record_id == e.ingest_event_id))
             {
                 return Ok(());
+            }
+            for m in held {
+                if let Ok(RecordKey::CodexDesktop {
+                    record: DesktopRecord::Position(n),
+                    ..
+                }) = RecordKey::decode(&m.record_id)
+                    && n <= source_last
+                    && self.hosted_responses.get(&n) != m.response.as_ref()
+                {
+                    return Err(format!("Codex Desktop 响应身份不一致 ({OVERLAP})"));
+                }
             }
         }
         let request_anchors = check_published_responses(source, events, |id, event| {

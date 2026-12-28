@@ -90,9 +90,13 @@ pub(super) fn snapshot(w: &Workspace, runs: &[String]) -> Vec<String> {
 }
 
 pub(super) fn fixture(label: &str) -> (Workspace, Vec<String>, Value) {
+    fixture_with_last(label, CX)
+}
+
+fn fixture_with_last(label: &str, last: &str) -> (Workspace, Vec<String>, Value) {
     let (w, first) = started(label);
     let mut runs = vec![first];
-    for runtime in [CC, AG, CX] {
+    for runtime in [CC, AG, last] {
         success(w.run(&w.tree, &["end", "--status", "succeeded"]));
         let row = success(w.run(
             &w.tree,
@@ -840,6 +844,10 @@ fn offline_overlap(case: DesktopCase, conflict: &str) {
     ));
     success(command(&w, &["validate"]));
     fs::write(&direct_file, native).unwrap();
+    reject_offline_pair(&w, key, &runs[3], conflict);
+}
+
+fn reject_offline_pair(w: &Workspace, left: &str, right: &str, conflict: &str) {
     // The incremental projection must make the same decision on a later
     // batch and roll the whole batch back, independent of owner order.
     let read_events = |id: &str| {
@@ -849,8 +857,8 @@ fn offline_overlap(case: DesktopCase, conflict: &str) {
             .map(|s| serde_json::from_str::<agent_run_tracker::schema::EventEnvelope>(s).unwrap())
             .collect::<Vec<_>>()
     };
-    let a = read_events(key);
-    let b = read_events(&runs[3]);
+    let a = read_events(left);
+    let b = read_events(right);
     for (first, second) in [(&a, &b), (&b, &a)] {
         let mut db = agent_run_tracker::store::TelemetryDb::open_in_memory().unwrap();
         assert!(db.ingest_events(first).unwrap() > 0);
@@ -858,8 +866,8 @@ fn offline_overlap(case: DesktopCase, conflict: &str) {
         assert_eq!(db.ingest_events(first).unwrap(), 0);
         assert_eq!(db.global_summary().unwrap().total_runs, 1);
     }
-    reject_other(command(&w, &["validate"]), conflict);
-    let rebuilt = command(&w, &["sync", "rebuild"]);
+    reject_other(command(w, &["validate"]), conflict);
+    let rebuilt = command(w, &["sync", "rebuild"]);
     assert!(!rebuilt.status.success());
     assert!(
         String::from_utf8_lossy(&rebuilt.stderr).contains(conflict),
@@ -1003,6 +1011,20 @@ fn overlapping_host_windows_keep_early_turns_when_they_roll_out_of_view() {
     let report = success(command(&w, &["report", "task", &work_item("one")]));
     assert_eq!(report["request_coverage"]["observed_request_count"], 60);
     assert_eq!(report["total_tokens"], 24000);
+    // Growing prefixes are checked in full without storing the same
+    // evidence once per later turn or once per overlapping window.
+    let receipts = snapshot(&w, &targets);
+    let positions: usize = receipts[0]
+        .lines()
+        .map(|line| {
+            let e: agent_run_tracker::schema::EventEnvelope = serde_json::from_str(line).unwrap();
+            match agent_run_tracker::outcomes::fact(&e) {
+                Some(agent_run_tracker::outcomes::Fact::CodexTurn { prefix, .. }) => prefix.len(),
+                _ => 0,
+            }
+        })
+        .sum();
+    assert_eq!(positions, 60);
 }
 
 #[test]

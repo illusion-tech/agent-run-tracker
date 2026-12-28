@@ -234,21 +234,59 @@ fn usable(id: &str) -> bool {
     !id.is_empty() && id.len() <= 512 && id.trim() == id && !id.chars().any(char::is_control)
 }
 
+// File-local deduplication of evidence in growing snapshots. Assign a
+// complete witness (including its value) to its first launch. Replaying
+// that launch keeps its receipt stable. A contradiction always survives
+// to the cross-file check, even if its position is already known.
+#[derive(Default)]
+struct Witnesses {
+    codex: HashMap<(PublicAnchor, PublicAnchor), PublicAnchor>,
+    planner: HashMap<observations::planner::Witness, PublicAnchor>,
+}
+
+impl Witnesses {
+    fn observe(&mut self, event: &EventEnvelope) {
+        use agent_run_tracker::outcomes::{Fact, fact};
+        match fact(event) {
+            Some(Fact::CodexTurn {
+                host_run, prefix, ..
+            }) => {
+                for pair in prefix {
+                    self.codex
+                        .entry(pair.clone())
+                        .or_insert_with(|| host_run.clone());
+                }
+            }
+            Some(Fact::T3Run(r)) => {
+                for row in &r.planner {
+                    self.planner
+                        .entry(row.clone())
+                        .or_insert_with(|| r.host_run.clone());
+                }
+            }
+            _ => (),
+        }
+    }
+
+    fn retain<T: Clone + Eq + std::hash::Hash>(
+        seen: &mut HashMap<T, PublicAnchor>,
+        host: &PublicAnchor,
+        mut rows: Vec<T>,
+    ) -> Vec<T> {
+        rows.retain(|item| seen.entry(item.clone()).or_insert_with(|| host.clone()) == host);
+        rows
+    }
+}
+
 pub(super) struct Guard {
     launch: Launch,
     activity: Option<turn::Activity>,
     proof_digest: String,
     pub snapshot: String,
     planners: BTreeMap<u64, planner::Planner>,
-    origins: BTreeMap<u64, PlannerOrigin>,
+    origins: BTreeMap<u64, observations::planner::Witness>,
     planner_digest: Option<String>,
     acp_send: Option<PublicAnchor>,
-}
-
-#[derive(Default)]
-struct PlannerOrigin {
-    interval: Option<PublicAnchor>,
-    tools: Vec<PublicAnchor>,
 }
 
 // Read only the native identity fields before the guarded adapter
@@ -257,7 +295,7 @@ fn planner_origins(
     raw: &str,
     launch: &Launch,
     timeline_steps: Option<&HashSet<u64>>,
-) -> Result<BTreeMap<u64, PlannerOrigin>, Reason> {
+) -> Result<BTreeMap<u64, observations::planner::Witness>, Reason> {
     #[derive(Deserialize)]
     struct Call {
         #[serde(alias = "call_id")]
@@ -278,6 +316,9 @@ fn planner_origins(
                 .expect("three strings"),
         )
     };
+    let session = PublicAnchor::derive(ANTIGRAVITY, &launch.session_id);
+    let instance = observations::instance(&launch.runtime_id, &launch.instance_id);
+    let mut input = None;
     let mut interval = None;
     let mut witnessed = None;
     let mut responses = HashMap::new();
@@ -289,6 +330,7 @@ fn planner_origins(
     {
         let step: Step = serde_json::from_str(line).map_err(|_| Reason::Native)?;
         if step.kind == "USER_INPUT" {
+            input = Some(step.step_index);
             interval = Some(scoped("art-ag-interval-v1", &step.step_index.to_string()));
         } else if step.kind == "PLANNER_RESPONSE" {
             let selected = (launch.from..=launch.to).contains(&step.step_index);
@@ -303,15 +345,15 @@ fn planner_origins(
                 return Err(Reason::Rule("invalid_t3_timeline"));
             }
             let relevant = selected || same_launch;
-            if let Some(id) = step.response_id
-                && !id.is_empty()
+            let response = step.response_id.filter(|s| !s.is_empty());
+            if let Some(id) = response.as_ref()
                 && responses
-                    .insert(id, relevant)
+                    .insert(id.clone(), relevant)
                     .is_some_and(|prior| prior || relevant)
             {
                 return Err(Reason::Rule("conflicting_response_binding"));
             }
-            if !selected {
+            if !selected && timeline_steps.is_none() {
                 continue;
             }
             let mut tools: Vec<_> = step
@@ -324,14 +366,21 @@ fn planner_origins(
                 .collect();
             tools.sort_unstable();
             tools.dedup();
-            if interval.is_some() || !tools.is_empty() {
-                origins.insert(
-                    step.step_index,
-                    PlannerOrigin {
-                        interval: interval.clone(),
-                        tools,
-                    },
-                );
+            let key = RecordKey::Antigravity {
+                anchor: session.clone(),
+                step: step.step_index,
+                part: agent_run_tracker::identity::AntigravityPart::Request,
+            };
+            let row = observations::planner::Witness {
+                subject: observations::subject(&instance, &session, &key.encode()),
+                input,
+                interval: interval.clone(),
+                response: response
+                    .map(|id| observations::planner::response(&launch.instance_id, &id)),
+                tools,
+            };
+            if origins.insert(step.step_index, row).is_some() {
+                return Err(Reason::Rule("conflicting_response_binding"));
             }
         }
     }
@@ -903,7 +952,14 @@ impl Guard {
         diagnostics: Option<&codex::Diagnostics>,
         cli: &GlobalOpts,
     ) -> Result<Batch, CliError> {
-        let (batch, checker) = self.collect(target, held, log, records, diagnostics, cli)?;
+        let (batch, checker) = self.collect(
+            target,
+            held,
+            log,
+            (records, diagnostics),
+            &mut Witnesses::default(),
+            cli,
+        )?;
         check_run(checker).map_err(|r| r.error(cli))?;
         Ok(batch)
     }
@@ -914,10 +970,11 @@ impl Guard {
         target: &RunTarget,
         held: &str,
         log: &SourceLog<'_>,
-        records: &mut Vec<EventEnvelope>,
-        diagnostics: Option<&codex::Diagnostics>,
+        native: (&mut Vec<EventEnvelope>, Option<&codex::Diagnostics>),
+        witnesses: &mut Witnesses,
         cli: &GlobalOpts,
     ) -> Result<(Batch, RunChecker), CliError> {
+        let (records, diagnostics) = native;
         let l = &self.launch;
         if diagnostics.is_some_and(|d| d.source != Some(CODEX_DESKTOP)) {
             return Err(Reason::Native.error(cli));
@@ -962,6 +1019,7 @@ impl Guard {
             let event: EventEnvelope =
                 serde_json::from_str(text).map_err(|_| Reason::Held.error(cli))?;
             checker.push(idx + 1, &event);
+            witnesses.observe(&event);
             match &event.payload {
                 EventPayload::RunStarted { harness_id, .. } if harness_id == T3_DESKTOP => {
                     started = true;
@@ -992,13 +1050,17 @@ impl Guard {
                 witness.usage_revision.as_ref(),
             )
             .map_err(|r| r.error(cli))?;
-            let origin = self.origins.get(&witness.position).map(|o| {
-                ExecutionFact::PlannerOrigin(Box::new(observations::planner::Origin {
-                    subject: member.subject(),
-                    interval: o.interval.clone(),
-                    tools: o.tools.clone(),
-                }))
-            });
+            let origin = self
+                .origins
+                .get(&witness.position)
+                .filter(|o| o.interval.is_some() || !o.tools.is_empty())
+                .map(|o| {
+                    ExecutionFact::PlannerOrigin(Box::new(observations::planner::Origin {
+                        subject: member.subject(),
+                        interval: o.interval.clone(),
+                        tools: o.tools.clone(),
+                    }))
+                });
             let binding = if member.runtime_id == execution::ANTIGRAVITY_RUNTIME {
                 selection.responses.get(&witness.position).map(|id| {
                     ExecutionFact::PlannerBinding(Box::new(observations::planner::Binding {
@@ -1068,6 +1130,13 @@ impl Guard {
                 last: l.to,
                 closed: activity.complete(),
                 compactions: t.compactions.clone(),
+                prefix: Witnesses::retain(
+                    &mut witnesses.codex,
+                    &t.host_run,
+                    diagnostics
+                        .ok_or_else(|| Reason::Native.error(cli))?
+                        .hosted_prefix(l.to, records),
+                ),
                 members: facts
                     .iter()
                     .filter_map(|e| match &e.payload {
@@ -1085,6 +1154,7 @@ impl Guard {
                 activity.ordinal(),
                 Some((execution::CODEX, &l.instance_id)),
                 &facts,
+                vec![],
                 now,
             ));
         }

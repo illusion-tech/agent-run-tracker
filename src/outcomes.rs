@@ -144,6 +144,9 @@ pub enum Fact {
         /// Bound in increasing native position order, including every
         /// witnessed request, not just the first response in this turn.
         members: Vec<PublicAnchor>,
+        /// Position and evidence commitments, never billable observations.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        prefix: Vec<(PublicAnchor, PublicAnchor)>,
     },
     RequestResult {
         subject: PublicAnchor,
@@ -198,6 +201,12 @@ pub(crate) const KEYS: &[&str] = &[
     "closed",
     "compactions",
     "members",
+    "prefix",
+    "planner",
+    "input",
+    "interval",
+    "response",
+    "tools",
     "basis",
     "state",
     "exit",
@@ -458,6 +467,7 @@ pub(crate) fn check_run(records: &HashMap<String, EventEnvelope>) -> Result<(), 
                 closed,
                 compactions,
                 members,
+                ..
             } => {
                 let mut cursor = *first;
                 if first >= last

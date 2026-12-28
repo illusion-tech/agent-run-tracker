@@ -27,6 +27,10 @@ struct Launch {
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct Ownership {
     native: HashMap<String, Native>,
+    #[serde(default)]
+    prefixes: HashMap<PublicAnchor, PublicAnchor>,
+    #[serde(default)]
+    planners: crate::observations::planner::Ledger,
     sessions: HashMap<PublicAnchor, PublicAnchor>,
     branches: Branches,
     cli: HashMap<String, PublicAnchor>,
@@ -101,6 +105,18 @@ impl Ownership {
     }
 
     pub(crate) fn observe(&mut self, event: &EventEnvelope) -> Result<(), &'static str> {
+        self.planners.observe(event)?;
+        if let Some(Fact::CodexTurn { prefix, .. }) = outcomes::fact(event) {
+            for (key, digest) in prefix {
+                if self
+                    .prefixes
+                    .insert(key.clone(), digest.clone())
+                    .is_some_and(|old| old != *digest)
+                {
+                    return Err("ambiguous_usage_overlap");
+                }
+            }
+        }
         if let Some(Fact::T3Run(r)) = outcomes::fact(event)
             && let Some(instance) = &r.instance
         {
@@ -179,6 +195,7 @@ impl Ownership {
 
     pub(crate) fn check(&self) -> Result<(), &'static str> {
         self.branches.check()?;
+        self.planners.check()?;
         for thread in self.native.values() {
             if !thread.bound.is_empty()
                 && (thread.summary || thread.positions.keys().any(|k| !thread.bound.contains(k)))
@@ -196,6 +213,7 @@ impl Ownership {
             let mut last = None;
             let mut uncertain = false;
             let mut segment = 0;
+            let mut measured_owner = None;
             for (&ordinal, row) in launches {
                 if previous != row.provider.as_ref() || last.is_some_and(|n| n + 1 != ordinal) {
                     segment += 1;
@@ -220,6 +238,19 @@ impl Ownership {
                     // A file-less turn can later reveal a restart. Do not
                     // irrevocably assign work on both sides to one owner.
                     uncertain |= session.is_some();
+                }
+                // An established owner boundary survives a later backfill
+                // even when the instance and native session never change.
+                if let Some(owner) = row.measured.iter().next() {
+                    if row.measured.len() != 1 {
+                        return Err("invalid_t3_timeline");
+                    }
+                    if measured_owner
+                        .replace(owner)
+                        .is_some_and(|old| old != owner)
+                    {
+                        segment += 1;
+                    }
                 }
                 // A file-less placeholder limits the proposed order only
                 // until independent measurement establishes the true owner.

@@ -16,6 +16,8 @@ pub struct T3Run {
     pub runtime_id: Option<String>,
     pub instance: Option<PublicAnchor>,
     pub subjects: Vec<PublicAnchor>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub planner: Vec<crate::observations::planner::Witness>,
 }
 
 impl T3Run {
@@ -25,6 +27,14 @@ impl T3Run {
             && self.last <= i64::MAX as u64
             && self.last - self.first < 10_000
             && self.subjects.windows(2).all(|w| w[0] < w[1])
+            && (self.planner.is_empty()
+                || (self.runtime_id.as_deref() == Some(ANTIGRAVITY_RUNTIME)
+                    && !self.subjects.is_empty()
+                    && self.planner.windows(2).all(|w| w[0].subject < w[1].subject)
+                    && self.planner.iter().all(|s| {
+                        s.input.is_some() == s.interval.is_some()
+                            && s.tools.windows(2).all(|w| w[0] < w[1])
+                    })))
             && match self.runtime_id.as_deref() {
                 Some(CODEX | CLAUDE | ANTIGRAVITY_RUNTIME) => self.instance.is_some(),
                 None => self.instance.is_none() && self.subjects.is_empty(),
