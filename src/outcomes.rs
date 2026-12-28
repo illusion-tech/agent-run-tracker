@@ -277,6 +277,10 @@ pub(crate) fn position_key(
     }
 }
 
+fn attempt_claim(attempt: &PublicAnchor) -> Claim {
+    Claim::Record(format!("tool-attempt:{attempt}"))
+}
+
 impl Fact {
     pub(crate) fn valid(&self) -> bool {
         match self {
@@ -356,12 +360,27 @@ impl Fact {
             return vec![];
         };
         vec![
-            Claim::Record(format!("tool-attempt:{attempt}")),
+            attempt_claim(attempt),
             Claim::Message {
                 source: "art-tool-call".into(),
                 message: call.to_string(),
             },
         ]
+    }
+
+    /// A position or result can arrive in a separate API batch. It
+    /// references the same owner without creating another initiation.
+    pub(crate) fn tool_owners(&self) -> Vec<Claim> {
+        match self {
+            Self::ToolAttempt { .. } => self.claims(),
+            Self::CodexToolPosition { attempt, .. } | Self::ToolResult { attempt, .. } => {
+                vec![attempt_claim(attempt)]
+            }
+            Self::ToolRetry { previous, next, .. } => {
+                vec![attempt_claim(previous), attempt_claim(next)]
+            }
+            _ => vec![],
+        }
     }
 }
 

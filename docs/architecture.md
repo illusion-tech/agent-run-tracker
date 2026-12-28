@@ -561,11 +561,18 @@ can fill in the history without replacing a stronger result. The same
 stage cannot change the terminal status or end time. The projection
 retains the call digest, a digest of the immutable initiation fields,
 the original and lowest update stages and the terminal outcome, if any.
-T3 tool facts also reserve their native positions. The ledger uses the
-same position keys as the writer's claim catalog. After a rollback,
-requests and tools use the verified log and ordinal. Two logs can
-reuse an ordinal, but a request and a tool cannot share it in one log.
-These checks and the SQL changes share a transaction.
+For a tool without a native ID it retains a digest of the original
+record, including the owning Run and excluding the importing producer.
+An identical API retry is harmless. A second physical line is invalid.
+
+T3 calls and attempts retain one Run across batches. A native attempt
+can have several positions in the same thread and log. After a rollback,
+requests and tools use the verified log and ordinal. Two verified logs
+can reuse an ordinal. The claim catalog indexes direct tools and verified
+suffix positions separately. Each writer checks the opposite index by
+thread and ordinal because a direct tool has no verified log identity.
+The projection checks the same aliases in the transaction that writes
+the observations.
 
 Reports state two durations of tool calls. Both use the top-level calls, those
 without a `parent_tool_call_id`, that state both times, as half-open intervals
@@ -630,7 +637,7 @@ Reports estimate the cost of requests that state none from the public
 The computation runs when a report is queried and changes no stored data:
 
 - Published Run files are never rewritten.
-- The projection (`CACHE_SCHEMA_VERSION = 45`) stores only the facts of the
+- The projection (`CACHE_SCHEMA_VERSION = 46`) stores only the facts of the
   records, such as `cost_basis`, `started_at_ms`, `ended_at_ms` and
   `recorded_at_ms`.
 - Version 1 link bindings (`TelemetryDb::binding_measurements`) never read the

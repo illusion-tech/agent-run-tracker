@@ -117,7 +117,8 @@ impl Reason {
 
     pub(super) fn claim(message: String) -> Self {
         match message.as_str() {
-            "conflicting_host_claim" => Self::Claim,
+            "conflicting_host_claim" | "conflicting_desktop_tool" => Self::Claim,
+            "conflicting_tool_call" => Self::Rule("conflicting_tool_call"),
             "invalid_t3_timeline" => Self::Rule("invalid_t3_timeline"),
             "conflicting_history" => Self::Rule("conflicting_history"),
             "cyclic_history" => Self::Rule("cyclic_history"),

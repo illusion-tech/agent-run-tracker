@@ -404,7 +404,8 @@ pub struct TelemetryDb {
 // Layout 43 retains direct tool identities and the strongest observed stage.
 // Layout 44 checks original tool identities and results across incremental batches.
 // Layout 45 retains guarded Codex tool positions for incremental admission.
-const CACHE_SCHEMA_VERSION: u32 = 45;
+// Layout 46 also retains untracked tools, suffix aliases and attempt owners.
+const CACHE_SCHEMA_VERSION: u32 = 46;
 
 /// The fewest hexadecimal digits by which the cache resolves an abbreviated
 /// commit link: Git's shortest default abbreviation.
@@ -450,6 +451,9 @@ impl Admission {
                 Some(
                     crate::outcomes::Fact::T3Run(_)
                         | crate::outcomes::Fact::CodexTurn { .. }
+                        | crate::outcomes::Fact::ToolAttempt { .. }
+                        | crate::outcomes::Fact::ToolRetry { .. }
+                        | crate::outcomes::Fact::ToolResult { .. }
                         | crate::outcomes::Fact::CodexToolPosition { .. }
                 )
             )
@@ -1818,7 +1822,9 @@ impl TelemetryDb {
     /// Exact replays are idempotent. Conflicting evidence fails even when
     /// its event ID is already present. Admission and projection commit
     /// or roll back together. A native Codex position can belong to only
-    /// one request or tool, including tools imported through T3.
+    /// one request or tool, including tools imported through T3. Direct
+    /// positions cannot disambiguate verified suffixes. A guarded call
+    /// and its attempts keep one Run even when the position changes.
     pub fn ingest_events(&mut self, events: &[EventEnvelope]) -> Result<usize, String> {
         // Reject the whole batch before projecting any of it.
         for (idx, event) in events.iter().enumerate() {
@@ -3446,7 +3452,7 @@ impl TelemetryDb {
                 require_event_version(&ev, file, idx + 1)?;
                 admission.observe(&ev)?;
                 if (crate::outcomes::fact(&ev).is_some()
-                    || crate::adapters::codex::tools::call_key(&ev).is_some()
+                    || crate::adapters::codex::tools::is_direct(&ev)
                     || crate::observations::planner::binding(&ev).is_some()
                     || crate::observations::planner::origin(&ev).is_some()
                     || crate::execution::member(&ev).is_some())

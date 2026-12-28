@@ -56,7 +56,7 @@ use crate::schema::EventEnvelope;
 /// a reader, so a rule change never leaves results of the old rule behind.
 /// `tests::what_a_line_is_indexed_as_belongs_to_the_catalog_version` fails
 /// when the derivation changes without a new version.
-const CATALOG_VERSION: u32 = 18;
+const CATALOG_VERSION: u32 = 19;
 const CATALOG_FILE: &str = "catalog.sqlite";
 /// The stream of files that hold a cumulative record of no known stream.
 const SUSPECT_STREAM: &str = "";
@@ -700,6 +700,35 @@ fn forget(tx: &rusqlite::Transaction<'_>, key: &[u8]) -> Result<(), CatalogError
     Ok(())
 }
 
+/// Index each side under a different key and look up only the opposite
+/// side. Suffix positions may repeat across verified logs. A direct tool
+/// at the same thread and ordinal cannot prove that it came from another log.
+fn tool_aliases(event: &EventEnvelope) -> Option<(Claim, Claim)> {
+    use crate::adapters::codex::tools;
+    let direct = tools::is_direct(event);
+    let position = if direct {
+        crate::identity::RecordKey::decode(&event.ingest_event_id)
+            .ok()?
+            .described()
+            .encode()
+    } else {
+        tools::suffix_position(event)?
+    };
+    let plain = Claim::Record(format!("direct-tool:{position}"));
+    let suffix = Claim::Record(format!("bound-suffix:{position}"));
+    Some(if direct {
+        (plain, suffix)
+    } else {
+        (suffix, plain)
+    })
+}
+
+pub(crate) fn conflicting_claims(event: &EventEnvelope) -> impl Iterator<Item = Claim> {
+    crate::identity::claims(event)
+        .into_iter()
+        .chain(tool_aliases(event).map(|(_, other)| other))
+}
+
 /// What one Run file holds.
 #[derive(Default)]
 struct Indexed {
@@ -730,6 +759,9 @@ impl Indexed {
             };
             out.claims
                 .extend(crate::identity::claims(&event).iter().map(Claim::key));
+            if let Some((alias, _)) = tool_aliases(&event) {
+                out.claims.insert(alias.key());
+            }
             // A record of a retired source is never read as usage, so its
             // anchor joins nothing.
             if crate::identity::retired_source(&event.ingest_event_id).is_none() {
@@ -927,9 +959,20 @@ mod tests {
 {"type":"token_usage_record","payload":{"response_id":"r","usage":{"input_tokens":1,"output_tokens":1}}}
 {"type":"token_usage_record","payload":{"response_id":"r","model":"demo","usage":{"input_tokens":1,"output_tokens":1}}}"#,
         ).unwrap().into_iter().find(|e| e.ingest_event_id.ends_with(":metadata:2")).unwrap();
+        let suffix = crate::schema::ExecutionFact::Outcome(Box::new(
+            crate::outcomes::Fact::CodexToolPosition {
+                attempt: crate::identity::PublicAnchor::derive("test", "attempt"),
+                thread: crate::identity::PublicAnchor::parse(native[0].source_anchor().unwrap())
+                    .unwrap(),
+                log: Some(crate::identity::PublicAnchor::derive("test", "suffix")),
+                ordinal: 1,
+            },
+        ))
+        .event(&run, 1);
         let cases = [
             ("reading", reading.to_string()),
             ("native tool", serde_json::to_string(&native[0]).unwrap()),
+            ("suffix tool", serde_json::to_string(&suffix).unwrap()),
             (
                 "response revision",
                 serde_json::to_string(&revision).unwrap(),
@@ -1003,7 +1046,7 @@ mod tests {
             .map(|(label, line)| (*label, indexed(line)))
             .collect();
         let expected: (u32, Vec<(&str, &str)>) = (
-            18,
+            19,
             vec![
                 (
                     "reading",
@@ -1011,7 +1054,11 @@ mod tests {
                 ),
                 (
                     "native tool",
-                    "claims=[id:codex_desktop_jsonl:src_9734860a082e074b2c707dac72030b97:ord:1 msg:art-desktop-tool:src_42e8ebb5abf4db2f4761191818d6da6a] anchors=[codex_desktop_jsonl/src_9734860a082e074b2c707dac72030b97] streams=[] unclassified=false",
+                    "claims=[id:codex_desktop_jsonl:src_9734860a082e074b2c707dac72030b97:ord:1 id:direct-tool:codex_desktop_jsonl:src_9734860a082e074b2c707dac72030b97:ord:1 msg:art-desktop-tool:src_42e8ebb5abf4db2f4761191818d6da6a] anchors=[codex_desktop_jsonl/src_9734860a082e074b2c707dac72030b97] streams=[] unclassified=false",
+                ),
+                (
+                    "suffix tool",
+                    "claims=[id:art_cli:run_01mcc5rm01040g2081040g2081:execution:ctx_ff56516c5cfb886ef94098da70618bb9 id:bound-suffix:codex_desktop_jsonl:src_9734860a082e074b2c707dac72030b97:ord:1 id:codex-rollout:src_f4591f93a86ef8ae0e8ef3656a5a667d:1] anchors=[] streams=[] unclassified=false",
                 ),
                 (
                     "response revision",

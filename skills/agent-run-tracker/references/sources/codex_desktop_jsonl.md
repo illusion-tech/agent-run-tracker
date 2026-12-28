@@ -62,7 +62,10 @@ A result beyond the upper bound can resolve that call. Check
 only when the log has stopped growing. Unanswered calls then become unknown.
 
 Keep each native position with one owner. Do not reimport a tool already
-collected through T3 as a direct Desktop tool. A response revision still
+collected through T3 as a direct Desktop tool. After a rollback, use
+verified log evidence to distinguish reused ordinals. Direct tools
+cannot disambiguate them. Keep a search without an item ID in its
+original Run with its original state. A response revision still
 occupies its first position. For a position conflict, check the session
 and source snapshot before retrying. A running web search with a
 `success` flag is inconsistent even if the item has no ID.

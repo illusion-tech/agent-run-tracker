@@ -385,7 +385,6 @@ fn legacy_and_scoped_tool_imports_cannot_both_own_the_same_position() {
 
 #[test]
 fn a_guarded_tool_and_a_direct_tool_cannot_share_an_incremental_position() {
-    use agent_run_tracker::{schema::EventEnvelope, store::TelemetryDb};
     let (host, id) = started("cx-position-host");
     let direct = Workspace::new("cx-position-direct");
     let ordinary = success(direct.start(&direct.tree, "one"));
@@ -411,6 +410,16 @@ fn a_guarded_tool_and_a_direct_tool_cannot_share_an_incremental_position() {
             "2",
         ],
     ));
+    reject_tool_pair(&host, &id, &direct, ordinary);
+}
+
+fn reject_tool_pair(left: &Workspace, a: &str, right: &Workspace, b: &str) {
+    use agent_run_tracker::{
+        outcomes::{Fact, fact},
+        schema::EventEnvelope,
+        store::TelemetryDb,
+        write::{DataRepo, RunRef},
+    };
     let events = |w: &Workspace, run: &str| {
         success(command(w, &["validate"]));
         fs::read_to_string(w.runs().join(format!("{run}.jsonl")))
@@ -419,16 +428,39 @@ fn a_guarded_tool_and_a_direct_tool_cannot_share_an_incremental_position() {
             .map(|s| serde_json::from_str::<EventEnvelope>(s).unwrap())
             .collect::<Vec<_>>()
     };
-    let guarded = events(&host, &id);
-    let plain = events(&direct, ordinary);
+    let a = events(left, a);
+    let b = events(right, b);
     let item = work_item("one");
-    for (w, first, second) in [(&host, &guarded, &plain), (&direct, &plain, &guarded)] {
+    for (w, first, second) in [(left, &a, &b), (right, &b, &a)] {
         let mut db = TelemetryDb::open_in_memory().unwrap();
         let batch = first.iter().chain(second).cloned().collect::<Vec<_>>();
         let merged = db.ingest_events(&batch);
         assert_eq!(db.global_summary().unwrap().total_runs, 0, "{merged:?}");
         assert!(merged.unwrap_err().contains("conflicting_desktop_tool"));
         assert_eq!(db.ingest_events(first).unwrap(), first.len());
+        // Even a standalone attempt or result references its original
+        // owner. Do not rely on a position occurring in the same batch.
+        if first
+            .iter()
+            .any(|e| matches!(fact(e), Some(Fact::ToolAttempt { .. })))
+        {
+            for e in second.iter().filter(|e| {
+                matches!(
+                    fact(e),
+                    Some(
+                        Fact::ToolAttempt { .. }
+                            | Fact::ToolResult { .. }
+                            | Fact::CodexToolPosition { .. }
+                    )
+                )
+            }) {
+                assert!(
+                    db.ingest_events(std::slice::from_ref(e))
+                        .unwrap_err()
+                        .contains("conflicting_desktop_tool")
+                );
+            }
+        }
         for rebuild in [false, true] {
             let path = w.root.join(format!("incremental-{rebuild}.sqlite"));
             let mut db = TelemetryDb::open(&path).unwrap();
@@ -453,6 +485,173 @@ fn a_guarded_tool_and_a_direct_tool_cannot_share_an_incremental_position() {
             assert_eq!(db.ingest_events(first).unwrap(), 0);
             assert_eq!(db.task_summary(&item).unwrap(), single);
         }
+        let other = w.runs().join(format!("{}.jsonl", second[0].run_id));
+        let target = RunRef {
+            repo: "demo",
+            month: MONTH,
+            run_id: &second[0].run_id,
+        };
+        let err = DataRepo::new(&w.data).append(target, second).unwrap_err();
+        assert!(
+            err.to_string().contains("record_owned_by_other_run"),
+            "{err}"
+        );
+        assert!(!other.exists());
+        fs::write(
+            &other,
+            second
+                .iter()
+                .map(|e| format!("{}\n", serde_json::to_string(e).unwrap()))
+                .collect::<String>(),
+        )
+        .unwrap();
+        assert!(!command(w, &["validate"]).status.success());
+        let mut cold = TelemetryDb::open_in_memory().unwrap();
+        assert!(
+            cold.load_repo_dir(&w.data.join("data/v1/repos/demo"))
+                .is_err()
+        );
+        assert_eq!(cold.global_summary().unwrap().total_runs, 0);
+    }
+}
+
+fn suffix(w: &Workspace, id: &str, log: &str, complete: bool) {
+    let mut launch = cx(id);
+    let base = json!({"thread_id":SESSION,"end_ordinal_exclusive":2,"end_byte_offset":120});
+    launch["schema_version"] = json!(3);
+    launch["history"] = json!({"rollout_id":log,"base":base});
+    launch["from"] = json!(3);
+    launch["to"] = json!(4);
+    launch["requests"] = json!([{"position":3,"response_id":log}]);
+    let mut meta: Value = serde_json::from_str(CODEX.lines().next().unwrap()).unwrap();
+    meta["payload"]["history_base"] = base;
+    meta["payload"]["cli_version"] = json!("0.180.0");
+    meta["ordinal"] = json!(2);
+    let mut tool = call(4, "private-call", CALL);
+    tool["payload"]["name"] = json!("exec");
+    let mut rows = vec![meta, request(3, log), tool];
+    if complete {
+        rows.push(result(5, "private-call", CALL, Some(true)));
+    }
+    fs::write(w.tree.join("cx.json"), launch.to_string()).unwrap();
+    fs::write(
+        w.tree.join("cx.jsonl"),
+        rows.iter().map(|r| format!("{r}\n")).collect::<String>(),
+    )
+    .unwrap();
+}
+
+fn direct_suffix(w: &Workspace) -> Output {
+    command(
+        w,
+        &[
+            "ingest",
+            "codex",
+            "--file",
+            "cx.jsonl",
+            "--from-ordinal",
+            "4",
+            "--to-ordinal",
+            "4",
+        ],
+    )
+}
+
+#[test]
+fn a_reverted_tool_cannot_be_charged_once_directly_and_again_through_t3() {
+    for (hosted_first, pending) in [(false, false), (false, true), (true, false)] {
+        let (w, id) = started("cx-revert-owner");
+        suffix(&w, &id, "private-next", true);
+        let dry = success(read(&w, &id, "3", "4", None, false));
+        let hosted = || read(&w, &id, "3", "4", dry["selection"].as_str(), false);
+        close(&w);
+        success(w.start_declared(&w.tree, "one"));
+        if hosted_first {
+            success(hosted());
+            assert!(!direct_suffix(&w).status.success());
+        } else {
+            suffix(&w, &id, "private-next", !pending);
+            success(direct_suffix(&w));
+            suffix(&w, &id, "private-next", true);
+            reject(
+                read(&w, &id, "3", "4", None, false),
+                "conflicting_host_claim",
+            );
+            reject(hosted(), "conflicting_host_claim");
+            // The original owner remains able to finish a pending call.
+            success(direct_suffix(&w));
+        }
+        rebuild(&w);
+        let report = task(&w);
+        assert_eq!(report["tool_total_attempts"], 1);
+        assert_eq!(report["outcomes"]["tools"]["confirmed"], 1);
+        assert_eq!(report["tool_cumulative_time_ms"], 10);
+    }
+}
+
+#[test]
+fn offline_reverted_tools_keep_one_owner_even_without_a_common_log_key() {
+    use agent_run_tracker::write::{DataRepo, RunRef};
+    let (host, id) = started("cx-revert-host");
+    suffix(&host, &id, "private-next", true);
+    let dry = success(read(&host, &id, "3", "4", None, false));
+    success(read(&host, &id, "3", "4", dry["selection"].as_str(), false));
+    let direct = Workspace::new("cx-revert-direct");
+    let ordinary = success(direct.start(&direct.tree, "one"));
+    suffix(&direct, &id, "private-next", true);
+    success(direct_suffix(&direct));
+    let ordinary = ordinary["run_id"].as_str().unwrap();
+    // Emulate a version 18 writer that saw both files before the upgrade
+    // but did not index the alias. Neither file's fingerprint changes.
+    for (w, run_id) in [(&host, id.as_str()), (&direct, ordinary)] {
+        let target = RunRef {
+            repo: "demo",
+            month: MONTH,
+            run_id,
+        };
+        DataRepo::new(&w.data).append(target, &[]).unwrap();
+        let catalog = rusqlite::Connection::open(w.data.join(".art/catalog.sqlite")).unwrap();
+        assert!(catalog.execute("DELETE FROM claims WHERE key LIKE 'id:direct-tool:%' OR key LIKE 'id:bound-suffix:%'", []).unwrap() > 0);
+        catalog.pragma_update(None, "user_version", 18).unwrap();
+    }
+    reject_tool_pair(&host, &id, &direct, ordinary);
+}
+
+#[test]
+fn a_guarded_call_cannot_move_to_another_run_by_changing_position_or_log() {
+    for branch in [false, true] {
+        let (left, a) = started("cx-guarded-left");
+        if branch {
+            suffix(&left, &a, "private-first", true);
+        } else {
+            proof(&left, &a, 1, 2, &[(1, "private-response")]);
+            source(
+                &left,
+                &[
+                    call(2, "private-call", CALL),
+                    result(3, "private-call", CALL, Some(true)),
+                ],
+            );
+        }
+        let (right, b) = started("cx-guarded-right");
+        suffix(&right, &b, "private-next", true);
+        if !branch {
+            proof(&right, &b, 3, 4, &[(3, "private-next")]);
+            source(
+                &right,
+                &[
+                    request(3, "private-next"),
+                    call(4, "private-call", CALL),
+                    result(5, "private-call", CALL, Some(true)),
+                ],
+            );
+        }
+        let range = if branch { ("3", "4") } else { ("1", "2") };
+        for (w, run, (from, to)) in [(&left, &a, range), (&right, &b, ("3", "4"))] {
+            let dry = success(read(w, run, from, to, None, false));
+            success(read(w, run, from, to, dry["selection"].as_str(), false));
+        }
+        reject_tool_pair(&left, &a, &right, &b);
     }
 }
 
