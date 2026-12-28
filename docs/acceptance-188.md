@@ -348,6 +348,10 @@ earlier snapshot independently.
   verdict unknown. `withdrawing_a_repair_label` checks the same ordering
   after label withdrawal and a cold rebuild. `a_repair_link_precludes`
   verifies a 300-token repair and a 400-token recheck on a shared Run.
+  The pooled variant retains 600 assigned tokens and 300 pooled tokens.
+  Moving the repair to another task restores independent acceptance.
+  `a_later_delegation_proves` covers split registrations and withdrawal
+  after the original unassigned import.
   `a_delegated_planner_still` preserves the repairer's identity through
   partial registration and withdrawal. `native_tool_times_bound` covers
   the inclusive entry and exclusive cutoff. `moving_the_last_output_member`
@@ -356,6 +360,25 @@ earlier snapshot independently.
   independent pass. These tests
   exercise recorded handoffs. They leave the active worktree pointer
   unchanged during a handoff.
+
+## Reconciliation across imports
+
+- `every_codex_snapshot` and `one_codex_target` change the response
+  identity, amount or field presence at a shared position. Check both
+  incremental orders, unchanged ledgers on refusal and idempotent replay.
+  `offline_prefix_conflicts` and `an_offline_merge_cannot_reuse` rebuild
+  independent copies and check rollback in both database insertion orders.
+- `later_unselected_planner`, `explicit_steps_also`, `a_later_user_boundary`
+  and `one_user_interval` check sparse responses, tools and user inputs
+  within and across Runs. `filling_a_same_session_gap` checks that the
+  fourth launch stays with the second measured Run after backfill.
+- `historical_cli_without` withholds a possible second copy of 400
+  tokens even in the link union. `link_amounts_follow` checks a 500 to
+  400 correction and conflicting receipts on active links.
+  `a22_closed_run` checks the same 400 unassigned tokens after withdrawal
+  on the original and subsequently corrected task. The corrected task
+  has 200 tokens per acceptance as a lower bound until reassignment,
+  then exactly 200.
 
 ## Upgrade and privacy
 

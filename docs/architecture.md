@@ -607,7 +607,7 @@ Reports estimate the cost of requests that state none from the public
 The computation runs when a report is queried and changes no stored data:
 
 - Published Run files are never rewritten.
-- The projection (`CACHE_SCHEMA_VERSION = 41`) stores only the facts of the
+- The projection (`CACHE_SCHEMA_VERSION = 42`) stores only the facts of the
   records, such as `cost_basis`, `started_at_ms`, `ended_at_ms` and
   `recorded_at_ms`.
 - Version 1 link bindings (`TelemetryDb::binding_measurements`) never read the
@@ -1133,6 +1133,9 @@ to later `task_linked` records. Actor, phase and task bindings advance
 independently. A withdrawal leaves that axis unknown. A replacement
 needs new evidence. A correction can name an item in the same declared
 repository after the Run has ended. It creates no Run link.
+When the task cursor is withdrawn, keep the immediately preceding
+recipients on that member until it is assigned again. Include its
+unallocated amount once for those tasks and the original Run links.
 
 The derived `member_scopes` projection uses only public records.
 `member_tasks` indexes the original and corrected items, including
@@ -1171,11 +1174,15 @@ Inspect repairs on the same item across all storing Runs, including
 delegated work and bound repair links. Track participation in whole-Run
 and request-level repairs separately from amount allocation. An active,
 unchanged selection on a shared Run still identifies the repairer.
+For a request link, check whether the task remains a candidate even
+in the default pool. Moving the request away or revoking the link
+removes that participation evidence.
 Compare current labels as well as verified identities. For a native
 Codex child use its provider instance and child thread. For a T3 root
-or delegate use the instance, host thread and native session. Unassigned
-records supply no such identity. A partial registration or withdrawal
-preserves this evidence of a self-check. Independence requires known
+or delegate use the instance, host thread and native session. A member
+first recorded as unassigned needs a verified transfer to establish
+delegation. Keep that proof for the covered member through later label
+withdrawals and separate registrations of the same executor. Independence requires known
 labels for the reviewer and all contributors to the output.
 A verdict reached once its reviewer had begun such a repair counts as
 a self-check. An earlier verdict keeps its standing.
@@ -1235,6 +1242,16 @@ A change of root engine, provider instance or native session requires
 a new ART Run. An observation must
 agree with the root declaration and cannot reassign a measured subject.
 Both the launch and the thread/ordinal pair are exclusive across ART Runs.
+A change of measured owner ends the previous segment even within the
+same native session. A later backfill cannot reopen that segment.
+
+An Antigravity launch can carry a sorted `planner` list. Each entry
+joins an opaque step subject to its blinded response, tools and input
+interval when visible, with the input position for ordering. Join these
+observations across all Runs and batches before checking ownership.
+A later input cannot fall between two steps of one launch. Two launches
+cannot claim the same interval. A visible step without a measured
+member supplies no request, owner, outcome or amount.
 
 A task groups these observations by work item and T3 thread. Repeated
 observations can fill a missing launch or extend a prefix. A hole between
@@ -1273,7 +1290,16 @@ references its first bound request and the ordered list of all root
 requests in the selection. It stores derived host Run and
 native turn references, the inclusive window, a closure flag and the
 derived response references of any remote compactions. The activity
-item and raw identities stay local.
+item and raw identities stay local. For ordinary non-reverted turns,
+`prefix` records pairs of digests through the selected end. One digest
+identifies the thread and ordinal. The second binds that position to
+the blinded response and the presence and value of each usage field.
+Use the original observation for a selected request with a subsequent
+supplement. A prefix disagreement rejects the combined admission
+before writing. Verified reverted histories use their separate branch
+and response identities. Within one Run, keep an unchanged pair or
+planner witness on the first launch that recorded it. Compare the full
+value before reuse so a changed witness still reaches admission.
 
 Reserve both references for the owning ART Run. Within that Run require
 a one-to-one host Run and native turn binding, the same first position
@@ -1584,8 +1610,11 @@ applies its own launch and resume evidence.
 For v1 whole-Run link validation only, reconstruct the original shares
 with the former origin rule and the five projected token fields. Keep
 the recorded uncached input field as it stood. Report subtotals use the
-current lower bounds. This preserves the digest even when the subtotal
-falls after a rebuild.
+current lower bounds. Reconcile live usage in the same read for both
+whole Runs and request selections. Only the original projection enters
+the link digest. Apply current overlap deductions and provider evidence
+to candidates, linked subtotals and retry members. A disputed live
+amount stays uncertain even when its original binding was exact.
 
 #### Attribution Model
 

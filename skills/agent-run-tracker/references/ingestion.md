@@ -188,8 +188,10 @@ Repeat with identical input and `--expect-selection "$selection"`.
 Use `--year-month` once for a common month or once per Run, in order.
 The preview and commit check all proposed segments together against the
 stored history before writing. If two Codex logs cover the same thread,
-check that the shared records agree, including missing fields. A matching
-shorter prefix can replay. A commit is atomic for one
+check that shared response IDs and usage fields agree, including
+missing fields, even within one Run. A matching shorter prefix can
+replay. A measured owner change ends the earlier segment. A later
+turn cannot return to that Run across the boundary. A commit is atomic for one
 Run. Re-preview and replay the full interval after an interruption.
 Report `missing_t3_turn`, `partial_t3_turn`, any remaining tail and
 observed usage. A matched subset is a lower bound. If this capability

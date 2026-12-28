@@ -1569,10 +1569,12 @@ Claude or Antigravity requests. `missing` has no selected requests.
 Inspect the individual files and re-run the same command with the same
 projection and `--expect-selection "$selection"` to write. The CLI
 checks all targets and existing cross-Run delegations before writing.
-Two snapshots of the same Codex thread must agree on shared records.
-A matching shorter prefix is valid. A changed amount or a newly filled
-field on an earlier response requires reconciling the source snapshots
-before writing. ART rechecks each segment under its write lock.
+Two snapshots of the same Codex thread must agree on shared records
+within a Run and across Runs. A matching shorter prefix is valid.
+A different response ID, a changed amount or a newly filled field on
+an earlier response requires reconciling the source snapshots before
+writing. Verified revert histories use separate branch identities.
+ART rechecks each segment under its write lock.
 Each ART Run file commits separately. If interrupted, re-preview
 the full interval and replay it. Stored requests remain deduplicated.
 

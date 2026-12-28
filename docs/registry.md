@@ -31,7 +31,7 @@ price reaches a consumer through the next ART release that the consumer adopts.
 | `art run start --harness`, `art run restore --harness` | Declared | Rejected before any write unless the harness registry holds the exact ID. |
 | `harness_id` of a Run's `run_started` record | Declared at `run start` | `art validate` fails a Run that names an unregistered harness (`unregistered_harness`). |
 | `art run start --runtime` and `root_runtime_declared` | Declared for the root agent | Both start and validation require an exact runtime ID. |
-| `t3_run` | A launch in an explicit T3 task interval | Each measured launch must agree with its Run's root engine and provider instance. Leave missing measurements unknown. |
+| `t3_run` | A launch in an explicit T3 task interval | Each measured launch must agree with its Run's root engine and provider instance. A measured owner change ends a segment. Antigravity planner witnesses can constrain other imports without measuring additional work. |
 | `planner_origin` | Opaque Antigravity tool and user-input references | One tool identifies one native step. Mapped T3 messages and selected steps must share an input interval. One interval cannot identify different launches across imports. |
 | `planner_binding` | A verified Antigravity response and optional ACP send | Bind the response to a single step in its session. A send cannot identify two launches. |
 | `hosted_member` | An independent launch or T3 activity item matched to a native request | The declared engine must match the selected reader and the native key. Only root work is constrained by the root declaration. |

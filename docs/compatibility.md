@@ -34,7 +34,7 @@ any other.
 Version 0.11.0 cannot validate T3 Code Desktop or read the new
 `execution_evidence` event. Upgrade readers and validators, then move the
 data repository pin before publishing either change. Rebuild the local
-projection for layout 41. Writers refresh the derived claim catalog at
+projection for layout 42. Writers refresh the derived claim catalog at
 version 16. Released v3 events, their identities and v1 link
 bindings require no migration. A Run without an explicit root declaration
 keeps that field absent. Its models and file formats cannot establish the
@@ -66,7 +66,11 @@ A later verification by the same native child, T3 delegate or T3 root
 can become a self-check even after a partial registration or label
 withdrawal. Active repair links to specific requests on a shared Run
 still establish participation. This can remove an independent pass
-without changing the verdict or allocating shared costs.
+without changing the verdict or allocating shared costs. This also
+covers the default pool and a delegated identity verified after import.
+A withdrawn task assignment remains unresolved for its last recipients
+and the original Run links until the next assignment. This can expose a
+lower bound in a comparison even for a previously unlinked recipient.
 If the last contributor moves to another task, summary and detailed
 views of the original task still count its detached evidence.
 Comparisons include native tool result start and end times. A Run can
@@ -127,8 +131,9 @@ revert evidence. Code Mode result decoding still requires 0.180.0.
 Existing observations retain their meaning. Re-preview the source
 before adding newly supported evidence. Require
 `guarded_import.native_tools = "scoped_attempts"` on the Codex source. The member projection stores verified thread and position
-references. Layout 40 stores admission claims and effective per-task
-launch coverage. Rebuild even if you used development layout 39.
+references. Layout 42 stores admission claims for shared prefixes and
+planner evidence alongside per-task launch coverage. Rebuild even if
+you used an earlier development layout.
 Direct Desktop imports keep their ordinal keys. An existing ordinal
 claim, including a metadata revision, blocks a second owner in either
 import order. Revert origins and cycles are checked across Runs. Avoid importing
@@ -158,8 +163,11 @@ records use opaque IDs. Catalog 16 also reserves the corresponding
 digest when indexing direct transcript imports.
 
 The unreleased `codex_turn` format requires ordered `members`.
-A pre-release turn with no such list cannot prove a prefix. Recollect
-these trial imports from authorized sources in a fresh data root.
+New non-reverted turns also carry `prefix` pairs of blinded position and
+response evidence. Antigravity timeline receipts add optional `planner`
+witnesses. Upgrade all readers together. Rebuilding cannot recover the
+missing references in earlier development receipts. Recollect affected
+trial imports from authorized sources in a fresh data root.
 An Antigravity `planner_binding` ties a blinded response and, where
 available, its ACP send to the native step. The binding supplies no
 provider model. A separate `planner_origin` carries opaque references to
@@ -200,6 +208,9 @@ Run or task, reports withhold the unpaired CLI usage and cost and
 show `ambiguous_usage_overlap`. This can reduce an observed lower
 bound even for distinct threads whose disjointness is no longer
 provable. Existing link digests still use the original measurements.
+The live amounts in links, breakdowns and retries include this deduction
+as well as verified corrections, supplements and disputed fields. A
+valid binding alone cannot establish an exact current amount.
 
 The public v3 outcome vocabulary adds `codex_turn` and a tool result
 state of `nonterminal_poll`. Check `guarded_import.turn_evidence` for

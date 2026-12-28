@@ -94,7 +94,7 @@ are described on their GitHub Release pages.
   projection with `art sync rebuild`. Existing Run files and links stay as
   written. Older Runs have no declared root runtime. Historical default
   statuses do not count as confirmation in the new outcome report.
-  Refresh the projection to layout 41. For member changes and work results,
+  Refresh the projection to layout 42. For member changes and work results,
   review the files and dependencies with `publish --dry-run` and confirm
   with `--expect-scope`. Keep the original cohort and acceptance snapshot.
   Compare the new member totals separately from historical Run labels.
@@ -128,7 +128,14 @@ are described on their GitHub Release pages.
   records of 400 can change from 800 observed to 400 observed with
   `ambiguous_usage_overlap`. They could also be distinct. The old
   records alone cannot prove that. The ledger and counter stream stay
-  intact.
+  intact. The same deduction applies to linked work. A 400-token CLI
+  increase alongside a possible 400-token Desktop duplicate can now
+  show 400 observed in the link union, with the total unknown.
+- **Previously linked work.** Link subtotals, candidates, retry amounts
+  and breakdowns now use current measurements. A verified replacement
+  of 500 tokens with 400 also changes the linked amount to 400. A
+  conflicting receipt can remove an exact subtotal. The original v1
+  binding stays valid and the saved link file stays unchanged.
 - **Coverage and corrections.** A missing inventory member, T3 launch
   or compaction response can withdraw an exact total. Affected success
   rates describe the observed sample. Member corrections can expose a
@@ -146,7 +153,12 @@ are described on their GitHub Release pages.
   applies to verified T3 roots and delegates after partial registration
   or label withdrawal. A request-level repair link in a shared Run still
   identifies its repairer even when the amount cannot be allocated.
-  The verdict stays visible, but an independent pass can become unknown.
+  This includes repairs in the default shared pool and a delegation
+  first confirmed after import. The verdict stays visible, but an
+  independent pass can become unknown. Withdrawing a corrected task
+  assignment also shows the unresolved amount on the last recipient,
+  even without an original Run link. This can change a comparison
+  from an exact figure to a lower bound until reassignment.
   Moving the last contributing member leaves detached evidence visible
   on the original task. Comparisons now check native tool result times
   against entry and cutoff, so work can move outside the cohort and a
@@ -157,6 +169,9 @@ are described on their GitHub Release pages.
   A fuller transcript can also reveal a reused response ID or a user
   input between an earlier import and the current step of one launch.
   ART checks these steps even outside the newly selected range.
+  New T3 receipts retain blinded step, response, interval and tool
+  references plus the user-input position so that disjoint later
+  imports can still expose a conflict. Unselected steps add no usage.
   Existing usage records stay unchanged. To check an earlier selection,
   preview the original authorized inputs again.
 - **Conflicting imports.** Validation and rebuild now reject conflicting
@@ -165,15 +180,18 @@ are described on their GitHub Release pages.
   offline merge of hosted and unbound Desktop usage on one thread,
   including a reverted suffix that could repeat a counted response.
   Check the source copies before combining them.
-- **Timeline replay.** A preview compares Codex snapshots across all
-  proposed targets. Conflicting shared records block the first write.
-  A shorter matching prefix can replay. When a missing middle turn
-  belongs to the same session, reuse the original two Run IDs for
-  backfill and replay. An interrupted import still commits per Run.
+- **Timeline replay.** A preview compares Codex snapshots within and
+  across Runs. Shared positions must agree on response identity and
+  usage, including missing fields. New turn receipts retain only
+  digests for these checks. A shorter matching prefix can replay.
+  Backfilling a middle turn preserves the boundary between two
+  measured Runs. Later work cannot return to the earlier Run across
+  that boundary. An interrupted import still commits per Run.
 - **Development snapshots.** The unpublished T3 format now records
   ordered Codex turn members and verified Antigravity response bindings.
-  Upgrade readers for `planner_origin` before importing more planner
-  steps. A gap in the host sequence or an unverified middle launch can
+  Upgrade readers for `planner_origin`, `t3_run.planner` and
+  `codex_turn.prefix`. Rebuilding cannot infer missing evidence in
+  earlier trial data. Recollect affected trials from authorized inputs. A gap in the host sequence or an unverified middle launch can
   hide a switch. Give the next verified segment a separate ART Run.
   Earlier trial Runs spanning such a gap may fail validation.
   For trial data from earlier drafts without the required turn members,
