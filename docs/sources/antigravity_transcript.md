@@ -209,6 +209,15 @@ different planner step even if a later snapshot omits the response ID.
 Explicit step selection must agree with matching tool evidence. The
 model still requires separate evidence.
 
+A T3 timeline receipt preserves blinded identifiers for visible planner
+steps, responses, tools and input intervals. It also preserves the input
+step number when available. If step 2 initially lacked a response ID,
+a later transcript can establish it while selecting only step 3.
+A third fragment cannot reuse that ID for step 5. Likewise, an input at
+step 3 separates steps 2 and 4 even if they arrive in separate files.
+These checks apply across Runs and after a rebuild. Only selected
+members contribute usage.
+
 ## Later planner usage
 
 For guarded version 2 imports, a new native snapshot may supply missing
