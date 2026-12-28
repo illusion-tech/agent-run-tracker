@@ -111,13 +111,24 @@ are described on their GitHub Release pages.
   This includes a direct tool at the same thread and ordinal as a
   verified rollback entry. Independent verified logs can still reuse
   ordinals. A T3 call stays with its original Run if its position changes.
-  New T3 locators carry the same opaque call digest as direct imports.
-  This prevents double counting across the two paths even when a copy
-  moves a call. Older locators only prove position. To add the digest,
+  For functions, custom tools and identified web searches, T3 locators
+  and direct imports share an opaque call digest. This prevents double
+  counting across the two paths even when a copy moves the call.
+  Direct imports still track unsupported tool types by position alone.
+  A moved copy of one of those tools can still count twice.
+  Older locators only prove position. To add the digest,
   preview and reimport the original T3 range into its original Run.
   Rebuilding alone cannot recover the missing identity.
+  Within a provider instance, session and thread, each digest belongs
+  to one native attempt. Validation and rebuild now reject conflicting
+  locators, including later additions to older records. Rust callers
+  must supply the native attempt in or before the first batch that
+  includes its digest.
   A late direct result can now complete its original call when another
   Run owns a separate, verified request in the same rollback log.
+  A fork, missing baseline or further rollback anywhere in the log
+  invalidates that binding. An unchanged search without an ID in the
+  original selection no longer blocks a result for an identified call.
   For tools without a native ID, including some web searches, a changed
   record or owner now fails validation and rebuild. Check conflicting
   source snapshots before retrying. Existing Run files stay unchanged.
@@ -129,11 +140,11 @@ are described on their GitHub Release pages.
   projection with `art sync rebuild`. Existing Run files and links stay as
   written. Older Runs have no declared root runtime. Historical default
   statuses do not count as confirmation in the new outcome report.
-  Refresh the projection to layout 47. For member changes and work results,
+  Refresh the projection to layout 48. For member changes and work results,
   review the files and dependencies with `publish --dry-run` and confirm
   with `--expect-scope`. Keep the original cohort and acceptance snapshot.
   Compare the new member totals separately from historical Run labels.
-  The claim catalog refreshes to version 20. Validation and rebuild
+  The claim catalog refreshes to version 21. Validation and rebuild
   reject attempts assigned to another Run's logical tool call. Before
   sharing Codex tool positions, verify that all readers support the new
   `codex_tool_position` observation and its optional `desktop_call` field.

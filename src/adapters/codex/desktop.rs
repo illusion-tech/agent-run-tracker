@@ -43,9 +43,57 @@ struct Session {
     session_id: Option<String>,
     parent_thread_id: Option<String>,
     cli_version: Option<serde_json::Value>,
-    history_base: Option<serde_json::Value>,
     #[serde(default)]
     missing_initial_baseline: bool,
+}
+
+/// Strict, input-only metadata for a guarded launch or a direct replay
+/// relying on that launch. Older Desktop logs can still be read without it.
+#[derive(Deserialize)]
+pub struct HistoryHeader {
+    pub id: String,
+    pub session_id: Option<String>,
+    pub parent_thread_id: Option<String>,
+    pub cli_version: Option<serde_json::Value>,
+    pub history_base: Option<crate::execution::HistoryBase>,
+    #[serde(default)]
+    missing_initial_baseline: bool,
+    forked_from_ordinal_exclusive: Option<u64>,
+    forked_from_id: Option<String>,
+}
+
+impl HistoryHeader {
+    /// Direct imports have no independent launch. Only the native root or
+    /// a thread with that root as its immediate parent can use a binding.
+    fn direct_base(payload: &RawValue, ordinal: u64) -> Option<crate::execution::HistoryBase> {
+        let header: Self = serde_json::from_str(payload.get()).ok()?;
+        let root = header.session_id.as_ref().unwrap_or(&header.id);
+        if !header.valid_at(ordinal)
+            || header.parent_thread_id.as_ref() != (root != &header.id).then_some(root)
+        {
+            return None;
+        }
+        header.history_base
+    }
+
+    pub fn valid_at(&self, ordinal: u64) -> bool {
+        !self.missing_initial_baseline
+            && self.forked_from_ordinal_exclusive.is_none()
+            && self.forked_from_id.is_none()
+            && self.history_base.as_ref().is_none_or(|base| {
+                base.end_ordinal_exclusive == ordinal
+                    && self
+                        .cli_version
+                        .as_ref()
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|v| crate::observations::CODEX_HISTORY_VERSIONS.contains(&v))
+            })
+    }
+}
+
+/// A rollback invalidates earlier positions even outside the selected range.
+pub fn breaks_history(kind: &str, missing_initial_baseline: bool) -> bool {
+    missing_initial_baseline || kind == "thread_rolled_back"
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -77,6 +125,8 @@ struct ObservedResponse {
     last_ordinal: u64,
     usage: NormalizedUsage,
     identified: bool,
+    // Only an explicitly identified native launch can attest a T3 binding.
+    matches_launch: bool,
     fallback_context: Option<Context>,
     records: Vec<ResponseMetadata>,
 }
@@ -322,6 +372,14 @@ impl<'a> Rollout<'a> {
 
     pub(super) fn note_position(&mut self, line: &Line<'_>, index: u64) -> Result<u64, String> {
         let ordinal = line.ordinal.unwrap_or(index);
+        // Also see unrecognized top-level records skipped by the adapter.
+        if line
+            .kind
+            .as_deref()
+            .is_none_or(|kind| breaks_history(kind, line.missing_initial_baseline))
+        {
+            self.history_base = None;
+        }
         if self.numbered.is_some_and(|v| v != line.ordinal.is_some())
             || self.last.is_some_and(|last| ordinal <= last)
         {
@@ -368,21 +426,12 @@ impl<'a> Rollout<'a> {
                 let version = session.cli_version.as_ref().and_then(|v| v.as_str());
                 // Unknown metadata remains readable, but cannot attest a
                 // rollback response. A suffix has one numbered header.
-                self.history_base = if index == 0
-                    && self.numbered == Some(true)
-                    && !session.missing_initial_baseline
-                    && version
-                        .is_some_and(|v| crate::observations::CODEX_HISTORY_VERSIONS.contains(&v))
-                {
-                    session
-                        .history_base
-                        .and_then(|base| {
-                            serde_json::from_value::<crate::execution::HistoryBase>(base).ok()
-                        })
-                        .filter(|base| base.end_ordinal_exclusive == ordinal)
-                } else {
-                    None
-                };
+                self.history_base =
+                    if index == 0 && line.ordinal.is_some() && !line.missing_initial_baseline {
+                        HistoryHeader::direct_base(payload, ordinal)
+                    } else {
+                        None
+                    };
                 if self.hosted.is_some() && version == Some("0.180.0") {
                     self.code_mode = Some(code_mode::Cells::default());
                 }
@@ -439,6 +488,12 @@ impl<'a> Rollout<'a> {
 
     fn response(&mut self, at: Position, response: Response) -> Result<(), String> {
         let ordinal = at.ordinal;
+        // An inferred session or thread may suffice for ordinary Desktop
+        // reporting, but cannot attest a guarded response on a branch.
+        let matches_launch = response.session_id == self.native_session
+            && response.thread_id == self.session
+            && (response.parent_thread_id.is_none()
+                || response.parent_thread_id == self.parent_thread);
         check_session(&mut self.native_session, response.session_id, self.producer)?;
         // A thread ID is not proven equal to the session ID; keep it a separate check.
         check_session(&mut self.thread, response.thread_id, self.producer)?;
@@ -478,6 +533,7 @@ impl<'a> Rollout<'a> {
             last_ordinal: ordinal,
             usage,
             identified,
+            matches_launch,
             fallback_context: metadata.turn_id.is_none().then(|| self.context.clone()),
             records: vec![metadata],
         });
@@ -554,6 +610,9 @@ impl<'a> Rollout<'a> {
         payload: &RawValue,
     ) -> Result<(), String> {
         let ordinal = at.ordinal;
+        if breaks_history(&msg.kind, false) {
+            self.history_base = None;
+        }
         self.recognized |= matches!(
             msg.kind.as_str(),
             "token_count"
@@ -1082,8 +1141,12 @@ impl<'a> Rollout<'a> {
             && let Some(thread) = self.thread.as_ref().or(self.session.as_ref())
         {
             for (id, &index) in &self.response_ids {
+                let response = &self.responses[index];
+                if self.hosted.is_none() && !response.matches_launch {
+                    continue;
+                }
                 diag.hosted_responses.insert(
-                    self.responses[index].at.ordinal,
+                    response.at.ordinal,
                     crate::observations::codex_response(thread, id),
                 );
             }

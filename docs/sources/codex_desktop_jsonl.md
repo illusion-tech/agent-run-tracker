@@ -187,7 +187,10 @@ even beyond the bound.
   by the direct reader. Moving the initiation to a different ordinal
   cannot give the other reader a second claim. Older locators without
   that digest still reserve their positions. Preview and reimport the
-  verified range into its original Run to add the digest.
+  verified range into its original Run to add the digest. Within one
+  provider instance, native session and thread, the digest can name
+  only one native attempt, even if two verified logs use different
+  positions for the call.
 - Publish only scoped references, positions, states and available timing.
   Do not copy a tool name, argument, command, output or raw identifier.
   A verified thread can identify the agent even when there is no
@@ -242,9 +245,13 @@ provides no verified end time. The terminal time contributes once when known.
 
 An unrelated T3 request on the same reverted suffix can coexist with a
 result for a previously admitted tool. Retain the numbered header and
-the original response. The reader checks the rollback boundary, response
-identity and token counts before accepting the result. This path cannot
-add a new tool, request or usage credit.
+the original response. The session and thread must be explicit on the
+bound response. The reader checks the rollback boundary, response ID
+and token counts. It scans all complete records for a second launch,
+a rollback marker or a missing baseline, including after the result.
+A fork also invalidates the binding. Other tools without IDs can stay
+in the selection if their original evidence is unchanged. This path
+cannot add a new tool, request or usage credit.
 
 An unfinished last JSON line sets `incomplete_tail`. Use `--finalize` on
 preview and import only after the log stops growing. An unfinished line
@@ -261,6 +268,11 @@ then fails. Finalizing an open attempt supplies no evidence of success.
 | `response_item` with `type = web_search_call` | One tool call, keyed by its native item ID, or by position without one. The search action stays private, and the start time is unknown. |
 | `event_msg` with `type = mcp_tool_call_end` | The outcome of the matching function call. `Err`, or `Ok` with `isError = true`, is a failure. The rest of the result stays private. |
 | `local_shell_call`, `tool_search_call`, `image_generation_call` | One tool call with an unknown outcome and the gap `unsupported_tool_type` |
+
+Direct records with `unsupported_tool_type` have no stored call digest,
+even when the native item carries an ID. Importing a copy at another
+position through T3 can count the same tool twice. Keep these records
+on one import path.
 
 ### Requests
 

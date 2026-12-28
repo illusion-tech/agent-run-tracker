@@ -1811,6 +1811,9 @@ Version 4 derives that list. At least one verified request is required.
 For calls that may also appear in Desktop snapshots, check that
 `guarded_import.desktop_call` is `codex-desktop-tools-1`. The writer
 can then compare an identified call across sources even if it moves.
+Within a provider instance, session and thread the digest must identify
+one native attempt. A new locator can corroborate an older attempt
+without changing that assignment.
 
 Review `binding.native_tools` in the preview and write receipt.
 The counts for `pending`, `unknown`, `confirmed`, `conflicts` and

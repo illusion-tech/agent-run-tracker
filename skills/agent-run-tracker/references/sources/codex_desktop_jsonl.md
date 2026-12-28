@@ -64,13 +64,20 @@ only when the log has stopped growing. Unanswered calls then become unknown.
 Keep each native position with one owner. Do not reimport a tool already
 collected through T3 as a direct Desktop tool, even if the ordinal
 changed. When supplementing a direct call on a reverted suffix, keep
-the numbered header and any bound T3 responses intact. After a rollback, use
+the numbered header and any bound T3 responses intact. Check the entire
+snapshot for forks, further rollback markers and missing baselines.
+An unchanged search without an ID can stay in the original interval
+when adding a result for an identified call. After a rollback, use
 verified log evidence to distinguish reused ordinals. Direct tools
 cannot disambiguate them. Keep a search without an item ID in its
 original Run with its original state. A response revision still
 occupies its first position. For a position conflict, check the session
 and source snapshot before retrying. A running web search with a
 `success` flag is inconsistent even if the item has no ID.
+
+Keep tools marked `unsupported_tool_type` on one import path. Direct
+imports can only identify them by position. A moved copy can count twice
+if imported separately through T3.
 
 On `ambiguous_usage_overlap`, the usage at a bound cannot be divided, or a
 record already counts it. Try again when the file holds later evidence, with

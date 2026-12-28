@@ -406,7 +406,8 @@ pub struct TelemetryDb {
 // Layout 45 retains guarded Codex tool positions for incremental admission.
 // Layout 46 also retains untracked tools, suffix aliases and attempt owners.
 // Layout 47 also checks scoped attempts against direct calls at other ordinals.
-const CACHE_SCHEMA_VERSION: u32 = 47;
+// Layout 48 also retains native attempt scopes for reverse digest checks.
+const CACHE_SCHEMA_VERSION: u32 = 48;
 
 /// The fewest hexadecimal digits by which the cache resolves an abbreviated
 /// commit link: Git's shortest default abbreviation.
@@ -1826,6 +1827,8 @@ impl TelemetryDb {
     /// one request or tool, including tools imported through T3. Direct
     /// positions cannot disambiguate verified suffixes. A guarded call
     /// and its attempts keep one Run even when the position changes.
+    /// A guarded locator with a Desktop digest needs the native attempt in
+    /// this or a previous batch. The digest identifies one attempt per scope.
     pub fn ingest_events(&mut self, events: &[EventEnvelope]) -> Result<usize, String> {
         // Reject the whole batch before projecting any of it.
         for (idx, event) in events.iter().enumerate() {

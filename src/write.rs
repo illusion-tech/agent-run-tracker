@@ -467,14 +467,31 @@ impl<'r> RunTxn<'r> {
                     }
                 }
             }
-            for claim in crate::catalog::conflicting_claims(event) {
-                if let Some(owner) = self
-                    .catalog
-                    .other_owner(&claim, &open.path)
-                    .map_err(runtime)?
-                {
-                    return Err(rejected(&[owned_elsewhere(&claim, Some(&owner))]));
-                }
+        }
+        // A later locator may corroborate an attempt from a previous
+        // transaction. Join the two before consulting other Runs' claims.
+        let mut calls = crate::adapters::codex::tools::GuardedCalls::default();
+        if to_write
+            .iter()
+            .any(|e| crate::adapters::codex::tools::guarded_call(e).is_some())
+        {
+            for event in open.all().chain(&to_write) {
+                calls
+                    .observe(event)
+                    .map_err(|code| WriteError::Validation(code.into()))?;
+            }
+        }
+        for claim in to_write
+            .iter()
+            .flat_map(crate::catalog::conflicting_claims)
+            .chain(calls.claims())
+        {
+            if let Some(owner) = self
+                .catalog
+                .other_owner(&claim, &open.path)
+                .map_err(runtime)?
+            {
+                return Err(rejected(&[owned_elsewhere(&claim, Some(&owner))]));
             }
         }
 
