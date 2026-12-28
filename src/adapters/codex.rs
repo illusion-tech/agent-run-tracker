@@ -193,6 +193,9 @@ pub struct Diagnostics {
     desktop_tool_ordinals: BTreeSet<u64>,
     #[serde(skip)]
     desktop_requests: BTreeMap<u64, EventEnvelope>,
+    // Whole-file native join, including positions outside this selection.
+    #[serde(skip)]
+    hosted_responses: BTreeMap<u64, PublicAnchor>,
 }
 
 impl Diagnostics {

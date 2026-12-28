@@ -17,6 +17,19 @@ pub struct Binding {
     pub send: Option<PublicAnchor>,
 }
 
+/// Context from one native transcript. Only matching a measured member
+/// supplies an owner or an amount. The numeric boundary lets us detect an
+/// intervening input even when the earlier step is absent from this file.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Witness {
+    pub subject: PublicAnchor,
+    pub input: Option<u64>,
+    pub interval: Option<PublicAnchor>,
+    pub response: Option<PublicAnchor>,
+    pub tools: Vec<PublicAnchor>,
+}
+
 /// The tool key deliberately excludes the planner step. Otherwise a
 /// moved call could be charged twice when the response ID disappears.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,60 +66,19 @@ pub(super) fn check_bindings(
     records: &HashMap<String, EventEnvelope>,
     subjects: &HashMap<PublicAnchor, &HostedMember>,
 ) -> Result<(), &'static str> {
-    let mut launches = HashMap::new();
+    let mut ledger = Ledger::default();
     for event in records.values() {
-        if let Some(crate::outcomes::Fact::T3Run(run)) = crate::outcomes::fact(event)
-            && run.runtime_id.as_deref() == Some(crate::execution::ANTIGRAVITY_RUNTIME)
-        {
-            for subject in &run.subjects {
-                launches.insert(subject, &run.host_run);
-            }
-        }
+        ledger.observe(event)?;
     }
-    let mut tools = HashMap::new();
-    let mut intervals = HashMap::new();
-    let mut segments = HashMap::new();
-    let mut owners = HashMap::new();
-    for o in records.values().filter_map(origin) {
-        if !subjects
-            .get(&o.subject)
-            .is_some_and(|m| m.runtime_id == crate::execution::ANTIGRAVITY_RUNTIME)
-        {
-            return Err("missing_hosted_member");
-        }
-        for tool in &o.tools {
-            if tools
-                .insert(tool, &o.subject)
-                .is_some_and(|id| id != &o.subject)
-            {
-                return Err("conflicting_response_binding");
-            }
-        }
-        if let Some(interval) = &o.interval {
-            if intervals
-                .insert(&o.subject, interval)
-                .is_some_and(|old| old != interval)
-            {
-                return Err("conflicting_response_binding");
-            }
-            if let Some(&host) = launches.get(&o.subject)
-                && (segments
-                    .insert(host, interval)
-                    .is_some_and(|old| old != interval)
-                    || owners.insert(interval, host).is_some_and(|old| old != host))
-            {
-                return Err("invalid_t3_timeline");
-            }
-        }
-    }
-    let mut answers = HashMap::new();
-    let mut steps = HashMap::new();
+    // A selected binding and its ACP launch must be local to this Run.
+    // Context witnesses may describe steps measured in a different Run.
     let mut sends = HashMap::new();
     let mut hosts = HashMap::new();
     for event in records.values() {
-        let (subject, response, send) = match host_fact(event) {
-            Some(ExecutionFact::PlannerBinding(b)) => (&b.subject, &b.response, b.send.as_ref()),
-            Some(ExecutionFact::GeminiResponse(r)) => (&r.subject, &r.response, None),
+        let (subject, send) = match host_fact(event) {
+            Some(ExecutionFact::PlannerOrigin(o)) => (&o.subject, None),
+            Some(ExecutionFact::PlannerBinding(b)) => (&b.subject, b.send.as_ref()),
+            Some(ExecutionFact::GeminiResponse(r)) => (&r.subject, None),
             _ => continue,
         };
         if !subjects
@@ -115,17 +87,11 @@ pub(super) fn check_bindings(
         {
             return Err("missing_hosted_member");
         }
-        if answers
-            .insert(response, subject)
-            .is_some_and(|old| old != subject)
-            || steps
-                .insert(subject, response)
-                .is_some_and(|old| old != response)
-        {
-            return Err("conflicting_response_binding");
-        }
         if let Some(send) = send {
-            let host = *launches.get(subject).ok_or("invalid_t3_timeline")?;
+            let host = ledger.0[subject]
+                .host
+                .as_ref()
+                .ok_or("invalid_t3_timeline")?;
             if hosts.insert(host, send).is_some_and(|old| old != send)
                 || sends.insert(send, host).is_some_and(|old| old != host)
             {
@@ -133,7 +99,7 @@ pub(super) fn check_bindings(
             }
         }
     }
-    Ok(())
+    ledger.check()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -318,4 +284,118 @@ pub fn reconcile(
         }
     }
     (closed, conflicts)
+}
+
+/// Cross-file joins must be independent of import and scan order. A
+/// fragment can disclose an identity before or after the actual member.
+#[derive(Default, Serialize, Deserialize)]
+pub(crate) struct Ledger(HashMap<PublicAnchor, Step>);
+
+#[derive(Default, Serialize, Deserialize)]
+struct Step {
+    position: Option<u64>,
+    host: Option<PublicAnchor>,
+    last_input: Option<u64>,
+    intervals: BTreeSet<PublicAnchor>,
+    responses: BTreeSet<PublicAnchor>,
+    tools: BTreeSet<PublicAnchor>,
+}
+
+impl Ledger {
+    pub(crate) fn observe(&mut self, event: &EventEnvelope) -> Result<(), &'static str> {
+        use crate::identity::RecordKey;
+        if let Some(crate::outcomes::Fact::T3Run(run)) = crate::outcomes::fact(event)
+            && run.runtime_id.as_deref() == Some(crate::execution::ANTIGRAVITY_RUNTIME)
+        {
+            for id in &run.subjects {
+                let step = self.0.entry(id.clone()).or_default();
+                if step
+                    .host
+                    .replace(run.host_run.clone())
+                    .is_some_and(|old| old != run.host_run)
+                {
+                    return Err("invalid_t3_timeline");
+                }
+            }
+            for w in &run.planner {
+                let step = self.0.entry(w.subject.clone()).or_default();
+                step.last_input = step.last_input.max(w.input);
+                step.intervals.extend(w.interval.iter().cloned());
+                step.responses.extend(w.response.iter().cloned());
+                step.tools.extend(w.tools.iter().cloned());
+            }
+        }
+        match host_fact(event) {
+            Some(ExecutionFact::HostedMember(m))
+                if m.runtime_id == crate::execution::ANTIGRAVITY_RUNTIME =>
+            {
+                if let Ok(RecordKey::Antigravity { step, .. }) = RecordKey::decode(&m.record_id) {
+                    self.0.entry(m.subject()).or_default().position = Some(step);
+                }
+            }
+            Some(ExecutionFact::PlannerOrigin(o)) => {
+                let step = self.0.entry(o.subject.clone()).or_default();
+                step.intervals.extend(o.interval.iter().cloned());
+                step.tools.extend(o.tools.iter().cloned());
+            }
+            Some(ExecutionFact::PlannerBinding(b)) => {
+                self.0
+                    .entry(b.subject.clone())
+                    .or_default()
+                    .responses
+                    .insert(b.response.clone());
+            }
+            Some(ExecutionFact::GeminiResponse(r)) => {
+                self.0
+                    .entry(r.subject.clone())
+                    .or_default()
+                    .responses
+                    .insert(r.response.clone());
+            }
+            _ => (),
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check(&self) -> Result<(), &'static str> {
+        let mut identities = HashMap::new();
+        let mut segments = HashMap::new();
+        let mut owners = HashMap::new();
+        let mut earliest = HashMap::new();
+        for (id, step) in &self.0 {
+            // Unselected steps constrain a measured identity but do not
+            // acquire owners or make unrelated unmeasured rows billable.
+            for identity in step.responses.iter().chain(&step.tools) {
+                if let Some((other, measured)) =
+                    identities.insert(identity, (id, step.position.is_some()))
+                    && other != id
+                    && (measured || step.position.is_some())
+                {
+                    return Err("conflicting_response_binding");
+                }
+            }
+            let Some(position) = step.position else {
+                continue;
+            };
+            if step.responses.len() > 1 || step.intervals.len() > 1 {
+                return Err("conflicting_response_binding");
+            }
+            let Some(host) = &step.host else { continue };
+            let (first, boundary) = earliest.entry(host).or_insert((position, None));
+            *first = (*first).min(position);
+            *boundary = (*boundary).max(step.last_input);
+            if boundary.is_some_and(|n| n >= *first) {
+                return Err("invalid_t3_timeline");
+            }
+            if let Some(interval) = step.intervals.first()
+                && (segments
+                    .insert(host, interval)
+                    .is_some_and(|old| old != interval)
+                    || owners.insert(interval, host).is_some_and(|old| old != host))
+            {
+                return Err("invalid_t3_timeline");
+            }
+        }
+        Ok(())
+    }
 }

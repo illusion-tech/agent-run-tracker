@@ -400,7 +400,7 @@ pub struct TelemetryDb {
 // Layout 39 reconciles hosted request gaps and tool retry attribution.
 // Layout 40 retains the same ownership checks for subsequent incremental imports.
 // Layout 41 rechecks Desktop ownership and withholds unproven CLI prefixes.
-const CACHE_SCHEMA_VERSION: u32 = 41;
+const CACHE_SCHEMA_VERSION: u32 = 42;
 
 /// The fewest hexadecimal digits by which the cache resolves an abbreviated
 /// commit link: Git's shortest default abbreviation.
@@ -433,9 +433,11 @@ impl Admission {
             Some(crate::identity::CODEX_CLI | crate::identity::CODEX_DESKTOP)
         ) || crate::execution::member(event).is_some()
             || crate::codex_meter::fact(event).is_some()
+            || crate::observations::planner::origin(event).is_some()
+            || crate::observations::planner::binding(event).is_some()
             || matches!(
                 crate::outcomes::fact(event),
-                Some(crate::outcomes::Fact::T3Run(_))
+                Some(crate::outcomes::Fact::T3Run(_) | crate::outcomes::Fact::CodexTurn { .. })
             )
     }
 

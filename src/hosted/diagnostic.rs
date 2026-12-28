@@ -122,6 +122,7 @@ impl Reason {
             "conflicting_history" => Self::Rule("conflicting_history"),
             "cyclic_history" => Self::Rule("cyclic_history"),
             "ambiguous_usage_overlap" => Self::Overlap,
+            "conflicting_response_binding" => Self::Rule("conflicting_response_binding"),
             _ => Self::Held,
         }
     }

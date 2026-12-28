@@ -125,6 +125,7 @@ pub(super) fn launch_event(
     ordinal: u64,
     engine: Option<(&str, &str)>,
     events: &[EventEnvelope],
+    planner: Vec<observations::planner::Witness>,
     now: i64,
 ) -> EventEnvelope {
     let mut subjects: Vec<_> = events
@@ -146,6 +147,7 @@ pub(super) fn launch_event(
         runtime_id: engine.map(|(id, _)| id.to_owned()),
         instance: engine.map(|(id, i)| observations::instance(id, i)),
         subjects,
+        planner,
     };
     ExecutionFact::Outcome(Box::new(Fact::T3Run(row))).event(run, now)
 }
@@ -492,6 +494,8 @@ struct Checked {
     selection: String,
     codex: Vec<(Selection, crate::codex::Diagnostics)>,
     bindings: Vec<String>,
+    witnesses: super::Witnesses,
+    planner: Vec<observations::planner::Witness>,
 }
 
 struct Reader<'a> {
@@ -551,8 +555,8 @@ impl Reader<'_> {
             self.target,
             self.held,
             &log,
-            &mut output.events,
-            output.codex.as_ref(),
+            (&mut output.events, output.codex.as_ref()),
+            &mut checked.witnesses,
             self.cli,
         )?;
         let mut details = json!({});
@@ -629,6 +633,13 @@ impl Reader<'_> {
                     g.acp_send.clone_from(&acp_send);
                     g.refresh(raw.to_owned(), false, Some(&witnessed), cli)?;
                     self.native(file, producer, &g, checked)?;
+                    // One transcript per launch, even with multiple selected steps.
+                    if checked.planner.is_empty() {
+                        checked.planner = g.origins.into_values().collect();
+                        checked
+                            .planner
+                            .sort_unstable_by(|a, b| a.subject.cmp(&b.subject));
+                    }
                 }
             }
             _ => return Err(err(Reason::Runtime)),
@@ -660,6 +671,7 @@ impl Reader<'_> {
                             | ExecutionFact::Outcome(_)
                     }
             ) {
+                checked.witnesses.observe(&event);
                 checked.held.insert(event.ingest_event_id.clone(), event);
             }
         }
@@ -721,6 +733,14 @@ impl Reader<'_> {
                     ordinal,
                     engine,
                     rows,
+                    super::Witnesses::retain(
+                        &mut checked.witnesses.planner,
+                        &PublicAnchor::derive(
+                            "art-t3-run-v1",
+                            &launch_id(&p.thread.thread_id, ordinal),
+                        ),
+                        std::mem::take(&mut checked.planner),
+                    ),
                     crate::now_ms(),
                 );
                 checked.events.push(row);

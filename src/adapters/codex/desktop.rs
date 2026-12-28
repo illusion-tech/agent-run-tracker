@@ -989,7 +989,7 @@ impl<'a> Rollout<'a> {
                 }
                 events.push(event.clone());
             }
-            if defer_usage {
+            if defer_usage || self.hosted.is_some() {
                 diag.desktop_requests.insert(response.at.ordinal, event);
             }
         }
@@ -1034,6 +1034,14 @@ impl<'a> Rollout<'a> {
         }
         diag.preview = std::mem::take(&mut self.preview);
         if let Some(scope) = &self.hosted {
+            if let Some(thread) = &self.thread {
+                for (id, &index) in &self.response_ids {
+                    diag.hosted_responses.insert(
+                        self.responses[index].at.ordinal,
+                        crate::observations::codex_response(thread, id),
+                    );
+                }
+            }
             diag.hosted_tools = self.project_tools(scope, diag);
         } else {
             for (key, call) in &self.calls {
