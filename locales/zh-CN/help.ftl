@@ -44,7 +44,7 @@ arg-ingest-claude-code-source-anchor = 上游会话 ID。须与转录中的 sess
 arg-ingest-claude-code-until-ms = 可选：只导入起点 <= until_ms 的请求（Unix 毫秒，含边界）。
 arg-ingest-codex-primary-source = 已核实的 Codex 0.179.0 根线程主计量来源。可选 codex_desktop_jsonl 或 codex_cli_jsonl。
 arg-ingest-codex-execution-id = Codex CLI 执行实例标识。同一线程的每次 exec / exec resume 输出须各取一个稳定值。只发布其摘要。
-arg-ingest-codex-finalize = 仅用于已停止增长的 Desktop 日志。以未知状态记录未返回的工具。
+arg-ingest-codex-finalize = 仅用于已停止增长的 Desktop 日志。将无结果的调用从待定转为未知。结果晚到时可按原区间补导。
 arg-ingest-codex-from-ordinal = Desktop 起始序号（含）。保留此前的上下文和累计基线。
 arg-ingest-codex-source-anchor = 上游会话 ID。仅在日志不含会话 ID 时需要。只发布其摘要。
 arg-ingest-codex-to-ordinal = Desktop 最后序号（含）。选中调用的结果可以晚于此序号。

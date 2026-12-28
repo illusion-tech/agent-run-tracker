@@ -511,8 +511,8 @@ Set `$status` to the actual outcome: `succeeded`, `failed`, `cancelled`,
 | --- | --- |
 | Coverage is confirmed | `--completeness complete` |
 | Only the request that ran a regular import, or the open turn of a cloud session, is still pending | `--completeness partial --gap-reason uncollected_tail` |
-| A guarded tool attempt is pending, unknown or disputed | `--completeness partial --gap-reason unresolved_tool_results` |
-| A regular import still reports pending requests or tools | `--completeness partial --gap-reason missing_response_records` |
+| A direct Codex Desktop or guarded tool attempt is pending, unknown or disputed | `--completeness partial --gap-reason unresolved_tool_results` |
+| A regular import still reports missing model responses or pending units of another adapter | `--completeness partial --gap-reason missing_response_records` |
 | No reader supports the export | `--completeness partial --gap-reason unsupported_harness_adapter` |
 | Another known gap | `--completeness partial` with a specific code, such as `missing_usage` or `uncertain_run_boundary` |
 | Coverage cannot be assessed | `--completeness unknown` with a reason |

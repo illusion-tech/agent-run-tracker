@@ -34,8 +34,8 @@ any other.
 Version 0.11.0 cannot validate T3 Code Desktop or read the new
 `execution_evidence` event. Upgrade readers and validators, then move the
 data repository pin before publishing either change. Rebuild the local
-projection for layout 42. Writers refresh the derived claim catalog at
-version 16. Released v3 events, their identities and v1 link
+projection for layout 43. Writers refresh the derived claim catalog at
+version 17. Released v3 events, their identities and v1 link
 bindings require no migration. A Run without an explicit root declaration
 keeps that field absent. Its models and file formats cannot establish the
 missing declaration.
@@ -131,8 +131,8 @@ revert evidence. Code Mode result decoding still requires 0.180.0.
 Existing observations retain their meaning. Re-preview the source
 before adding newly supported evidence. Require
 `guarded_import.native_tools = "scoped_attempts"` on the Codex source. The member projection stores verified thread and position
-references. Layout 42 stores admission claims for shared prefixes and
-planner evidence alongside per-task launch coverage. Rebuild even if
+references. Layout 43 stores admission claims for shared prefixes, direct
+tools and planner evidence alongside per-task launch coverage. Rebuild even if
 you used an earlier development layout.
 Direct Desktop imports keep their ordinal keys. An existing ordinal
 claim, including a metadata revision, blocks a second owner in either
@@ -238,6 +238,29 @@ example, fails as `unsupported_opencode_generation`. A source that ART no longer
 writes fails as a retired source. When a harness changes its store or its exports,
 a new adapter version supports the new generation. Harness versions older than the
 supported range stay unsupported.
+
+## Direct Codex tool evidence
+
+The [native session reader](sources/codex_desktop_jsonl.md#pending-tools-and-the-last-line)
+extends v3 `tool_call_completed` with the `pending` status, a scoped
+`native_item_id` digest and `:tool:<stage>` result keys. A consumer that
+counts each line as another attempt will overcount. Upgrade readers and
+validators, update the data repository pin and run `art sync rebuild`
+before publishing from new collectors. Check `sources[].direct_tools` for
+`codex-desktop-tools-1` in the JSON capabilities of `openai/codex/desktop`.
+The separate `codex exec --json`
+reader and guarded tool facts keep their existing contracts.
+
+Rebuild includes recorded historical calls in task outcomes. It preserves
+their status and time, including intervals that older collectors measured
+from text alone. New observations require a verified outcome for an end
+time. An unresolved call also blocks complete closure of a still-open Run.
+An unchanged older record can replay. If a new result would change a
+published call that lacks the digest, ART refuses with
+`unverified_desktop_tool`. A position alone cannot establish the match.
+Rebuild cannot recover a call omitted by an earlier writer. Import the
+authorized native log for the original Run and interval if still available.
+Appending evidence never rewrites a previous Run-end declaration.
 
 ## Published records keep their meaning
 

@@ -5,6 +5,9 @@ Reads the native session log (rollout) of Codex Desktop, for the harness
 [`codex_cli_jsonl`](codex_cli_jsonl.md), and the reader tells the two formats
 apart.
 
+The direct reader uses `codex-desktop-tools-1` for tools with a stable native
+join key. Other direct records retain `codex-desktop-0.1`.
+
 ```sh
 art --json ingest inspect codex --file "$log" --from-ordinal "$first" --to-ordinal "$last"
 art --json ingest codex --file "$log" --from-ordinal "$first" --to-ordinal "$last"
@@ -73,7 +76,8 @@ selected. Give separate Runs disjoint ranges.
   before the selected range is projected.
 
 Preview and import report the first and last position of the log, `gap_reasons`,
-`pending_tools` and `incomplete_tail`.
+`pending_tools` and `incomplete_tail`. For a direct import, check
+[`native_tools`](#pending-tools-and-the-last-line) for the outcome counts.
 [Preview](../cli-design.md#preview-identity-and-selection) also reports the
 engine, `session_meta.payload.cli_version`, when it is consistent. The top-level
 ordinals describe the entire log. The ordinals under `range` describe the
@@ -197,13 +201,30 @@ selection. The ordinary direct reader retains the policy below.
 
 ### Pending tools and the last line
 
-- A call with a join key is pending until its output states a structured
-  outcome.
-- An unfinished last JSON line is reported as `incomplete_tail`.
+An ordinary import persists the initiation immediately. Preview and import
+report `native_tools` for the selection, with one attempt per initiation.
+The count `attempts` equals `confirmed + pending + unknown`. The top-level
+`pending_tools` repeats `pending`. Never add it to `attempts`.
 
-Import the growing log again with the same lower bound to complete both. Once
-the log has stopped growing, use `--finalize` on both commands. Calls without an
-outcome then become partial records, and an unfinished line fails.
+| Native evidence | Classification | What can resolve it |
+| --- | --- | --- |
+| No result yet or an explicit running state | `pending` | A matched result |
+| Text only or an unmapped result | `unknown` | A matched structured outcome |
+| Finalized without a result | `unknown` and `missing_tool_result` | A matched structured outcome |
+| Verified success, failure, cancellation or timeout | `confirmed` | A contradictory terminal fails the import |
+
+Check both unresolved counts. A successful work outcome can coexist with
+incomplete evidence. Use `run end --status succeeded --completeness partial
+--gap-reason unresolved_tool_results` in that case. Declare any missing
+model responses separately. Use the actual work status.
+
+Reimport the original initiation range with the same `--run` and month,
+even after the Run ended. A result outside the range can improve the original
+call. Importing only the result range cannot claim it. A statusless output
+provides no verified end time. The terminal time contributes once when known.
+An unfinished last JSON line sets `incomplete_tail`. Use `--finalize` on
+preview and import only after the log stops growing. An unfinished line
+then fails. Finalizing an open attempt supplies no evidence of success.
 
 ## Mapping
 
@@ -249,9 +270,9 @@ text of a result and the generation status of the call prove no success.
 - A structured outcome survives a later result without one. Two outcomes that
   contradict each other fail preview and import, even when one lies after the
   bound.
-- A call without a known outcome has `status = unknown` with the gap
-  `unknown_tool_status`, and `art report doctor` lists its Run. Without any
-  result it also has `missing_tool_result`.
+- An open call has `status = pending` with `pending_tool_result`. An
+  indeterminate result has `status = unknown` with `unknown_tool_status`.
+  Absence of a finished result also records `missing_tool_result`.
 - A result that lies before its call in time has the gap
   `invalid_tool_interval`.
 

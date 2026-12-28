@@ -56,7 +56,7 @@ use crate::schema::EventEnvelope;
 /// a reader, so a rule change never leaves results of the old rule behind.
 /// `tests::what_a_line_is_indexed_as_belongs_to_the_catalog_version` fails
 /// when the derivation changes without a new version.
-const CATALOG_VERSION: u32 = 16;
+const CATALOG_VERSION: u32 = 17;
 const CATALOG_FILE: &str = "catalog.sqlite";
 /// The stream of files that hold a cumulative record of no known stream.
 const SUSPECT_STREAM: &str = "";
@@ -907,8 +907,19 @@ mod tests {
             }
         })
         .to_string();
+        let native = crate::adapters::codex::parse_codex_jsonl(
+            &run,
+            None,
+            "prod",
+            None,
+            "0",
+            r#"{"type":"session_meta","payload":{"id":"th"}}
+{"type":"response_item","payload":{"type":"function_call","call_id":"c1","name":"lookup"}}"#,
+        )
+        .unwrap();
         let cases = [
             ("reading", reading.to_string()),
+            ("native tool", serde_json::to_string(&native[0]).unwrap()),
             (
                 "forged owner",
                 edited(&|v| v["counter_stream"]["owner_id"] = "forged".into()),
@@ -978,11 +989,15 @@ mod tests {
             .map(|(label, line)| (*label, indexed(line)))
             .collect();
         let expected: (u32, Vec<(&str, &str)>) = (
-            16,
+            17,
             vec![
                 (
                     "reading",
                     r#"claims=[id:codex_cli_jsonl:src_a69b32d57f1a6e9ead31b3687f1504e0:exe_8d19ad4f7b6c3571c72a51a8d87f7da7:rec:1] anchors=[codex_cli_jsonl/codex-usage:src_9734860a082e074b2c707dac72030b97 codex_cli_jsonl/src_a69b32d57f1a6e9ead31b3687f1504e0] streams=[{"source":"codex_cli_jsonl","source_anchor":"src_a69b32d57f1a6e9ead31b3687f1504e0","scope":"session_total","owner_id":"src_a69b32d57f1a6e9ead31b3687f1504e0","metric_name":"turn.completed.usage","dimensions_canonical":{},"counter_start_time":"0"}] unclassified=false"#,
+                ),
+                (
+                    "native tool",
+                    "claims=[id:codex_desktop_jsonl:src_9734860a082e074b2c707dac72030b97:ord:1 msg:art-desktop-tool:src_42e8ebb5abf4db2f4761191818d6da6a] anchors=[codex_desktop_jsonl/src_9734860a082e074b2c707dac72030b97] streams=[] unclassified=false",
                 ),
                 (
                     "forged owner",

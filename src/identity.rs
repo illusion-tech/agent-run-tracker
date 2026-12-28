@@ -221,6 +221,11 @@ pub enum OtlpRecord {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum DesktopRecord {
     Position(u64),
+    /// Stronger evidence about the single tool attempt at this position.
+    ToolUpdate {
+        ordinal: u64,
+        stage: u64,
+    },
     /// A verified branch can reuse ordinals. Its request has a scoped
     /// response identity. The log and local position live in its binding.
     Response(PublicAnchor),
@@ -535,6 +540,12 @@ impl RecordKey {
                     DesktopRecord::Position(ordinal) => {
                         out.extend(["ord".into(), ordinal.to_string()]);
                     }
+                    DesktopRecord::ToolUpdate { ordinal, stage } => out.extend([
+                        "ord".into(),
+                        ordinal.to_string(),
+                        "tool".into(),
+                        stage.to_string(),
+                    ]),
                     DesktopRecord::Response(subject) => {
                         out.extend(["response".into(), subject.to_string()])
                     }
@@ -703,6 +714,10 @@ impl RecordKey {
                     .ok_or_else(|| grammar(value, "<anchor>:…"))?;
                 let record = match tail {
                     ["ord", ordinal] => DesktopRecord::Position(number(ordinal)?),
+                    ["ord", ordinal, "tool", stage] => DesktopRecord::ToolUpdate {
+                        ordinal: number(ordinal)?,
+                        stage: number(stage)?,
+                    },
                     ["response", subject] => DesktopRecord::Response(PublicAnchor::parse(subject)?),
                     ["ord", ordinal, "metadata", revision] => DesktopRecord::Revision {
                         ordinal: number(ordinal)?,
@@ -939,7 +954,8 @@ impl RecordKey {
         match self {
             Self::CodexDesktop {
                 anchor,
-                record: DesktopRecord::Revision { ordinal, .. },
+                record:
+                    DesktopRecord::Revision { ordinal, .. } | DesktopRecord::ToolUpdate { ordinal, .. },
             } => Self::CodexDesktop {
                 anchor: anchor.clone(),
                 record: DesktopRecord::Position(*ordinal),
@@ -1023,6 +1039,12 @@ pub fn claims(event: &EventEnvelope) -> Vec<Claim> {
     }
     if let Some(f) = crate::outcomes::fact(event) {
         out.extend(f.claims());
+    }
+    if let Some(call) = crate::adapters::codex::tools::call_key(event) {
+        out.push(Claim::Message {
+            source: "art-desktop-tool".into(),
+            message: call.to_owned(),
+        });
     }
     if let Some(origin) = crate::observations::planner::origin(event) {
         for id in origin.tools.iter().chain(&origin.interval) {
@@ -1114,6 +1136,13 @@ mod tests {
         };
         vec![
             cli.clone(),
+            RecordKey::CodexDesktop {
+                anchor: anchor(),
+                record: DesktopRecord::ToolUpdate {
+                    ordinal: 3,
+                    stage: 2,
+                },
+            },
             RecordKey::CodexDesktop {
                 anchor: anchor(),
                 record: DesktopRecord::Revision {

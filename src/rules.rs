@@ -539,6 +539,11 @@ fn record_kind(event: &EventEnvelope, key: Option<&RecordKey>, out: &mut Vec<Vio
             DesktopRecord::Revision { ordinal, revision } => {
                 revision > ordinal && matches!(payload, EventPayload::RequestCompleted { .. })
             }
+            DesktopRecord::ToolUpdate { stage, .. } => {
+                matches!(stage, 1..=3)
+                    && crate::adapters::codex::tools::call_key(event).is_some()
+                    && crate::adapters::codex::tools::stage(event) == *stage
+            }
             DesktopRecord::Response(_) => matches!(
                 payload,
                 EventPayload::RequestCompleted { provenance, .. }
@@ -1261,6 +1266,10 @@ impl RunChecker {
         }
         // Validate the complete set, including held members and facts,
         // for every writer and on cold validation.
+        if let Err(code) = crate::adapters::codex::tools::check(self.identities.values()) {
+            self.violations
+                .push((0, Violation::new(code, "Codex Desktop 工具调用证据不一致")));
+        }
         if let Err(code) = crate::outcomes::check_run(&self.identities) {
             self.violations.push((
                 0,

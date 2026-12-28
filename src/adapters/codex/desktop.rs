@@ -21,7 +21,7 @@ mod code_mode;
 mod hosted;
 
 pub const SOURCE_NAME: &str = CODEX_DESKTOP;
-const ADAPTER_VERSION: &str = "codex-desktop-0.1";
+pub const ADAPTER_VERSION: &str = "codex-desktop-0.1";
 
 #[derive(Deserialize)]
 pub(super) struct Line<'a> {
@@ -183,14 +183,6 @@ struct Call {
 }
 
 impl Call {
-    fn has_publishable_result(&self, key: &ToolKey) -> bool {
-        self.outcome.is_some_and(|outcome| {
-            outcome.status != ToolStatus::Unknown
-                || self.unsupported
-                || matches!(key, ToolKey::Position(_))
-        })
-    }
-
     fn settle(&mut self, at: Position, status: ToolStatus) -> Result<(), String> {
         match self.outcome {
             Some(previous) if status == ToolStatus::Unknown || status == previous.status => {}
@@ -614,7 +606,7 @@ impl<'a> Rollout<'a> {
                     item.status.as_deref(),
                     Some("in_progress" | "running" | "queued" | "pending")
                 );
-                if self.hosted.is_some() && pending && item.success.is_some() {
+                if pending && item.success.is_some() {
                     return Err(format!("Codex Desktop 序号 {ordinal} 工具结果状态冲突"));
                 }
                 let status = tool_status(item.status.as_deref(), item.success, ordinal)?;
@@ -695,7 +687,7 @@ impl<'a> Rollout<'a> {
                 if self.hosted.is_some() {
                     self.observations
                         .add(call, result.at, result.status, result.pending);
-                } else {
+                } else if !result.pending {
                     call.settle(result.at, result.status)?;
                 }
             } else if result.requires_call
@@ -713,9 +705,9 @@ impl<'a> Rollout<'a> {
             && (matches!(
                 item.status.as_deref(),
                 Some("in_progress" | "queued" | "searching")
-            ) || (self.hosted.is_some()
-                && matches!(item.status.as_deref(), Some("pending" | "running"))));
-        if self.hosted.is_some() && pending && item.success.is_some() {
+            ) || matches!(item.status.as_deref(), Some("pending" | "running"))
+                || (self.hosted.is_none() && item.status.is_none() && item.success.is_none()));
+        if pending && item.success.is_some() {
             return Err(format!(
                 "Codex Desktop 序号 {} 工具结果状态冲突",
                 at.ordinal
@@ -864,25 +856,38 @@ impl<'a> Rollout<'a> {
         Ok(event)
     }
 
-    fn tool_event(&self, call: &Call) -> EventEnvelope {
-        let mut gaps = Vec::new();
-        if call.unsupported {
-            gaps.push("unsupported_tool_type");
-        }
-        let outcome = call.outcome.unwrap_or_else(|| {
-            gaps.push("missing_tool_result");
-            Outcome {
-                status: ToolStatus::Unknown,
-                ended_at_ms: None,
+    fn tool_event(&self, key: &ToolKey, call: &Call) -> EventEnvelope {
+        let digest = self.public_anchor.as_ref().and_then(|thread| match key {
+            ToolKey::Call(id) if !call.unsupported => {
+                Some(super::tools::call_digest(thread, "call", id))
             }
+            ToolKey::WebSearch(id) => Some(super::tools::call_digest(thread, "search", id)),
+            _ => None,
+        });
+        let mut outcome = call.outcome.unwrap_or(Outcome {
+            status: if self.filter.finalize {
+                ToolStatus::Unknown
+            } else {
+                ToolStatus::Pending
+            },
+            ended_at_ms: None,
         });
         if outcome.status == ToolStatus::Unknown {
-            gaps.push("unknown_tool_status");
+            // Merely seeing text does not establish an execution end.
+            outcome.ended_at_ms = None;
         }
-        if call.started_at_ms.is_none() || outcome.ended_at_ms.is_none() {
-            gaps.push("missing_timestamp");
-        } else if outcome.ended_at_ms < call.started_at_ms {
-            gaps.push("invalid_tool_interval");
+        let mut gaps = super::tools::gaps(
+            outcome.status,
+            call.outcome.is_none(),
+            call.started_at_ms,
+            outcome.ended_at_ms,
+        );
+        if call.unsupported {
+            gaps.insert(0, "unsupported_tool_type");
+        }
+        let mut provenance = self.provenance(MetricScope::RunSelf, &gaps);
+        if digest.is_some() {
+            provenance.adapter_version = super::tools::VERSION.into();
         }
         self.envelope(
             call.at,
@@ -890,7 +895,7 @@ impl<'a> Rollout<'a> {
                 tool_call_id: self
                     .key(DesktopRecord::Position(call.at.ordinal))
                     .entity(self.run),
-                native_item_id: None,
+                native_item_id: digest,
                 request_id: None,
                 parent_tool_call_id: None,
                 tool_name: call.name.clone(),
@@ -899,7 +904,7 @@ impl<'a> Rollout<'a> {
                 attempt_count: 1,
                 started_at_ms: call.started_at_ms,
                 ended_at_ms: outcome.ended_at_ms,
-                provenance: self.provenance(MetricScope::RunSelf, &gaps),
+                provenance,
             },
         )
     }
@@ -1044,16 +1049,17 @@ impl<'a> Rollout<'a> {
             }
             diag.hosted_tools = self.project_tools(scope, diag);
         } else {
+            let mut counts = super::tools::Counts::default();
             for (key, call) in &self.calls {
                 if self.filter.includes(call.at.ordinal) {
-                    if self.filter.finalize || call.has_publishable_result(key) {
-                        events.push(self.tool_event(call));
-                        diag.desktop_tool_ordinals.insert(call.at.ordinal);
-                    } else {
-                        diag.pending_tools += 1;
-                    }
+                    let event = self.tool_event(key, call);
+                    counts.observe(&event);
+                    events.push(event);
+                    diag.desktop_tool_ordinals.insert(call.at.ordinal);
                 }
             }
+            diag.pending_tools = counts.pending;
+            diag.native_tools = Some(counts);
         }
         for ev in events.iter() {
             let provenance = match &ev.payload {

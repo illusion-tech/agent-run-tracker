@@ -493,6 +493,8 @@ impl Text {
                 msg!(
                     self.lang,
                     "outcome-tools",
+                    attempts = self.number(o.tools.attempts),
+                    confirmed = self.number(o.tools.confirmed),
                     polls = n(Outcome::NonterminalPoll),
                     ok = n(Outcome::Succeeded),
                     failed = n(Outcome::Failed),
@@ -505,7 +507,9 @@ impl Text {
                 )
             } else {
                 format!(
-                    "succeeded={} failed={} cancelled={} timed_out={} pending={} unknown={} conflicts={} incomplete={} nonterminal_poll={}",
+                    "attempts={} confirmed={} succeeded={} failed={} cancelled={} timed_out={} pending={} unknown={} conflicts={} incomplete={} nonterminal_poll={}",
+                    o.tools.attempts,
+                    o.tools.confirmed,
                     n(Outcome::Succeeded),
                     n(Outcome::Failed),
                     n(Outcome::Cancelled),

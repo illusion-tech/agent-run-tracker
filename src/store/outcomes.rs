@@ -53,6 +53,7 @@ pub struct Rate {
 pub struct Tools {
     pub logical_calls: usize,
     pub attempts: usize,
+    pub confirmed: usize,
     pub results: BTreeMap<Outcome, usize>,
     pub unlinked_attempts: usize,
     pub timed_attempts: usize,
@@ -118,7 +119,67 @@ fn single(values: &BTreeSet<i64>) -> Option<i64> {
 }
 
 impl Accumulator {
+    fn tool_result(
+        &mut self,
+        run: &str,
+        state: Outcome,
+        count: usize,
+        start: Option<i64>,
+        end: Option<i64>,
+    ) {
+        let tools = &mut self.report.tools;
+        tools.attempts += count;
+        tools.confirmed += usize::from(state.confirmed()) * count;
+        tools.unresolved_results += usize::from(!state.resolved_tool()) * count;
+        *tools.results.entry(state).or_default() += count;
+        if let (Some(start), Some(end)) = (start, end) {
+            if end < start {
+                tools.timing_conflicts += 1;
+                return;
+            }
+            self.intervals
+                .entry(run.to_owned())
+                .or_default()
+                .push((start, end));
+            tools.timed_attempts += 1;
+            tools.cumulative_ms = Some(
+                tools
+                    .cumulative_ms
+                    .unwrap_or_default()
+                    .saturating_add(end.abs_diff(start)),
+            );
+        }
+    }
+
+    /// A native attempt has one ordinal entity, even with several observations.
+    /// Exclude these rows from the separate pass over other adapters' timings.
+    fn load_desktop(&mut self, db: &TelemetryDb, run: &str) -> rusqlite::Result<()> {
+        let mut query = db.conn.prepare_cached(
+            "SELECT substr(tool_call_id, length(run_id)+2), status, started_at_ms, ended_at_ms,
+                    attempt_count FROM tool_calls
+             WHERE run_id=?1 AND parent_tool_call_id IS NULL AND desktop_stage IS NOT NULL",
+        )?;
+        let mut rows = query.query([run])?;
+        while let Some(row) = rows.next()? {
+            let state = match row.get::<_, String>(1)?.as_str() {
+                "pending" => Outcome::Pending,
+                "succeeded" => Outcome::Succeeded,
+                "failed" => Outcome::Failed,
+                "timedout" => Outcome::TimedOut,
+                "cancelled" => Outcome::Cancelled,
+                _ => Outcome::Unknown,
+            };
+            self.tools.insert(row.get(0)?, (state, false));
+            let count: usize = row.get(4)?;
+            self.report.tools.logical_calls += 1;
+            self.report.tools.unlinked_attempts += count;
+            self.tool_result(run, state, count, row.get(2)?, row.get(3)?);
+        }
+        Ok(())
+    }
+
     pub fn load(&mut self, db: &TelemetryDb, run: &str) -> Result<(), String> {
+        self.load_desktop(db, run).map_err(|e| e.to_string())?;
         let mut requests = HashMap::<PublicAnchor, Request>::new();
         let mut attempts = HashMap::<PublicAnchor, Attempt>::new();
         let mut calls = BTreeSet::new();
@@ -173,33 +234,13 @@ impl Accumulator {
                     r.missing_start = true;
                 }
             }
-            let tools = &mut self.report.tools;
-            tools.attempts += 1;
             let state = a.states.resolve(Outcome::Pending);
             if let Some(key) = a.key {
                 self.tools.insert(key, (state, a.retry));
             }
-            tools.unresolved_results += usize::from(!state.resolved_tool());
-            *tools.results.entry(state).or_default() += 1;
-            if let (Some(s), Some(e)) = (single(&a.starts), single(&a.ends))
-                && e >= s
-            {
-                self.intervals
-                    .entry(run.to_owned())
-                    .or_default()
-                    .push((s, e));
-                tools.timed_attempts += 1;
-                tools.cumulative_ms = Some(
-                    tools
-                        .cumulative_ms
-                        .unwrap_or_default()
-                        .saturating_add(e.abs_diff(s)),
-                );
-            } else if a.starts.len() > 1
-                || a.ends.len() > 1
-                || !(a.starts.is_empty() || a.ends.is_empty())
-            {
-                tools.timing_conflicts += 1;
+            self.tool_result(run, state, 1, single(&a.starts), single(&a.ends));
+            if a.starts.len() > 1 || a.ends.len() > 1 {
+                self.report.tools.timing_conflicts += 1;
             }
         }
         if requests.is_empty() {

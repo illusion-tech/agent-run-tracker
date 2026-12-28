@@ -146,6 +146,8 @@ pub enum RunStatus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolStatus {
+    /// Direct Desktop observed an initiation without a finished result.
+    Pending,
     Succeeded,
     Failed,
     TimedOut,

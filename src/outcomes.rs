@@ -3,7 +3,7 @@
 use crate::execution::{self, ANTIGRAVITY_RUNTIME, CODEX};
 use crate::identity::{Claim, DesktopRecord, PublicAnchor, RecordKey};
 use crate::observations;
-use crate::schema::{EventEnvelope, EventPayload, ExecutionFact};
+use crate::schema::{EventEnvelope, EventPayload, ExecutionFact, ToolStatus};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -19,6 +19,19 @@ pub enum State {
     Incomplete,
     TimedOut,
     Cancelled,
+}
+
+impl From<ToolStatus> for State {
+    fn from(status: ToolStatus) -> Self {
+        match status {
+            ToolStatus::Pending => Self::Pending,
+            ToolStatus::Succeeded => Self::Succeeded,
+            ToolStatus::Failed => Self::Failed,
+            ToolStatus::TimedOut => Self::TimedOut,
+            ToolStatus::Cancelled => Self::Cancelled,
+            ToolStatus::Unknown => Self::Unknown,
+        }
+    }
 }
 
 /// Conflict is derived, never a terminal statement from one observer.
@@ -355,6 +368,19 @@ pub struct ToolProgress(HashMap<PublicAnchor, States>);
 
 impl ToolProgress {
     pub fn observe(&mut self, event: &EventEnvelope) {
+        // Both formats can coexist. A direct tool and every supplement
+        // share the ordinal entity, independently of producer or import order.
+        if let EventPayload::ToolCallCompleted {
+            tool_call_id,
+            status,
+            provenance,
+            ..
+        } = &event.payload
+            && provenance.source == crate::identity::CODEX_DESKTOP
+        {
+            let key = PublicAnchor::derive("art-direct-desktop-attempt-v1", tool_call_id);
+            self.0.entry(key).or_default().observe((*status).into());
+        }
         match fact(event) {
             Some(Fact::ToolAttempt { attempt, .. }) => {
                 self.0.entry(attempt.clone()).or_default();

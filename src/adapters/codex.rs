@@ -29,9 +29,11 @@ pub const ADAPTER_VERSION: &str = "codex-jsonl-0.3";
 
 mod desktop;
 mod projection;
+pub(crate) mod tools;
 mod totals;
 pub use desktop::SOURCE_NAME as DESKTOP_SOURCE;
 pub(crate) use desktop::model_label;
+pub use tools::VERSION as DESKTOP_TOOLS_VERSION;
 pub(crate) use totals::complete_summary_usage;
 
 /// The ordinal and revision of a Desktop response record, from its decoded
@@ -167,6 +169,9 @@ pub struct Diagnostics {
     pub first_ordinal: Option<u64>,
     pub last_ordinal: Option<u64>,
     pub pending_tools: usize,
+    /// Counts of selected direct Desktop initiations, partitioned by evidence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native_tools: Option<tools::Counts>,
     /// Only a guarded native read supplies scoped attempts in place of legacy tools.
     #[serde(skip)]
     pub hosted_tools: Option<HostedTools>,
