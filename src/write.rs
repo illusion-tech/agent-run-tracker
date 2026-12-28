@@ -467,7 +467,7 @@ impl<'r> RunTxn<'r> {
                     }
                 }
             }
-            for claim in identity::claims(event) {
+            for claim in crate::catalog::conflicting_claims(event) {
                 if let Some(owner) = self
                     .catalog
                     .other_owner(&claim, &open.path)

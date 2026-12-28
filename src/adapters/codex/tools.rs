@@ -52,6 +52,31 @@ pub(crate) fn call_key(e: &EventEnvelope) -> Option<&str> {
     }
 }
 
+pub(crate) fn is_direct(e: &EventEnvelope) -> bool {
+    matches!(&e.payload, EventPayload::ToolCallCompleted { provenance, .. }
+        if provenance.source == super::DESKTOP_SOURCE)
+}
+
+/// Direct tools do not carry a verified log. Compare their positions
+/// against each suffix, without equating two independently bound logs.
+pub(crate) fn suffix_position(e: &EventEnvelope) -> Option<String> {
+    if let Some(Fact::CodexToolPosition {
+        thread,
+        log: Some(_),
+        ordinal,
+        ..
+    }) = outcomes::fact(e)
+    {
+        return Some(outcomes::position_key(thread, None, *ordinal));
+    }
+    let member = crate::execution::member(e)?;
+    let history = member.history.as_ref()?;
+    let RecordKey::CodexDesktop { anchor, .. } = RecordKey::decode(&member.record_id).ok()? else {
+        return None;
+    };
+    Some(outcomes::position_key(&anchor, None, history.ordinal))
+}
+
 pub(crate) fn is_update(e: &EventEnvelope) -> bool {
     matches!(e.payload, EventPayload::ToolCallCompleted { .. })
         && matches!(
@@ -143,17 +168,27 @@ struct Attempt {
     terminal: Option<(ToolStatus, Option<i64>)>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+enum Direct {
+    // Without a native ID, only an exact replay by the same Run is safe.
+    Original(PublicAnchor),
+    Tracked(Attempt),
+}
+
 /// Direct and guarded imports must not count the same native position.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Ledger {
-    // A legacy tool owns its position but cannot authenticate supplements.
-    direct: HashMap<String, Option<Attempt>>,
+    direct: HashMap<String, Direct>,
     // The public fact ID identifies both the owning Run and the attempt.
     guarded: HashMap<String, String>,
+    suffixes: HashSet<String>,
 }
 
 impl Ledger {
     pub(crate) fn observe(&mut self, e: &EventEnvelope) -> Result<(), &'static str> {
+        if let Some(key) = suffix_position(e) {
+            self.suffixes.insert(key);
+        }
         if let Some(Fact::CodexToolPosition {
             thread,
             log,
@@ -197,12 +232,12 @@ impl Ledger {
             if *status == ToolStatus::Pending || is_update(e) {
                 return Err("invalid_desktop_tool");
             }
-            if self
+            let digest = crate::execution::record_digest(e);
+            let held = self
                 .direct
                 .entry(e.ingest_event_id.clone())
-                .or_default()
-                .is_some()
-            {
+                .or_insert_with(|| Direct::Original(digest.clone()));
+            if !matches!(held, Direct::Original(original) if *original == digest) {
                 return Err("conflicting_desktop_tool");
             }
             return Ok(());
@@ -234,20 +269,21 @@ impl Ledger {
             "codex-desktop-initiation-v1",
             &serde_json::to_string(&initiation(e)).map_err(|_| "invalid_desktop_tool")?,
         );
-        let attempt = self
-            .direct
-            .entry(key.described().encode())
-            .or_insert_with(|| {
-                Some(Attempt {
-                    call: call.clone(),
-                    initiation: initial.clone(),
-                    original: None,
-                    first_update: None,
-                    terminal: None,
+        let Direct::Tracked(attempt) =
+            self.direct
+                .entry(key.described().encode())
+                .or_insert_with(|| {
+                    Direct::Tracked(Attempt {
+                        call: call.clone(),
+                        initiation: initial.clone(),
+                        original: None,
+                        first_update: None,
+                        terminal: None,
+                    })
                 })
-            })
-            .as_mut()
-            .ok_or("conflicting_desktop_tool")?;
+        else {
+            return Err("conflicting_desktop_tool");
+        };
         if attempt.call != call || attempt.initiation != initial {
             return Err("conflicting_desktop_tool");
         }
@@ -288,7 +324,11 @@ impl Ledger {
         if self.direct.is_empty() && self.guarded.is_empty() {
             return Ok(());
         }
-        if self.guarded.keys().any(|key| self.direct.contains_key(key))
+        if self
+            .guarded
+            .keys()
+            .chain(&self.suffixes)
+            .any(|key| self.direct.contains_key(key))
             || requests.any(|key| {
                 self.direct.contains_key(key.as_ref()) || self.guarded.contains_key(key.as_ref())
             })
@@ -296,7 +336,10 @@ impl Ledger {
             return Err("conflicting_desktop_tool");
         }
         let mut calls = HashSet::new();
-        for attempt in self.direct.values().flatten() {
+        for tool in self.direct.values() {
+            let Direct::Tracked(attempt) = tool else {
+                continue;
+            };
             let base = attempt.original.ok_or("missing_desktop_tool")?;
             if !calls.insert(&attempt.call) || attempt.first_update.is_some_and(|rank| rank <= base)
             {
@@ -315,7 +358,7 @@ pub(crate) fn check<'a>(
     let mut ledger = Ledger::default();
     let mut seen = HashSet::new();
     for event in events.clone() {
-        if call_key(event).is_some() && !seen.insert(&event.ingest_event_id) {
+        if is_direct(event) && !seen.insert(&event.ingest_event_id) {
             return Err("duplicate_identity");
         }
         ledger.observe(event)?;

@@ -178,6 +178,11 @@ even beyond the bound.
   The `native` attempt and its positions are separate facts. Re-import
   the original range to add results to a partially closed Run. Never
   reassign a result to the Run that first sees the output.
+- A new position in the same verified log can describe the same
+  attempt. It cannot move the call to a different Run or rollback log.
+  Independent verified logs may use the same ordinal for distinct
+  calls. A direct tool lacks that proof and conflicts with a verified
+  suffix entry at the same thread and ordinal in either import order.
 - Publish only scoped references, positions, states and available timing.
   Do not copy a tool name, argument, command, output or raw identifier.
   A verified thread can identify the agent even when there is no
@@ -216,7 +221,9 @@ The count `attempts` equals `confirmed + pending + unknown`. The top-level
 A web search without an item ID can only be tracked by position. A
 nonterminal state alone leaves its outcome unknown. A nonterminal state
 and a `success` flag contradict each other, so preview and import reject
-the record with or without an ID.
+the record with or without an ID. Without an ID, the published search
+cannot accept a later state change. Replaying the same evidence in the
+original Run is safe. Repeating a line in the Run file is invalid.
 
 Check both unresolved counts. A successful work outcome can coexist with
 incomplete evidence. Use `run end --status succeeded --completeness partial

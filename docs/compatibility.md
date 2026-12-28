@@ -34,8 +34,8 @@ any other.
 Version 0.11.0 cannot validate T3 Code Desktop or read the new
 `execution_evidence` event. Upgrade readers and validators, then move the
 data repository pin before publishing either change. Rebuild the local
-projection for layout 45. Writers refresh the derived claim catalog at
-version 18. Released v3 events, their identities and v1 link
+projection for layout 46. Writers refresh the derived claim catalog at
+version 19. Released v3 events, their identities and v1 link
 bindings require no migration. A Run without an explicit root declaration
 keeps that field absent. Its models and file formats cannot establish the
 missing declaration.
@@ -131,7 +131,7 @@ revert evidence. Code Mode result decoding still requires 0.180.0.
 Existing observations retain their meaning. Re-preview the source
 before adding newly supported evidence. Require
 `guarded_import.native_tools = "scoped_attempts"` on the Codex source. The member projection stores verified thread and position
-references. Layout 45 stores admission claims for shared prefixes,
+references. Layout 46 stores admission claims for shared prefixes,
 direct and guarded tools, and planner evidence alongside per-task launch
 coverage. Rebuild even if you used an earlier development layout.
 Direct Desktop imports keep their ordinal keys. An existing ordinal
@@ -253,11 +253,20 @@ existing contracts.
 
 Rust callers using `TelemetryDb::ingest_events` must supply the original
 call before or in the same batch as any update. Rebuild development
-caches from layouts 43 and 44 before importing updates. Layout 45 retains
-both the original direct evidence and the positions of tools imported
-through T3. An orphan, a conflicting update or a second owner of the
-same position rejects the whole batch, including after reopening the
-database. A verified rollback log keeps its own positions.
+caches from layouts 43 through 45 before importing updates. Layout 46
+retains the original direct evidence, T3 call and attempt owners and
+the positions of verified rollback entries. An orphan, a conflicting
+update or a second owner rejects the whole batch, including after
+reopening the database. A tool without a native ID can be replayed
+only with the same Run and original evidence. Changing the importer
+alone is harmless.
+
+Two verified logs can reuse an ordinal for distinct calls. A direct
+tool has no verified log identity. Its thread and ordinal must therefore
+be free of T3 tools and verified rollback entries. If older imports
+overlap, reconcile them with the original sources before rebuilding.
+The upgrade never removes a published line or chooses one owner by
+file order.
 
 A metadata revision reserves the original response position even if
 the first import contains only the revision. Writers reject conflicting

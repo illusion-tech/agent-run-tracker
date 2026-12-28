@@ -30,6 +30,8 @@ struct Launch {
 pub(crate) struct Ownership {
     native: HashMap<String, Native>,
     tools: crate::adapters::codex::tools::Ledger,
+    tool_owners: HashMap<String, String>,
+    native_attempts: HashMap<PublicAnchor, (PublicAnchor, Option<PublicAnchor>)>,
     #[serde(default)]
     prefixes: HashMap<PublicAnchor, PublicAnchor>,
     #[serde(default)]
@@ -109,6 +111,32 @@ impl Ownership {
 
     pub(crate) fn observe(&mut self, event: &EventEnvelope) -> Result<(), &'static str> {
         self.tools.observe(event)?;
+        if let Some(fact) = outcomes::fact(event) {
+            for claim in fact.tool_owners() {
+                if self
+                    .tool_owners
+                    .insert(claim.key(), event.run_id.clone())
+                    .is_some_and(|owner| owner != event.run_id)
+                {
+                    return Err("conflicting_desktop_tool");
+                }
+            }
+            // An initiation can move in a new snapshot of the same log.
+            // A different branch cannot take over its scoped native ID.
+            if let Fact::CodexToolPosition {
+                attempt,
+                thread,
+                log,
+                ..
+            } = fact
+                && self
+                    .native_attempts
+                    .insert(attempt.clone(), (thread.clone(), log.clone()))
+                    .is_some_and(|(t, l)| t != *thread || l != *log)
+            {
+                return Err("conflicting_tool_call");
+            }
+        }
         self.planners.observe(event)?;
         if let Some(Fact::CodexTurn { prefix, .. }) = outcomes::fact(event) {
             for (key, digest) in prefix {

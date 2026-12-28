@@ -108,6 +108,12 @@ are described on their GitHub Release pages.
   before or alongside each update. An orphan or conflicting result
   rejects the entire batch. The API also rejects a tool position already
   counted through the other import path (direct Desktop or T3).
+  This includes a direct tool at the same thread and ordinal as a
+  verified rollback entry. Independent verified logs can still reuse
+  ordinals. A T3 call stays with its original Run if its position changes.
+  For tools without a native ID, including some web searches, a changed
+  record or owner now fails validation and rebuild. Check conflicting
+  source snapshots before retrying. Existing Run files stay unchanged.
   Response metadata revisions reserve the original position at write
   time. A running web search with a terminal flag now fails preview and
   import even without an ID. Previously published outcomes stay as recorded.
@@ -116,11 +122,11 @@ are described on their GitHub Release pages.
   projection with `art sync rebuild`. Existing Run files and links stay as
   written. Older Runs have no declared root runtime. Historical default
   statuses do not count as confirmation in the new outcome report.
-  Refresh the projection to layout 45. For member changes and work results,
+  Refresh the projection to layout 46. For member changes and work results,
   review the files and dependencies with `publish --dry-run` and confirm
   with `--expect-scope`. Keep the original cohort and acceptance snapshot.
   Compare the new member totals separately from historical Run labels.
-  The claim catalog refreshes to version 18. Validation and rebuild
+  The claim catalog refreshes to version 19. Validation and rebuild
   reject attempts assigned to another Run's logical tool call. Before
   sharing Codex tool positions, verify that all readers support the new
   `codex_tool_position` observation. The writer advertises
