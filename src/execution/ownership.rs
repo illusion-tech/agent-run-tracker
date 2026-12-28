@@ -12,10 +12,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 struct Native {
     // Ordinary Desktop record IDs cannot establish branch identity.
     positions: HashMap<String, String>,
-    // The entity includes the initiating Run and position. A result
-    // can refine that entity, even when projected in another batch.
-    #[serde(default)]
-    tools: HashMap<String, String>,
     bound: HashSet<String>,
     summary: bool,
 }
@@ -31,6 +27,7 @@ struct Launch {
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct Ownership {
     native: HashMap<String, Native>,
+    tools: crate::adapters::codex::tools::Ledger,
     #[serde(default)]
     prefixes: HashMap<PublicAnchor, PublicAnchor>,
     #[serde(default)]
@@ -109,6 +106,7 @@ impl Ownership {
     }
 
     pub(crate) fn observe(&mut self, event: &EventEnvelope) -> Result<(), &'static str> {
+        self.tools.observe(event)?;
         self.planners.observe(event)?;
         if let Some(Fact::CodexTurn { prefix, .. }) = outcomes::fact(event) {
             for (key, digest) in prefix {
@@ -168,19 +166,10 @@ impl Ownership {
         {
             let thread = self.native.entry(anchor.to_owned()).or_default();
             match &event.payload {
-                EventPayload::ToolCallCompleted { tool_call_id, .. } => {
-                    if let Some(call) = crate::adapters::codex::tools::call_key(event)
-                        && thread
-                            .tools
-                            .insert(call.to_owned(), tool_call_id.clone())
-                            .is_some_and(|old| old != *tool_call_id)
-                    {
-                        return Err("conflicting_desktop_tool");
-                    }
-                }
-                EventPayload::RequestCompleted { provenance, .. }
-                    if provenance.scope == MetricScope::Request =>
-                {
+                EventPayload::RequestCompleted { provenance, .. } => {
+                    thread.summary |= provenance.scope == MetricScope::RunSelf;
+                    // A position may hold a legacy summary as well as a
+                    // request. Neither can serve as a tool initiation.
                     if let Ok(
                         k @ RecordKey::CodexDesktop {
                             record: DesktopRecord::Position(_) | DesktopRecord::Revision { .. },
@@ -195,11 +184,6 @@ impl Ownership {
                         return Err("conflicting_host_claim");
                     }
                 }
-                EventPayload::RequestCompleted { provenance, .. }
-                    if provenance.scope == MetricScope::RunSelf =>
-                {
-                    thread.summary = true
-                }
                 EventPayload::DesktopUsage { usage: Some(_), .. } => thread.summary = true,
                 _ => (),
             }
@@ -209,8 +193,12 @@ impl Ownership {
 
     pub(crate) fn check(&self) -> Result<(), &'static str> {
         self.branches.check()?;
+        self.tools.check()?;
         self.planners.check()?;
         for thread in self.native.values() {
+            if thread.positions.keys().any(|key| self.tools.claims(key)) {
+                return Err("conflicting_desktop_tool");
+            }
             if !thread.bound.is_empty()
                 && (thread.summary || thread.positions.keys().any(|k| !thread.bound.contains(k)))
             {

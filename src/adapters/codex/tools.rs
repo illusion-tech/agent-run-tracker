@@ -111,45 +111,49 @@ pub(crate) fn stage(e: &EventEnvelope) -> u64 {
     }
 }
 
-fn same_initiation(a: &EventEnvelope, b: &EventEnvelope) -> bool {
-    let mut copy = a.clone();
-    let (
-        EventPayload::ToolCallCompleted {
-            status,
-            ended_at_ms,
-            provenance,
-            ..
-        },
-        EventPayload::ToolCallCompleted {
-            status: next,
-            ended_at_ms: end,
-            provenance: p,
-            ..
-        },
-    ) = (&mut copy.payload, &b.payload)
-    else {
-        return false;
-    };
-    *status = *next;
-    *ended_at_ms = *end;
-    provenance.completeness = p.completeness;
-    provenance.gap_reason.clone_from(&p.gap_reason);
-    copy.ingest_event_id.clone_from(&b.ingest_event_id);
-    copy.same_record(b)
+// Every field other than the result, its revision key and the reporting
+// producer belongs to the original initiation. Use the same normalization
+// for CLI replay and the compact proof kept in the projection.
+fn initiation(e: &EventEnvelope) -> EventEnvelope {
+    let mut initial = e.clone();
+    initial.ingest_event_id.clear();
+    if let EventPayload::ToolCallCompleted {
+        status,
+        ended_at_ms,
+        provenance,
+        ..
+    } = &mut initial.payload
+    {
+        *status = ToolStatus::Pending;
+        *ended_at_ms = None;
+        provenance.producer_instance_id.clear();
+        provenance.completeness = Completeness::Partial;
+        provenance.gap_reason = None;
+    }
+    initial
 }
 
-/// Validate the entire evidence set, independent of file or insertion order.
-/// A supplement cannot create a call or change the original member.
-pub(crate) fn check<'a>(
-    events: impl Iterator<Item = &'a EventEnvelope>,
-) -> Result<(), &'static str> {
-    let mut originals = HashMap::new();
-    let mut seen = HashSet::new();
-    let mut positions = HashMap::new();
-    let mut changes = Vec::new();
-    for e in events {
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Attempt {
+    call: PublicAnchor,
+    initiation: PublicAnchor,
+    original: Option<u64>,
+    first_update: Option<u64>,
+    terminal: Option<(ToolStatus, Option<i64>)>,
+}
+
+/// Indexed by the public position, independent of Run and result stage.
+/// A legacy tool owns its position but cannot authenticate supplements.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Ledger(HashMap<String, Option<Attempt>>);
+
+impl Ledger {
+    pub(crate) fn claims(&self, position: &str) -> bool {
+        self.0.get(position).is_some_and(Option::is_some)
+    }
+
+    pub(crate) fn observe(&mut self, e: &EventEnvelope) -> Result<(), &'static str> {
         let EventPayload::ToolCallCompleted {
-            tool_call_id,
             request_id,
             parent_tool_call_id,
             attempt_count,
@@ -160,58 +164,130 @@ pub(crate) fn check<'a>(
             ..
         } = &e.payload
         else {
-            continue;
+            return Ok(());
         };
-        if provenance.source != super::DESKTOP_SOURCE || provenance.adapter_version != VERSION {
-            if *status == ToolStatus::Pending
-                || (provenance.source == super::DESKTOP_SOURCE && is_update(e))
-            {
+        if provenance.source != super::DESKTOP_SOURCE {
+            return if *status == ToolStatus::Pending {
+                Err("invalid_desktop_tool")
+            } else {
+                Ok(())
+            };
+        }
+        if provenance.adapter_version != VERSION {
+            if *status == ToolStatus::Pending || is_update(e) {
                 return Err("invalid_desktop_tool");
             }
-            continue;
+            if self
+                .0
+                .entry(e.ingest_event_id.clone())
+                .or_default()
+                .is_some()
+            {
+                return Err("conflicting_desktop_tool");
+            }
+            return Ok(());
         }
-        let call = call_key(e).ok_or("missing_desktop_tool_identity")?;
-        if !seen.insert(&e.ingest_event_id) {
-            return Err("duplicate_identity");
-        }
-        let expected = gaps(*status, stage(e) <= 1, *started_at_ms, *ended_at_ms);
+
+        let call = PublicAnchor::parse(call_key(e).ok_or("missing_desktop_tool_identity")?)
+            .map_err(|_| "invalid_desktop_tool")?;
+        let rank = stage(e);
+        let expected = gaps(*status, rank <= 1, *started_at_ms, *ended_at_ms);
         let completeness = if expected.is_empty() {
             Completeness::Complete
         } else {
             Completeness::Partial
         };
-        if PublicAnchor::parse(call).is_err()
-            || *attempt_count != 1
+        if *attempt_count != 1
             || request_id.is_some()
             || parent_tool_call_id.is_some()
             || provenance.scope != MetricScope::RunSelf
             || provenance.metric_mode != MetricMode::Delta
             || provenance.gap_reason != (!expected.is_empty()).then(|| expected.join(","))
             || provenance.completeness != completeness
-            || (matches!(status, ToolStatus::Unknown | ToolStatus::Pending)
-                && ended_at_ms.is_some())
+            || (rank < 3 && ended_at_ms.is_some())
         {
             return Err("invalid_desktop_tool");
         }
-        if positions
-            .insert(call, tool_call_id)
-            .is_some_and(|previous| previous != tool_call_id)
+
+        let key = RecordKey::decode(&e.ingest_event_id).map_err(|_| "invalid_desktop_tool")?;
+        let initial = PublicAnchor::derive(
+            "codex-desktop-initiation-v1",
+            &serde_json::to_string(&initiation(e)).map_err(|_| "invalid_desktop_tool")?,
+        );
+        let attempt = self
+            .0
+            .entry(key.described().encode())
+            .or_insert_with(|| {
+                Some(Attempt {
+                    call: call.clone(),
+                    initiation: initial.clone(),
+                    original: None,
+                    first_update: None,
+                    terminal: None,
+                })
+            })
+            .as_mut()
+            .ok_or("conflicting_desktop_tool")?;
+        if attempt.call != call || attempt.initiation != initial {
+            return Err("conflicting_desktop_tool");
+        }
+        // The two unknown stages and pending have a canonical payload.
+        // Terminals at the same stage must also agree on status and time.
+        if rank == 3
+            && attempt
+                .terminal
+                .replace((*status, *ended_at_ms))
+                .is_some_and(|old| old != (*status, *ended_at_ms))
         {
             return Err("conflicting_desktop_tool");
         }
-        if is_update(e) {
-            changes.push((tool_call_id, e));
-        } else {
-            originals.insert(tool_call_id, e);
-        }
-    }
-    for (id, e) in changes {
-        let base = *originals.get(id).ok_or("missing_desktop_tool")?;
-        if stage(e) <= stage(base) || !same_initiation(base, e) {
+        if matches!(
+            key,
+            RecordKey::CodexDesktop {
+                record: DesktopRecord::ToolUpdate { .. },
+                ..
+            }
+        ) {
+            attempt.first_update = Some(attempt.first_update.map_or(rank, |old| old.min(rank)));
+        } else if attempt
+            .original
+            .replace(rank)
+            .is_some_and(|old| old != rank)
+        {
             return Err("conflicting_desktop_tool");
         }
+        Ok(())
     }
-    Ok(())
+
+    /// Defer presence and ordering checks until the complete batch is known.
+    /// Intermediate updates can arrive late but must improve on the original.
+    pub(crate) fn check(&self) -> Result<(), &'static str> {
+        let mut calls = HashSet::new();
+        for attempt in self.0.values().flatten() {
+            let base = attempt.original.ok_or("missing_desktop_tool")?;
+            if !calls.insert(&attempt.call) || attempt.first_update.is_some_and(|rank| rank <= base)
+            {
+                return Err("conflicting_desktop_tool");
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A Run file must be self-contained. Unlike API retries, duplicate
+/// physical lines in the same file are invalid even when identical.
+pub(crate) fn check<'a>(
+    events: impl Iterator<Item = &'a EventEnvelope>,
+) -> Result<(), &'static str> {
+    let mut ledger = Ledger::default();
+    let mut seen = HashSet::new();
+    for event in events {
+        if call_key(event).is_some() && !seen.insert(&event.ingest_event_id) {
+            return Err("duplicate_identity");
+        }
+        ledger.observe(event)?;
+    }
+    ledger.check()
 }
 
 /// Called under the Run lock. Replays reuse the original key and facts,
@@ -260,15 +336,16 @@ pub(super) fn reconcile(
             }
             // Earlier readers timed text-only outputs. Preserve that old
             // interval on a replay, and never promote an ordinal-only match.
-            let no_new_result =
-                stage(&legacy) < 3 && stage(&legacy) <= stage(old) && same_initiation(old, &legacy);
+            let no_new_result = stage(&legacy) < 3
+                && stage(&legacy) <= stage(old)
+                && initiation(old) == initiation(&legacy);
             if !legacy.same_record(old) && !no_new_result {
                 return Err("旧工具记录缺少可核验的原始调用身份 (unverified_desktop_tool)".into());
             }
             *e = old.clone();
             continue;
         }
-        if !same_initiation(old, e) {
+        if initiation(old) != initiation(e) {
             return Err("Codex Desktop 工具调用身份冲突 (conflicting_desktop_tool)".into());
         }
         if stage(e) <= stage(old) {

@@ -104,12 +104,15 @@ are described on their GitHub Release pages.
   can be lower. Calls omitted by earlier writers need the original log.
   A published call without a native identity digest cannot safely accept
   a changed result. The `codex exec --json` format is unchanged.
+  When calling `TelemetryDb::ingest_events`, provide the original call
+  before or alongside each update. An orphan or conflicting result
+  rejects the entire batch.
 - Upgrade readers, validation and the data repository pin before publishing
   T3 Runs or the new v3 `execution_evidence` records. Rebuild the local
   projection with `art sync rebuild`. Existing Run files and links stay as
   written. Older Runs have no declared root runtime. Historical default
   statuses do not count as confirmation in the new outcome report.
-  Refresh the projection to layout 43. For member changes and work results,
+  Refresh the projection to layout 44. For member changes and work results,
   review the files and dependencies with `publish --dry-run` and confirm
   with `--expect-scope`. Keep the original cohort and acceptance snapshot.
   Compare the new member totals separately from historical Run labels.

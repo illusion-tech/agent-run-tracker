@@ -553,6 +553,16 @@ state wins in either insertion order. Only a verified terminal can supply
 an end for a new direct tool. Rebuilding retains any timing already
 recorded by older adapters.
 
+`TelemetryDb::ingest_events` checks the whole batch against prior committed
+calls before deduplicating event IDs. The initiating record must be in
+the same batch or already projected. Each update must improve on that
+original. When stages arrive out of order, an intermediate observation
+can fill in the history without replacing a stronger result. The same
+stage cannot change the terminal status or end time. The projection
+retains the call digest, a digest of the immutable initiation fields,
+the original and lowest update stages and the terminal outcome, if any.
+These checks and the SQL changes share a transaction.
+
 Reports state two durations of tool calls. Both use the top-level calls, those
 without a `parent_tool_call_id`, that state both times, as half-open intervals
 `[started_at_ms, ended_at_ms)`. An empty or inverted interval counts zero.
@@ -616,7 +626,7 @@ Reports estimate the cost of requests that state none from the public
 The computation runs when a report is queried and changes no stored data:
 
 - Published Run files are never rewritten.
-- The projection (`CACHE_SCHEMA_VERSION = 43`) stores only the facts of the
+- The projection (`CACHE_SCHEMA_VERSION = 44`) stores only the facts of the
   records, such as `cost_basis`, `started_at_ms`, `ended_at_ms` and
   `recorded_at_ms`.
 - Version 1 link bindings (`TelemetryDb::binding_measurements`) never read the
