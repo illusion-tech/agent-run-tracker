@@ -1,7 +1,7 @@
 //! Claims that cannot be decided by comparing two individual record IDs.
 //! Keep only public admission metadata, never source logs or counters.
 use crate::{
-    identity::{CODEX_DESKTOP, DesktopRecord, PublicAnchor, RecordKey},
+    identity::{CODEX_DESKTOP, PublicAnchor, RecordKey, desktop_request_position},
     outcomes::{self, Fact},
     schema::{EventEnvelope, EventPayload, MetricScope},
 };
@@ -12,6 +12,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 struct Native {
     // Ordinary Desktop record IDs cannot establish branch identity.
     positions: HashMap<String, String>,
+    // For reverted responses, the binding knows the log and ordinal.
+    // The response ID on its own does not identify a native position.
     bound: HashSet<String>,
     summary: bool,
 }
@@ -158,8 +160,12 @@ impl Ownership {
             let thread = self.native.entry(anchor.to_string()).or_default();
             if let Some(h) = &m.history {
                 self.branches.observe(h, anchor.as_str(), &m.instance)?;
+                thread
+                    .bound
+                    .insert(crate::identity::rollout_position(&h.log, h.ordinal));
+            } else {
+                thread.bound.insert(m.record_id.clone());
             }
-            thread.bound.insert(m.record_id.clone());
         }
         if event.source() == Some(CODEX_DESKTOP)
             && let Some(anchor) = event.source_anchor()
@@ -170,15 +176,10 @@ impl Ownership {
                     thread.summary |= provenance.scope == MetricScope::RunSelf;
                     // A position may hold a legacy summary as well as a
                     // request. Neither can serve as a tool initiation.
-                    if let Ok(
-                        k @ RecordKey::CodexDesktop {
-                            record: DesktopRecord::Position(_) | DesktopRecord::Revision { .. },
-                            ..
-                        },
-                    ) = RecordKey::decode(&event.ingest_event_id)
+                    if let Some(position) = desktop_request_position(event)
                         && thread
                             .positions
-                            .insert(k.described().encode(), event.run_id.clone())
+                            .insert(position, event.run_id.clone())
                             .is_some_and(|old| old != event.run_id)
                     {
                         return Err("conflicting_host_claim");
@@ -193,12 +194,13 @@ impl Ownership {
 
     pub(crate) fn check(&self) -> Result<(), &'static str> {
         self.branches.check()?;
-        self.tools.check()?;
+        self.tools.check(
+            self.native
+                .values()
+                .flat_map(|thread| thread.positions.keys().chain(&thread.bound)),
+        )?;
         self.planners.check()?;
         for thread in self.native.values() {
-            if thread.positions.keys().any(|key| self.tools.claims(key)) {
-                return Err("conflicting_desktop_tool");
-            }
             if !thread.bound.is_empty()
                 && (thread.summary || thread.positions.keys().any(|k| !thread.bound.contains(k)))
             {

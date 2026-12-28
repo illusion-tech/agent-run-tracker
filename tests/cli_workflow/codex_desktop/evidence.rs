@@ -16,6 +16,86 @@ pub(super) const PARTIAL: &[&str] = &[
 ];
 
 #[test]
+fn a_response_revision_cannot_take_the_position_of_a_tool() {
+    let meta = CALL.lines().next().unwrap();
+    let response = r#"{"type":"token_usage_record","payload":{"response_id":"R","usage":{"input_tokens":12,"output_tokens":3}}}"#;
+    let revised = response.replace(r#""usage":"#, r#""model":"demo","usage":"#);
+    let snapshot = format!("{meta}\n{response}\n{revised}");
+    // A fresh import can contain only the metadata revision for ordinal 1.
+    let fresh = Desktop::new();
+    fresh.write(&snapshot);
+    fresh.json(IMPORT);
+    assert!(fresh.events().iter().any(|row| {
+        row["ingest_event_id"]
+            .as_str()
+            .unwrap()
+            .ends_with(":ord:1:metadata:2")
+    }));
+    assert_eq!(fresh.rebuilt()["single_model_requests"], 1);
+    let published = fs::read(&fresh.run).unwrap();
+    fresh.write(CALL);
+    assert_eq!(fresh.command(IMPORT).status.code(), Some(2));
+    assert_eq!(fs::read(&fresh.run).unwrap(), published);
+
+    for across_runs in [false, true] {
+        let mut t = Desktop::new();
+        t.write(CALL);
+        t.json(IMPORT);
+        let original = t.run.clone();
+        if across_runs {
+            t.json(PARTIAL);
+            t.start_task_run(NEXT);
+        }
+        let before = fs::read(&original).unwrap();
+        let target = fs::read(&t.run).unwrap();
+        t.write(&snapshot);
+        let out = t.command(IMPORT);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "across_runs={across_runs}: {out:?}"
+        );
+        assert_eq!(fs::read(&original).unwrap(), before);
+        assert_eq!(fs::read(&t.run).unwrap(), target);
+        assert_eq!(t.rebuilt()["tool_logical_calls"], 1);
+    }
+}
+
+#[test]
+fn nonterminal_search_cannot_claim_a_result_even_without_an_id() {
+    let t = Desktop::new();
+    let before = fs::read(&t.run).unwrap();
+    for (status, success, id) in [
+        ("running", true, None),
+        ("pending", false, Some("")),
+        ("searching", true, None),
+        ("in_progress", false, None),
+        ("queued", true, Some("SECRET-search")),
+    ] {
+        let mut item =
+            serde_json::json!({"type":"web_search_call","status":status,"success":success});
+        if let Some(id) = id {
+            item["id"] = id.into();
+        }
+        t.write(&format!(r#"{{"type":"response_item","payload":{item}}}"#));
+        for cmd in [INSPECT, IMPORT] {
+            let out = t.command(cmd);
+            assert_eq!(out.status.code(), Some(2), "{status}: {out:?}");
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(err.contains("工具结果状态冲突"), "{err}");
+            assert!(!err.contains("SECRET"));
+        }
+        assert_eq!(fs::read(&t.run).unwrap(), before);
+    }
+    // A running search with no ID and no terminal flag remains
+    // unresolved. Its position alone cannot join a later search.
+    t.write(r#"{"type":"response_item","payload":{"type":"web_search_call","status":"running"}}"#);
+    assert_eq!(t.json(INSPECT)["native_tools"]["unknown"], 1);
+    assert_eq!(t.json(IMPORT)["native_tools"]["confirmed"], 0);
+    assert_eq!(t.rebuilt()["outcomes"]["tools"]["results"]["unknown"], 1);
+}
+
+#[test]
 fn native_evidence_survives_reopen_and_late_completion() {
     for (text, state) in [(false, "pending"), (true, "unknown")] {
         let test = Desktop::new();

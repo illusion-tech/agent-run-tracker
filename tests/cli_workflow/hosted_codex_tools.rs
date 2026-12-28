@@ -384,6 +384,79 @@ fn legacy_and_scoped_tool_imports_cannot_both_own_the_same_position() {
 }
 
 #[test]
+fn a_guarded_tool_and_a_direct_tool_cannot_share_an_incremental_position() {
+    use agent_run_tracker::{schema::EventEnvelope, store::TelemetryDb};
+    let (host, id) = started("cx-position-host");
+    let direct = Workspace::new("cx-position-direct");
+    let ordinary = success(direct.start(&direct.tree, "one"));
+    let ordinary = ordinary["run_id"].as_str().unwrap();
+    let mut tool = call(2, "private-call", CALL);
+    tool["payload"]["name"] = json!("exec");
+    let rows = [tool, result(3, "private-call", CALL, Some(true))];
+    source(&host, &rows);
+    source(&direct, &rows);
+    proof(&host, &id, 1, 2, &[(1, "private-response")]);
+    let dry = success(read(&host, &id, "1", "2", None, false));
+    success(read(&host, &id, "1", "2", dry["selection"].as_str(), false));
+    success(command(
+        &direct,
+        &[
+            "ingest",
+            "codex",
+            "--file",
+            "cx.jsonl",
+            "--from-ordinal",
+            "2",
+            "--to-ordinal",
+            "2",
+        ],
+    ));
+    let events = |w: &Workspace, run: &str| {
+        success(command(w, &["validate"]));
+        fs::read_to_string(w.runs().join(format!("{run}.jsonl")))
+            .unwrap()
+            .lines()
+            .map(|s| serde_json::from_str::<EventEnvelope>(s).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let guarded = events(&host, &id);
+    let plain = events(&direct, ordinary);
+    let item = work_item("one");
+    for (w, first, second) in [(&host, &guarded, &plain), (&direct, &plain, &guarded)] {
+        let mut db = TelemetryDb::open_in_memory().unwrap();
+        let batch = first.iter().chain(second).cloned().collect::<Vec<_>>();
+        let merged = db.ingest_events(&batch);
+        assert_eq!(db.global_summary().unwrap().total_runs, 0, "{merged:?}");
+        assert!(merged.unwrap_err().contains("conflicting_desktop_tool"));
+        assert_eq!(db.ingest_events(first).unwrap(), first.len());
+        for rebuild in [false, true] {
+            let path = w.root.join(format!("incremental-{rebuild}.sqlite"));
+            let mut db = TelemetryDb::open(&path).unwrap();
+            if rebuild {
+                db.load_repo_dir(&w.data.join("data/v1/repos/demo"))
+                    .unwrap();
+            } else {
+                db.ingest_events(first).unwrap();
+            }
+            let single = db.task_summary(&item).unwrap();
+            assert_eq!(single.outcomes.tools.confirmed, 1);
+            assert_eq!(single.tool_total_attempts, 1);
+            assert_eq!(single.tool_cumulative_time_ms, 10);
+            assert_eq!(single.tool_active_time_ms, 10);
+            drop(db);
+            let mut db = TelemetryDb::open(&path).unwrap();
+            assert!(
+                db.ingest_events(second)
+                    .unwrap_err()
+                    .contains("conflicting_desktop_tool")
+            );
+            assert_eq!(db.ingest_events(first).unwrap(), 0);
+            assert_eq!(db.task_summary(&item).unwrap(), single);
+        }
+    }
+}
+
+#[test]
 fn ambiguous_tools_fail_closed_without_discarding_parts_of_a_batch() {
     let (w, id) = started("cx-tool-unknown");
     let old = preview(&w, &id, CX);
@@ -446,6 +519,7 @@ fn ambiguous_tools_fail_closed_without_discarding_parts_of_a_batch() {
 
 #[test]
 fn tool_positions_respect_reverted_logs_and_reject_ambiguous_call_reuse() {
+    use agent_run_tracker::store::TelemetryDb;
     let (w, id) = started("cx-revert");
     proof(&w, &id, 1, 4, &[(1, "private-response")]);
     source(
@@ -457,6 +531,9 @@ fn tool_positions_respect_reverted_logs_and_reject_ambiguous_call_reuse() {
     );
     let dry = success(read(&w, &id, "1", "4", None, false));
     success(read(&w, &id, "1", "4", dry["selection"].as_str(), false));
+    let mut db = TelemetryDb::open_in_memory().unwrap();
+    db.load_repo_dir(&w.data.join("data/v1/repos/demo"))
+        .unwrap();
     let mut launch = cx(&id);
     let base = json!({"thread_id":SESSION,"end_ordinal_exclusive":2,"end_byte_offset":120});
     launch["schema_version"] = json!(3);
@@ -464,10 +541,41 @@ fn tool_positions_respect_reverted_logs_and_reject_ambiguous_call_reuse() {
     launch["from"] = json!(3);
     launch["to"] = json!(4);
     launch["requests"] = json!([{"position":3,"response_id":"private-next"}]);
-    fs::write(w.tree.join("cx.json"), launch.to_string()).unwrap();
     let mut meta: Value = serde_json::from_str(CODEX.lines().next().unwrap()).unwrap();
     meta["payload"]["history_base"] = base;
     meta["ordinal"] = json!(2);
+    // An independent snapshot of this very same suffix names a request
+    // at ordinal 4 instead of the tool. Each snapshot is valid alone.
+    let file = w.runs().join(format!("{id}.jsonl"));
+    let records = || {
+        fs::read_to_string(&file)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let prefix = fs::read(&file).unwrap();
+    let mut other = launch.clone();
+    other["requests"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"position":4,"response_id":"private-extra"}));
+    fs::write(w.tree.join("cx.json"), other.to_string()).unwrap();
+    fs::write(
+        w.tree.join("cx.jsonl"),
+        format!(
+            "{meta}\n{}\n{}\n",
+            request(3, "private-next"),
+            request(4, "private-extra")
+        ),
+    )
+    .unwrap();
+    let dry = success(read(&w, &id, "3", "4", None, false));
+    success(read(&w, &id, "3", "4", dry["selection"].as_str(), false));
+    success(command(&w, &["validate"]));
+    let alternative = records();
+    fs::write(&file, prefix).unwrap();
+    fs::write(w.tree.join("cx.json"), launch.to_string()).unwrap();
     let set = |key: &str| {
         let rows = [
             meta.clone(),
@@ -489,6 +597,30 @@ fn tool_positions_respect_reverted_logs_and_reject_ambiguous_call_reuse() {
     set("private-new-call");
     let dry = success(read(&w, &id, "3", "4", None, false));
     success(read(&w, &id, "3", "4", dry["selection"].as_str(), false));
+    // Both tools have ordinal 4. The verified history gives the second
+    // one a distinct log, including when appended to a rebuilt projection.
+    let history = records();
+    assert!(db.ingest_events(&history).unwrap() > 0);
+    assert!(
+        db.ingest_events(&alternative)
+            .unwrap_err()
+            .contains("conflicting_desktop_tool")
+    );
+    let mut reverse = TelemetryDb::open_in_memory().unwrap();
+    reverse.ingest_events(&alternative).unwrap();
+    assert!(
+        reverse
+            .ingest_events(&history)
+            .unwrap_err()
+            .contains("conflicting_desktop_tool")
+    );
+    assert_eq!(db.ingest_events(&history).unwrap(), 0);
+    assert_eq!(
+        db.task_summary(&work_item("one"))
+            .unwrap()
+            .tool_total_attempts,
+        2
+    );
     close(&w);
     rebuild(&w);
     let r = task(&w);

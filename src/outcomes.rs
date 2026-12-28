@@ -262,9 +262,13 @@ pub fn native_attempt(call: &PublicAnchor) -> PublicAnchor {
     attempt(call, "native")
 }
 
-fn position_key(thread: &PublicAnchor, log: Option<&PublicAnchor>, ordinal: u64) -> String {
+pub(crate) fn position_key(
+    thread: &PublicAnchor,
+    log: Option<&PublicAnchor>,
+    ordinal: u64,
+) -> String {
     match log {
-        Some(log) => format!("codex-rollout:{log}:{ordinal}"),
+        Some(log) => crate::identity::rollout_position(log, ordinal),
         None => RecordKey::CodexDesktop {
             anchor: thread.clone(),
             record: DesktopRecord::Position(ordinal),

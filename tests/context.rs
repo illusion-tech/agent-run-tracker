@@ -284,7 +284,7 @@ fn a_foreign_database_at_the_catalog_path_keeps_its_bytes() {
 
 #[test]
 fn a_catalog_of_an_earlier_rule_is_never_used() {
-    for previous in 10..=16 {
+    for previous in 10..=17 {
         assert_catalog_rebuilt(previous);
     }
 }
@@ -317,6 +317,7 @@ fn assert_catalog_rebuilt(previous: u32) {
     // or the digest claim of a native Claude message. Version 15
     // predates the native planner tool and input interval claims.
     // Version 16 predates the direct Codex tool identity claim.
+    // Version 17 omitted the original position of a response revision.
     conn.pragma_update(None, "user_version", previous).unwrap();
     drop(conn);
     // A reader does not use it, and a writer rebuilds it.
@@ -334,7 +335,7 @@ fn assert_catalog_rebuilt(previous: u32) {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!((version, earlier), (17, 0));
+    assert_eq!((version, earlier), (18, 0));
     drop(conn);
     assert_eq!(report(&root), expected);
 }

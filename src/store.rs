@@ -403,7 +403,8 @@ pub struct TelemetryDb {
 // Layout 42 verifies shared response prefixes and planner evidence.
 // Layout 43 retains direct tool identities and the strongest observed stage.
 // Layout 44 checks original tool identities and results across incremental batches.
-const CACHE_SCHEMA_VERSION: u32 = 44;
+// Layout 45 retains guarded Codex tool positions for incremental admission.
+const CACHE_SCHEMA_VERSION: u32 = 45;
 
 /// The fewest hexadecimal digits by which the cache resolves an abbreviated
 /// commit link: Git's shortest default abbreviation.
@@ -446,7 +447,11 @@ impl Admission {
             || crate::observations::planner::binding(event).is_some()
             || matches!(
                 crate::outcomes::fact(event),
-                Some(crate::outcomes::Fact::T3Run(_) | crate::outcomes::Fact::CodexTurn { .. })
+                Some(
+                    crate::outcomes::Fact::T3Run(_)
+                        | crate::outcomes::Fact::CodexTurn { .. }
+                        | crate::outcomes::Fact::CodexToolPosition { .. }
+                )
             )
     }
 
@@ -1812,7 +1817,8 @@ impl TelemetryDb {
     /// or an earlier committed batch. Order within a batch is immaterial.
     /// Exact replays are idempotent. Conflicting evidence fails even when
     /// its event ID is already present. Admission and projection commit
-    /// or roll back together.
+    /// or roll back together. A native Codex position can belong to only
+    /// one request or tool, including tools imported through T3.
     pub fn ingest_events(&mut self, events: &[EventEnvelope]) -> Result<usize, String> {
         // Reject the whole batch before projecting any of it.
         for (idx, event) in events.iter().enumerate() {
