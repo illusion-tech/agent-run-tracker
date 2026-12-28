@@ -192,6 +192,78 @@ fn direct_tool_capability_is_scoped_to_native_desktop() {
 }
 
 #[test]
+fn a_late_search_result_cannot_consume_an_existing_idless_attempt() {
+    let prefix = r#"{"ordinal":0,"type":"session_meta","payload":{"id":"private"}}
+{"ordinal":1,"type":"response_item","payload":{"type":"web_search_call","id":"SECRET-search","status":"running"}}"#;
+    let neighbor = r#"{"ordinal":2,"type":"response_item","payload":{"type":"web_search_call","status":"completed"}}"#;
+    let completed = |n| {
+        serde_json::json!({"ordinal":n, "type":"response_item",
+        "payload":{"type":"web_search_call","id":"SECRET-search","status":"completed"}})
+    };
+    let corrected = format!("{prefix}\n{}", completed(2));
+    let fresh = Desktop::new();
+    fresh.write(&corrected);
+    fresh.json(IMPORT);
+    assert_eq!(fresh.rebuilt()["tool_total_attempts"], 1);
+
+    let t = Desktop::new();
+    t.write(&format!("{prefix}\n{neighbor}"));
+    let range = options(
+        IMPORT,
+        &["--from-ordinal", "1", "--to-ordinal", "2", "--finalize"],
+    );
+    t.json(&range);
+    let id = t.json(TASK)["runs"][0]["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    t.json(PARTIAL);
+    let before = fs::read(&t.run).unwrap();
+    let summary = t.rebuilt();
+    assert_eq!(summary["tool_total_attempts"], 2);
+    t.write(&corrected);
+    for to in ["2", "1"] {
+        let args = options(
+            IMPORT,
+            &["--from-ordinal", "1", "--to-ordinal", to, "--run", &id],
+        );
+        let out = t.command(&args);
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("conflicting_desktop_tool"), "{err}");
+        assert!(!err.contains("SECRET"));
+        assert_eq!(fs::read(&t.run).unwrap(), before);
+        assert_eq!(t.rebuilt(), summary);
+    }
+    t.write(&format!("{prefix}\n{neighbor}\n{}", completed(3)));
+    let replay = options(&range, &["--run", &id]);
+    assert_eq!(t.json(&replay)["events_written"], 1);
+    assert_eq!(t.json(&replay)["events_written"], 0);
+    assert_eq!(t.rebuilt()["outcomes"]["tools"]["results"]["succeeded"], 2);
+}
+
+#[test]
+fn a_result_outside_the_range_cannot_reuse_a_tool_in_another_run() {
+    let mut t = Desktop::new();
+    let search =
+        r#"{"type":"response_item","payload":{"type":"web_search_call","status":"completed"}}"#;
+    t.write(&format!("{CALL}\n{search}"));
+    t.json(&options(IMPORT, &["--from-ordinal", "2"]));
+    t.json(PARTIAL);
+    t.start_task_run(NEXT);
+    let before = fs::read(&t.run).unwrap();
+    let args = options(IMPORT, &["--to-ordinal", "1"]);
+    let log = format!("{CALL}\n{DONE}");
+    t.write(&log);
+    let out = t.command(&args);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("ambiguous_usage_overlap"));
+    assert_eq!(fs::read(&t.run).unwrap(), before);
+    t.write(&log.replace("SECRET-session", "SECRET-other"));
+    assert_eq!(t.json(&args)["native_tools"]["confirmed"], 1);
+}
+
+#[test]
 fn finalized_unknown_can_be_confirmed_by_the_original_range() {
     let t = Desktop::new();
     let prefix = format!("{CALL}\n{TEXT}");

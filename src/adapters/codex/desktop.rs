@@ -1,7 +1,7 @@
 //! Projection of a single Desktop rollout. Native IDs are transient join keys.
 //! No free-form message, call input or result body enters an ART event.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::{Deserialize, de::IgnoredAny};
 use serde_json::value::RawValue;
@@ -305,6 +305,8 @@ pub(super) struct Rollout<'a> {
     last: Option<u64>,
     numbered: Option<bool>,
     history_base: Option<crate::execution::HistoryBase>,
+    /// A response may fill in missing metadata for reporting, never for a binding.
+    launch_parent: Option<String>,
     recognized: bool,
     resumed: bool,
     session: Option<String>,
@@ -319,6 +321,7 @@ pub(super) struct Rollout<'a> {
     responses: Vec<ObservedResponse>,
     calls: BTreeMap<ToolKey, Call>,
     tool_results: Vec<ToolResult>,
+    result_ordinals: BTreeSet<u64>,
     hosted: Option<HostedScope>,
     observations: hosted::Results,
     code_mode: Option<code_mode::Cells>,
@@ -345,6 +348,7 @@ impl<'a> Rollout<'a> {
             last: None,
             numbered: None,
             history_base: None,
+            launch_parent: None,
             recognized: false,
             resumed: false,
             session: None,
@@ -358,6 +362,7 @@ impl<'a> Rollout<'a> {
             responses: Vec::new(),
             calls: BTreeMap::new(),
             tool_results: Vec::new(),
+            result_ordinals: BTreeSet::new(),
             hosted,
             observations: hosted::Results::default(),
             code_mode: None,
@@ -428,6 +433,7 @@ impl<'a> Rollout<'a> {
                 // rollback response. A suffix has one numbered header.
                 self.history_base =
                     if index == 0 && line.ordinal.is_some() && !line.missing_initial_baseline {
+                        self.launch_parent.clone_from(&session.parent_thread_id);
                         HistoryHeader::direct_base(payload, ordinal)
                     } else {
                         None
@@ -493,7 +499,7 @@ impl<'a> Rollout<'a> {
         let matches_launch = response.session_id == self.native_session
             && response.thread_id == self.session
             && (response.parent_thread_id.is_none()
-                || response.parent_thread_id == self.parent_thread);
+                || response.parent_thread_id == self.launch_parent);
         check_session(&mut self.native_session, response.session_id, self.producer)?;
         // A thread ID is not proven equal to the session ID; keep it a separate check.
         check_session(&mut self.thread, response.thread_id, self.producer)?;
@@ -783,6 +789,9 @@ impl<'a> Rollout<'a> {
                         .add(call, result.at, result.status, result.pending);
                 } else if !result.pending {
                     call.settle(result.at, result.status)?;
+                    if self.filter.includes(call.at.ordinal) {
+                        self.result_ordinals.insert(ordinal);
+                    }
                 }
             } else if result.requires_call
                 && !(call.kind == "local_shell_call" && result.call_kind == "function_call")
@@ -822,6 +831,9 @@ impl<'a> Rollout<'a> {
                 self.observations.add(call, at, status, pending);
             } else if !pending {
                 call.settle(at, status)?;
+                if self.filter.includes(call.at.ordinal) {
+                    self.result_ordinals.insert(at.ordinal);
+                }
             }
         } else if self.hosted.is_some() || !self.filter.after_range(at.ordinal) {
             // The guarded reader checks ID reuse across the selection boundary.
@@ -1165,6 +1177,7 @@ impl<'a> Rollout<'a> {
             }
             diag.pending_tools = counts.pending;
             diag.native_tools = Some(counts);
+            diag.desktop_result_ordinals = self.result_ordinals;
         }
         for ev in events.iter() {
             let provenance = match &ev.payload {

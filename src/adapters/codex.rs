@@ -196,6 +196,9 @@ pub struct Diagnostics {
     missing_compactions: Vec<u64>,
     #[serde(skip)]
     desktop_tool_ordinals: BTreeSet<u64>,
+    /// Results folded into selected direct calls, including those beyond the range.
+    #[serde(skip)]
+    desktop_result_ordinals: BTreeSet<u64>,
     /// Only an existing tool can use a matched suffix request as context.
     #[serde(skip)]
     tool_replay: bool,

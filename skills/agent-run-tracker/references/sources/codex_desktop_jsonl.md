@@ -70,7 +70,10 @@ An unchanged search without an ID can stay in the original interval
 when adding a result for an identified call. After a rollback, use
 verified log evidence to distinguish reused ordinals. Direct tools
 cannot disambiguate them. Keep a search without an item ID in its
-original Run with its original state. A response revision still
+original Run with its original state. If a later snapshot reuses that
+position as a result, verify the original log before retrying. For a
+rollback binding, check any parent named by the response against the
+session header. A response revision still
 occupies its first position. For a position conflict, check the session
 and source snapshot before retrying. A running web search with a
 `success` flag is inconsistent even if the item has no ID.

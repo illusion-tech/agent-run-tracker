@@ -233,6 +233,17 @@ impl Diagnostics {
             return Ok(None);
         };
         let events = read_run(existing)?;
+        // Folding a result into its call removes the result position from
+        // incoming events. It must not swallow a previously recorded attempt.
+        if !self.desktop_result_ordinals.is_empty()
+            && events.iter().any(|event| {
+                super::tools::is_direct(event)
+                    && desktop_position(event, anchor)
+                        .is_some_and(|n| self.desktop_result_ordinals.contains(&n))
+            })
+        {
+            return Err("Codex Desktop 工具调用身份冲突 (conflicting_desktop_tool)".into());
+        }
         let replay = super::tools::reconcile(&events, incoming)?;
         check_published_responses(source, &events, |id, _| id == anchor, |_| None)?;
         self.refresh_request_metadata(anchor, filter, &events, incoming)?;
@@ -604,8 +615,10 @@ impl Diagnostics {
             let anchor = source_anchor(provenance);
             if provenance.source == DESKTOP_SOURCE
                 && anchor == target
-                && desktop_position(event, anchor)
-                    .is_some_and(|ordinal| self.desktop_tool_ordinals.contains(&ordinal))
+                && desktop_position(event, anchor).is_some_and(|ordinal| {
+                    self.desktop_tool_ordinals.contains(&ordinal)
+                        || self.desktop_result_ordinals.contains(&ordinal)
+                })
             {
                 return Err(format!("Codex Desktop 工具调用已归属另一 Run ({OVERLAP})"));
             }
