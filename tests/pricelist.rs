@@ -2191,27 +2191,50 @@ fn compare_preserves_cost_coverage_warnings_across_different_token_bases() {
             {"task_id": t_b, "group": "g_v2", "entry_ms": 1, "start_ms": 1, "outcome": "accepted", "outcome_ms": 100, "decision_ref": "d2", "first": "pass", "first_at_ms": 100, "first_ref": "f2"}
         ]
     });
-    let cohort = Cohort::parse(
-        cohort_json.to_string().as_bytes(),
-        "demo",
-        "gh:illusion-tech/demo",
-    )
-    .unwrap();
-    let mut db = TelemetryDb::open_in_memory().unwrap();
-    let cmp = db
-        .compare_repo_dir(&repo_dir(&root, "demo"), cohort)
+    let check = |expected: f64| {
+        let cohort = Cohort::parse(
+            cohort_json.to_string().as_bytes(),
+            "demo",
+            "gh:illusion-tech/demo",
+        )
         .unwrap();
+        let mut db = TelemetryDb::open_in_memory().unwrap();
+        let cmp = db
+            .compare_repo_dir(&repo_dir(&root, "demo"), cohort)
+            .unwrap();
 
-    assert!(cmp.warnings.contains("token_basis_mismatch"));
-    assert!(
-        cmp.all.warnings.contains("partial_subtree_coverage"),
-        "{:?}",
-        cmp.all.warnings
-    );
-    assert!(!cmp.all.warnings.contains("usage_incomplete"));
-    assert_eq!(cmp.all.included.cost.estimated_cost_usd, None);
-    let obs = cmp.all.included.cost.observed_estimated_cost_usd.unwrap();
-    assert!((obs - 0.12).abs() < 1e-8, "observed={obs}");
+        assert!(cmp.warnings.contains("token_basis_mismatch"));
+        assert!(
+            cmp.all.warnings.contains("partial_subtree_coverage"),
+            "{:?}",
+            cmp.all.warnings
+        );
+        assert!(!cmp.all.warnings.contains("usage_incomplete"));
+        assert_eq!(cmp.all.included.cost.estimated_cost_usd, None);
+        let obs = cmp.all.included.cost.observed_estimated_cost_usd.unwrap();
+        assert!(
+            (obs - expected).abs() < 1e-8,
+            "observed={obs}, expected={expected}"
+        );
+    };
+    // With no opening value, only the child ($0.04) and the other task
+    // ($0.02) establish a cost. A zero predecessor proves the larger tree
+    // amount ($0.10), which already includes the child.
+    check(0.06);
+    let mut origin = reading(&r_parent, "origin", 5, 0, 0);
+    if let EventPayload::RequestCompleted {
+        cost_usd,
+        cost_basis,
+        provenance,
+        ..
+    } = &mut origin.payload
+    {
+        provenance.scope = MetricScope::RunTree;
+        *cost_usd = Some(0.0);
+        *cost_basis = Some(CostBasis::SdkEstimated);
+    }
+    append(&root, "demo", &r_parent, &[origin]).unwrap();
+    check(0.12);
     fs::remove_dir_all(root).unwrap();
 }
 
