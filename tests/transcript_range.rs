@@ -425,6 +425,8 @@ fn a_run_ended_with_pending_units_keeps_the_task_totals_unknown() {
         &[
             started(&codex),
             linked(&codex, &task(9)),
+            // Prove the Codex increment independently of the pending Claude range.
+            reading(&codex, "origin", 90, 0, 0),
             reading(&codex, "first", 100, 10, 3),
         ],
     )
@@ -483,6 +485,8 @@ fn a_run_ended_with_pending_units_keeps_the_task_totals_unknown() {
         &[
             started(&codex),
             linked(&codex, &task(9)),
+            // Prove the Codex increment independently of the pending Claude range.
+            reading(&codex, "origin", 90, 0, 0),
             reading(&codex, "first", 100, 10, 3),
         ],
     )
