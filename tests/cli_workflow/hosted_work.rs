@@ -76,10 +76,14 @@ fn pair_with_links(
     fs::write(w.tree.join("cx.json"), cx(&b).to_string()).unwrap();
     fs::write(w.tree.join("cx.jsonl"), reviewer).unwrap();
     ingest(&w, &b, CX);
-    finish_pair(w, a, b, shared)
+    finish_pair(w, a, b, shared, false)
 }
 
-fn delegated_pair(shared: bool) -> (Workspace, String, String, Value, Value) {
+fn delegated_pair(
+    shared: bool,
+    pending: bool,
+    pooled: bool,
+) -> (Workspace, String, String, Value, Value) {
     let w = Workspace::new("delegated-ag");
     w.declare(&w.tree);
     let a = start(&w, CX, "implementation");
@@ -100,8 +104,15 @@ fn delegated_pair(shared: bool) -> (Workspace, String, String, Value, Value) {
         .replace("\"step_index\":3", "\"step_index\":4")
         .replace("02:39:30", "02:39:31");
     fs::write(w.tree.join("ag.jsonl"), format!("{repair}{review}")).unwrap();
-    ingest_child(&w, &b, "child-1", launch);
-    finish_pair(w, a, b, shared)
+    if pending {
+        launch.as_object_mut().unwrap().remove("delegation");
+        launch["root_host_thread_id"] = json!(super::super::ROOT);
+        launch["agent_ref"] = json!("unassigned");
+        ingest_child(&w, &b, "unassigned", launch);
+    } else {
+        ingest_child(&w, &b, "child-1", launch);
+    }
+    finish_pair(w, a, b, shared, pooled)
 }
 
 fn finish_pair(
@@ -109,6 +120,7 @@ fn finish_pair(
     a: String,
     b: String,
     shared: bool,
+    pooled: bool,
 ) -> (Workspace, String, String, Value, Value) {
     if shared {
         success(w.run(
@@ -128,7 +140,7 @@ fn finish_pair(
     if shared {
         let fixed = rows(&w)
             .into_iter()
-            .filter(|r| r["storing_run"] == b)
+            .filter(|r| r["storing_run"] == b && (!pooled || r["usage"]["tokens"] == 400))
             .map(|r| {
                 edit(
                     &r,
@@ -1190,12 +1202,13 @@ fn a_late_repair_time_invalidates_the_original_acceptance_preview() {
 
 #[test]
 fn a_repair_link_precludes_independent_review_even_without_allocatable_usage() {
-    for (partial, shared, requests) in [
-        (false, false, false),
-        (true, false, false),
-        (false, true, false),
-        (false, true, true),
-        (false, false, true),
+    for (partial, shared, requests, pooled) in [
+        (false, false, false, false),
+        (true, false, false, false),
+        (false, true, false, false),
+        (false, true, true, false),
+        (false, false, true, false),
+        (false, true, true, true),
     ] {
         let log = if partial {
             CODEX.replace(r#","output_tokens":100"#, "")
@@ -1203,7 +1216,7 @@ fn a_repair_link_precludes_independent_review_even_without_allocatable_usage() {
             CODEX.to_string()
         };
         let (w, a, b, patch, reviewer) = if requests {
-            delegated_pair(shared)
+            delegated_pair(shared, false, pooled)
         } else {
             pair_with_links("repair-identity", &log, shared)
         };
@@ -1247,7 +1260,35 @@ fn a_repair_link_precludes_independent_review_even_without_allocatable_usage() {
         assert_eq!(row["independent_acceptance"], "unknown", "{scope} {row}");
         assert_eq!(row["self_checks"], 1, "{scope} {row}");
         if requests {
-            assert_eq!(r["member_work"]["assigned"]["tokens"], 900);
+            assert_eq!(
+                r["member_work"]["assigned"]["tokens"],
+                if pooled { 600 } else { 900 }
+            );
+            if pooled {
+                assert_eq!(r["member_work"]["pooled"]["tokens"], 300);
+                let repair = rows(&w)
+                    .into_iter()
+                    .find(|m| m["storing_run"] == b && m["record_id"] != reviewer["record_id"])
+                    .unwrap();
+                write(
+                    &w,
+                    &b,
+                    &change(
+                        "away",
+                        "correct",
+                        vec![edit(
+                            &repair,
+                            "tasks",
+                            json!({"axis":"tasks","tasks":[work_item("two")],"shared":false}),
+                        )],
+                    ),
+                );
+                rebuild(&w);
+                let restored = task(&w);
+                let verdict = &restored["member_work"]["analysis"]["outputs"][0];
+                assert_eq!(verdict["self_checks"], 0);
+                assert_eq!(verdict["independent_acceptance"], "pass");
+            }
             assert_eq!(
                 r["member_work"]["analysis"]["unallocated_links"],
                 usize::from(shared)
@@ -1537,7 +1578,7 @@ fn moving_the_last_output_member_keeps_detached_evidence_in_every_report() {
 
 #[test]
 fn a_delegated_planner_still_owns_its_repair_after_partial_registration_and_withdrawal() {
-    let (w, a, b, patch, reviewer) = delegated_pair(false);
+    let (w, a, b, patch, reviewer) = delegated_pair(false, false, false);
     let repair = || {
         rows(&w)
             .into_iter()
@@ -1584,4 +1625,68 @@ fn a_delegated_planner_still_owns_its_repair_after_partial_registration_and_with
         ),
     );
     check();
+}
+
+#[test]
+fn a_later_delegation_proves_the_executor_after_withdrawal_or_split_registration() {
+    for split in [false, true] {
+        let (w, a, b, patch, reviewer) = delegated_pair(false, true, false);
+        let member = |review: bool| {
+            rows(&w)
+                .into_iter()
+                .find(|m| {
+                    m["storing_run"] == b && (m["record_id"] == reviewer["record_id"]) == review
+                })
+                .unwrap()
+        };
+        let child = super::members::register_for(&w, &b, AG);
+        let other = if split {
+            super::members::register_for(&w, &b, AG)
+        } else {
+            child.clone()
+        };
+        write(
+            &w,
+            &b,
+            &super::members::transfer(&member(false), &child, "register-repair"),
+        );
+        let mut second = super::members::transfer(&member(true), &other, "register-review");
+        second["delegation"]["first"] = json!(4);
+        second["delegation"]["last"] = json!(4);
+        write(&w, &b, &second);
+        write(
+            &w,
+            &b,
+            &change(
+                "roles",
+                "bind",
+                vec![
+                    phase(&member(false), "repair"),
+                    phase(&member(true), "verification"),
+                ],
+            ),
+        );
+        write(&w, &a, &proof(&patch, "review", accept(&member(true))));
+        if !split {
+            write(
+                &w,
+                &b,
+                &change(
+                    "withdraw-label",
+                    "withdraw",
+                    vec![edit(
+                        &member(false),
+                        "agent",
+                        json!({"axis":"agent","agent":null}),
+                    )],
+                ),
+            );
+        }
+        rebuild(&w);
+        let result = task(&w);
+        let verdict = &result["member_work"]["analysis"]["outputs"][0];
+        assert_eq!(verdict["independent_acceptance"], "unknown", "{verdict}");
+        assert_eq!(verdict["self_checks"], 1);
+        assert_eq!(result["member_work"]["assigned"]["tokens"], 900);
+    }
 }

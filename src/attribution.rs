@@ -287,6 +287,12 @@ pub(crate) struct Seed {
     request: Option<PublicAnchor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     attempt: Option<PublicAnchor>,
+    // A verified transfer outlives its mutable agent label. Retain it
+    // only for the exact member covered by that proof.
+    #[serde(default)]
+    pub delegated: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub withdrawn_from: Vec<String>,
     tasks: Option<Cursor>,
     actor: Option<Cursor>,
     phase: Option<Cursor>,
@@ -543,6 +549,11 @@ impl Run {
                                 .map(|t| crate::work::witness(&event.run_id, id, &seed.origin, t)),
                         );
                     }
+                    seed.withdrawn_from.clear();
+                    if edit.after.tasks().is_empty() {
+                        seed.withdrawn_from
+                            .extend_from_slice(edit.before.value.tasks());
+                    }
                     seed.tasks = Some(cursor);
                 }
                 1 => {
@@ -553,6 +564,10 @@ impl Run {
                         } else {
                             self.tool_transfers.remove(attempt);
                         }
+                    }
+                    if matches!(&edit.after, Value::Agent{agent:Some(actor)} if actor!=&format!("{}:root",event.run_id))
+                    {
+                        seed.delegated = true;
                     }
                     seed.actor = Some(cursor);
                 }
@@ -636,6 +651,8 @@ impl Run {
                             tool: false,
                             request: None,
                             attempt: None,
+                            delegated: false,
+                            withdrawn_from: vec![],
                             tasks: None,
                             actor: None,
                             phase: None,
@@ -725,6 +742,8 @@ impl Run {
                 tool,
                 request,
                 attempt,
+                delegated: false,
+                withdrawn_from: vec![],
                 tasks: None,
                 actor: None,
                 phase: None,

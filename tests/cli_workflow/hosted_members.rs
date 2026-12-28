@@ -130,14 +130,95 @@ fn a22_closed_run_corrects_only_one_member_and_preserves_old_links() {
         "withdraw",
         vec![edit(target, "tasks", work(&[], false))],
     );
-    write(&w, &p, &undo);
+    let undo_preview = write(&w, &p, &undo);
+    let projected = undo_preview["projected_run"]["after"].as_array().unwrap();
+    assert_eq!(projected.len(), 2);
+    for row in projected {
+        assert_eq!(row["unassigned"]["tokens"], 400);
+    }
     rebuild(&w);
     for t in ["one", "two"] {
-        assert_eq!(report(&w, t)["member_work"]["unassigned"]["tokens"], 400);
+        let detailed = report(&w, t);
+        let plain = success(command(&w, &["report", "task", &work_item(t)]));
+        let grouped = success(command(
+            &w,
+            &["report", "breakdown", &work_item(t), "--by", "runtime"],
+        ));
+        for view in [&plain, &grouped, &detailed] {
+            assert_eq!(view["member_work"]["unassigned"]["tokens"], 400);
+            assert_eq!(view["member_work"]["gaps"]["unallocated_members"], 1);
+        }
     }
     let old = success(evidence(&w, &p, &correction, receipt["selection"].as_str()));
     assert_eq!(old["events_written"], 0);
     assert_eq!(report(&w, "two")["member_work"]["assigned"]["tokens"], 0);
+
+    // Give the corrected recipient its own accepted work. Its rate
+    // remains a lower bound until the outstanding member is reassigned.
+    let extra = success(w.run(
+        &w.tree,
+        &[
+            "start",
+            "--harness",
+            T3,
+            "--runtime",
+            CX,
+            "--year-month",
+            MONTH,
+            "--task",
+            &work_item("two"),
+        ],
+    ));
+    let extra = extra["run_id"].as_str().unwrap();
+    let distinct = |raw: &str| {
+        raw.replace(super::super::SESSION, "private-other")
+            .replace("private-response", "private-second")
+            .replace(ROOT, "private-other-root")
+    };
+    fs::write(
+        w.tree.join("cx.json"),
+        distinct(&super::super::cx(extra).to_string()),
+    )
+    .unwrap();
+    fs::write(
+        w.tree.join("cx.jsonl"),
+        distinct(super::super::CODEX).replace("300", "100"),
+    )
+    .unwrap();
+    ingest(&w, extra, CX);
+    close(&w);
+    super::work::declared(&w, json!([{"role":"implementation"}]));
+    let file = w.tree.join("plan.json");
+    let mut plan: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    plan["members"][0]["task_id"] = json!(work_item("two"));
+    fs::write(file, plan.to_string()).unwrap();
+    let rate = || {
+        success(command(&w, &["report", "compare", "--cohort", "plan.json"]))["all"]["per_accepted"]
+            .clone()
+    };
+    assert_eq!(
+        rate(),
+        json!({"numerator":200,"denominator":1,"lower_bound":true})
+    );
+    let pending = rows(&w)
+        .into_iter()
+        .find(|m| m["record_id"] == row["record_id"])
+        .unwrap();
+    write(
+        &w,
+        &p,
+        &change(
+            "reassigned",
+            "correct",
+            vec![edit(&pending, "tasks", work(&["three"], false))],
+        ),
+    );
+    rebuild(&w);
+    assert_eq!(
+        rate(),
+        json!({"numerator":200,"denominator":1,"lower_bound":false})
+    );
+    assert_eq!(report(&w, "two")["member_work"]["unassigned"]["tokens"], 0);
 }
 
 #[test]
