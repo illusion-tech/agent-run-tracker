@@ -151,6 +151,16 @@ impl RequestCoverage {
         &self,
         runs: impl IntoIterator<Item = &'a RunProof>,
     ) -> RequestCounts {
+        self.for_runs_with_differences(runs, |_, _| {})
+    }
+
+    /// Report distinct affected members along with the proof without
+    /// exposing identifiers or changing the public RequestCounts format.
+    pub(crate) fn for_runs_with_differences<'a>(
+        &self,
+        runs: impl IntoIterator<Item = &'a RunProof>,
+        differences: impl FnOnce(usize, usize),
+    ) -> RequestCounts {
         let mut complete = true;
         let mut any = false;
         let mut expected = BTreeSet::new();
@@ -180,10 +190,23 @@ impl RequestCoverage {
         if conflict {
             gaps.push(RequestGap::ConflictingManifests);
         } else {
-            if expected.iter().any(|name| !self.seen.contains(*name)) {
+            let missing = expected
+                .iter()
+                .filter(|name| !self.seen.contains(**name))
+                .count();
+            let unexpected = if any && complete {
+                self.seen
+                    .iter()
+                    .filter(|id| !expected.contains(id.as_str()))
+                    .count()
+            } else {
+                0
+            };
+            differences(missing, unexpected);
+            if missing > 0 {
                 gaps.push(RequestGap::MissingMembers);
             }
-            if any && complete && self.seen.iter().any(|id| !expected.contains(id.as_str())) {
+            if unexpected > 0 {
                 gaps.push(RequestGap::UnexpectedMembers);
             }
         }

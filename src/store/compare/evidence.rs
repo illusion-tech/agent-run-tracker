@@ -10,6 +10,8 @@ use crate::store::{
     TelemetryDb,
     breakdown::Amount,
     details::{ModelKey, RunInfo},
+    measurements::{TaskCounters, counter_ties},
+    metrics,
 };
 use crate::usage::{FIELDS, INPUT, OUTPUT};
 
@@ -81,10 +83,11 @@ struct Selection<'a> {
     incomplete: bool,
 }
 
-// Measurements are read only once. Cost and API duration are irrelevant
-// here; in particular, a service duration is not a delivery clock.
+// Measurements are read once. API timing is independent of delivery clocks.
 #[derive(Default)]
 pub(super) struct Population<'a> {
+    counters: TaskCounters<'a>,
+    samples: HashMap<&'a str, metrics::Evidence>,
     models: HashMap<&'a str, crate::store::evidence::ModelEvidence>,
     members: HashMap<&'a str, crate::request_coverage::RequestCoverage>,
     tree_members: HashMap<&'a str, crate::request_coverage::RequestCoverage>,
@@ -122,6 +125,7 @@ impl<'a> Population<'a> {
         // forest. Reject an unrepresentable sum rather than wrapping it.
         let mut linked = HashSet::<&str>::new();
         let mut limits = [0_u64; FIELDS];
+        let ties = counter_ties(runs);
         for run in runs {
             let id = run.row.run_id.as_str();
             let mut links = Links {
@@ -143,7 +147,11 @@ impl<'a> Population<'a> {
                     p.abandoned.insert(id);
                 }
                 let identities = p.identity.entry(id).or_default();
-                for record in db.measurements(id)? {
+                let records = db.measurements(id)?;
+                let mut collector = metrics::Collector::default();
+                collector.read(db, run, &records)?;
+                p.samples.insert(id, collector.finish().0);
+                for mut record in records {
                     if record.hosted_models.is_some() {
                         p.models.entry(id).or_default().observe(&record);
                     }
@@ -157,8 +165,7 @@ impl<'a> Population<'a> {
                     if record.missing_baseline {
                         p.baseline_gaps.insert(id);
                     }
-                    let mut row = record.row;
-                    row.api = None;
+                    let row = &record.row;
                     if let Some(b) = row.usage {
                         for (i, sum) in limits.iter_mut().enumerate() {
                             *sum = sum
@@ -185,7 +192,12 @@ impl<'a> Population<'a> {
                         });
                         p.direct.entry(id).or_default().push(row.clone());
                     }
-                    p.usage.entry(id).or_default().push(row);
+                    // Direct diagnostic subsets retain their own bounds.
+                    // Only complete Run selections can use a joint proof.
+                    if ties {
+                        p.counters.collect(run, &mut record);
+                    }
+                    p.usage.entry(id).or_default().push(record.row);
                 }
                 if identities.is_empty() {
                     identities.insert(Observed {
@@ -244,7 +256,13 @@ impl<'a> Population<'a> {
         }
     }
 
-    pub fn summarize(&self, all: &mut Row, rows: &mut [Row], mixed: bool) -> (Slice, Slice) {
+    pub fn summarize(
+        &self,
+        db: &TelemetryDb,
+        all: &mut Row,
+        rows: &mut [Row],
+        mixed: bool,
+    ) -> Result<(Slice, Slice), String> {
         for &i in &self.covered {
             rows[i].with_runs += 1;
             all.with_runs += 1;
@@ -316,16 +334,26 @@ impl<'a> Population<'a> {
                 cross.extend(selected);
             }
         }
-        self.measure(all, &included, mixed);
+        self.measure(db, all, &included, mixed)?;
         for (row, selection) in rows.iter_mut().zip(&groups) {
-            self.measure(row, selection, false);
+            self.measure(db, row, selection, false)?;
         }
-        let mut exposure = self.slice(&outside, false, mixed);
+        let selection = metrics::Selection {
+            partial: false,
+            mixed_units: mixed,
+        };
+        let mut exposure = self.slice(db, &outside, false, selection)?;
         exposure.runs = outside_links;
-        (self.slice(&cross, false, mixed), exposure)
+        Ok((self.slice(db, &cross, false, selection)?, exposure))
     }
 
-    fn measure(&self, row: &mut Row, selection: &Selection<'_>, mixed: bool) {
+    fn measure(
+        &self,
+        db: &TelemetryDb,
+        row: &mut Row,
+        selection: &Selection<'a>,
+        mixed: bool,
+    ) -> Result<(), String> {
         let runs = &selection.runs;
         if row.with_runs < row.items {
             row.warnings.insert("missing_run_evidence");
@@ -334,10 +362,15 @@ impl<'a> Population<'a> {
             || row.with_runs < row.items
             || row.open > 0
             || row.warnings.contains("unfinished_run");
-        let mut totals = self.slice(runs, false, mixed);
-        if partial {
-            totals.request_coverage.mark_incomplete();
-        }
+        let mut totals = self.slice(
+            db,
+            runs,
+            false,
+            metrics::Selection {
+                partial,
+                mixed_units: mixed,
+            },
+        )?;
         row.warnings.append(&mut totals.warnings);
         if !mixed && !runs.is_empty() {
             if totals.amount.tokens.is_none() {
@@ -356,27 +389,41 @@ impl<'a> Population<'a> {
         row.included = totals;
         let subset = |select: &dyn Fn(&RunInfo) -> bool| {
             let chosen: Vec<_> = runs.iter().copied().filter(|r| select(r)).collect();
-            self.slice(&chosen, true, mixed)
+            self.slice(
+                db,
+                &chosen,
+                true,
+                metrics::Selection {
+                    partial: false,
+                    mixed_units: mixed,
+                },
+            )
         };
         row.failed_or_cancelled = subset(&|r| {
             matches!(
                 r.row.status.as_deref(),
                 Some("failed" | "cancelled" | "aborted")
             )
-        });
-        row.no_commit_reviews = subset(&|r| r.row.role == "review" && r.row.commit_count == 0);
-        row.abandoned_only = subset(&|r| self.abandoned.contains(r.row.run_id.as_str()));
+        })?;
+        row.no_commit_reviews = subset(&|r| r.row.role == "review" && r.row.commit_count == 0)?;
+        row.abandoned_only = subset(&|r| self.abandoned.contains(r.row.run_id.as_str()))?;
+        Ok(())
     }
 
-    fn slice(&self, runs: &[&RunInfo], direct: bool, mixed: bool) -> Slice {
+    fn slice(
+        &self,
+        db: &TelemetryDb,
+        runs: &[&'a RunInfo],
+        direct: bool,
+        selection: metrics::Selection,
+    ) -> Result<Slice, String> {
         let mut result = Slice {
             runs: runs.len(),
             ..Slice::default()
         };
-        if runs.is_empty() {
-            return result;
+        if runs.is_empty() && !selection.partial {
+            return Ok(result);
         }
-        let usage = if direct { &self.direct } else { &self.usage };
         let mut members = crate::request_coverage::RequestCoverage::default();
         for run in runs {
             let id = run.row.run_id.as_str();
@@ -390,14 +437,30 @@ impl<'a> Population<'a> {
                 members.include_observations(seen);
             }
         }
-        result.request_coverage = if direct {
-            // A filtered direct-only slice has no independent inventory.
-            members.resolve()
-        } else {
-            members.for_runs(runs.iter().map(|r| &r.proof))
-        };
         let nodes: Vec<_> = runs.iter().copied().map(node).collect();
-        let coverage = cover(&nodes, usage);
+        let coverage = if direct {
+            cover(&nodes, &self.direct)
+        } else {
+            self.counters.cover_selection(db, &nodes, &self.usage)?
+        };
+        if direct {
+            // A filtered direct-only slice has no independent inventory.
+            result.request_coverage = members.resolve();
+        } else {
+            let mut evidence = metrics::Evidence::default();
+            for run in runs {
+                if let Some(sample) = self.samples.get(run.row.run_id.as_str()) {
+                    evidence.include(sample);
+                }
+            }
+            result.request_coverage = evidence.requests(&members, runs.iter().map(|r| &r.proof));
+            if selection.partial {
+                result.request_coverage.mark_incomplete();
+            }
+            result.metric_coverage =
+                Some(evidence.project(&coverage, &result.request_coverage, selection));
+            result.model_quality = Some(evidence.quality);
+        }
         let mut record_warnings = |messages: Vec<String>| {
             for message in messages {
                 if let Some((code, _)) = message.split_once(':') {
@@ -415,12 +478,12 @@ impl<'a> Population<'a> {
                 }
             }
         };
-        if !mixed {
+        if !selection.mixed_units {
             record_warnings(coverage.warnings);
             record_warnings(coverage.cost_warnings);
             // Absence alone weakens the total only outside tree coverage.
             // Direct slices pass no tree readings, so require their own evidence.
-            result.amount = Amount::from_bounds(if coverage.has_unmeasured_runs {
+            result.amount = Amount::from_bounds(if coverage.unmeasured_runs > 0 {
                 coverage.totals.unknown()
             } else {
                 coverage.totals
@@ -432,7 +495,7 @@ impl<'a> Population<'a> {
         result.cost = coverage
             .cost
             .map(|c| {
-                let c = if coverage.has_unmeasured_runs {
+                let c = if coverage.unmeasured_runs > 0 {
                     c.into_unknown()
                 } else {
                     c
@@ -440,6 +503,6 @@ impl<'a> Population<'a> {
                 c.to_evidence(registry)
             })
             .unwrap_or_default();
-        result
+        Ok(result)
     }
 }

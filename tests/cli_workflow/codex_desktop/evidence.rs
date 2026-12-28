@@ -155,8 +155,23 @@ fn native_evidence_survives_reopen_and_late_completion() {
         assert!(!saved.contains("SECRET"));
         test.json(&["validate"]);
         let r = test.rebuilt();
-        // A supplement does not edit a previously declared partial end.
-        assert_eq!(r["complete_runs"], 0);
+        // Only the original attempt was missing. Its receipt closes the
+        // current gap; the declaration remains immutable.
+        assert_eq!(r["complete_runs"], 1);
+        let row = &r["runs"][0];
+        assert_eq!(row["completeness"], "complete");
+        assert!(row["gap_reason"].is_null());
+        assert_eq!(row["end_declaration"]["completeness"], "partial");
+        assert_eq!(
+            row["end_declaration"]["gap_reason"],
+            "unresolved_tool_results"
+        );
+        let reason = if text {
+            "unknown_tool_status"
+        } else {
+            "pending_tool_result"
+        };
+        assert_eq!(row["end_declaration"]["tool_gaps"][reason], 1);
         assert_eq!(
             r["outcomes"]["tools"]["results"],
             serde_json::json!({"succeeded":1})

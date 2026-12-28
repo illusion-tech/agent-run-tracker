@@ -1,4 +1,13 @@
 unknown = 未知
+label-metrics = 指标完整度
+label-original-end = 原始收尾
+label-model-sample = 模型样本
+metric-exact = 精确
+metric-lower-bound = 下界
+metric-na = 不适用
+metric-summary = 请求数{ $requests }  ·  Token { $tokens }  ·  费用{ $cost }  ·  已观测样本中，工具结果 { $tools }，请求延迟 { $latency }，模型归属 { $model }
+original-end = { $at } 毫秒  ·  { $completeness }  ·  { $reasons }  ·  { $attempts }
+model-sample = { $id }  ·  模型和结果均可核实 { $used }/{ $total }  ·  未归属 { $missing }  ·  排除原因及数量 { $reasons }
 label-coverage = 记录覆盖
 label-pr-rework = PR 返工
 label-unregistered-models = 未登记模型

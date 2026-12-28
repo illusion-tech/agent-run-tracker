@@ -51,6 +51,7 @@ const RUN_ENDED_KEYS: &[&str] = &[
     "ended_at_ms",
     "run_wall_time_ms",
     "known_wait_time_ms",
+    "tool_gaps",
     "provenance",
 ];
 
@@ -422,6 +423,21 @@ fn check_raw_event_json(raw: &Value, frozen: bool) -> Result<(), Vec<String>> {
         }
     }
 
+    if let Some(gaps) = obj.get("tool_gaps") {
+        match gaps.as_array() {
+            Some(items) => {
+                for item in items {
+                    check_object_whitelist(
+                        item,
+                        "tool_gaps",
+                        &["attempt", "state"],
+                        &mut violations,
+                    );
+                }
+            }
+            None => violations.push("tool_gaps 必须是数组".into()),
+        }
+    }
     if let Some(prov) = obj.get("provenance") {
         check_object_whitelist(prov, "provenance", PROVENANCE_KEYS, &mut violations);
     }

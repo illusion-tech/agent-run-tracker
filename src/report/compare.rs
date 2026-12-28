@@ -177,6 +177,12 @@ impl Text {
                     self.render_pricing_gaps("", cost);
                 }
             }
+            if let Some(coverage) = &r.included.metric_coverage {
+                self.metric_summary(coverage, Some(id));
+            }
+            if let Some(quality) = &r.included.model_quality {
+                self.model_sample(id, quality);
+            }
             self.hosted_evidence(&r.included.request_coverage, &r.included.model_evidence);
             if !r.warnings.is_empty() {
                 self.row(

@@ -574,6 +574,67 @@ fn uncollected_tail_is_checked_against_current_evidence() {
     assert!(!cli.pending_record(&run).exists());
 }
 
+#[test]
+fn confirmed_tool_only_ranges_allow_a_distinct_end_without_model_loss() {
+    for defer in [false, true] {
+        let cli = Cli::new();
+        let (run, _) = cli.start();
+        let file = cli.write(&[
+            api("A-req", "2026-12-08T09:59:58.000Z"),
+            tool_reply("A", "A-req", "2026-12-08T10:00:00.000Z", "T"),
+            progress("2026-12-08T10:00:01.000Z"),
+            api("B-req", "2026-12-08T10:00:02.000Z"),
+            reply("B", "B-req", "2026-12-08T10:00:03.000Z"),
+            progress("2026-12-08T10:00:04.000Z"),
+        ]);
+        let imported = cli.ingest(&file, None);
+        assert_eq!(imported["pending_requests"], 0);
+        assert_eq!(imported["pending_tools"], 1);
+        let task = || cli.json(&["report", "task", "gh:illusion-tech/demo#1"]);
+        let before = task();
+        let reason = if defer {
+            assert!(cli.defer(&[]).status.success());
+            let done = cli.json(&["run", "finalize", "--run", &run, "--allow-partial"]);
+            assert_eq!(done["gap_reason"], "missing_tool_result");
+            "missing_tool_result"
+        } else {
+            refused(&cli.end("complete", None), "pending_units_at_end");
+            let done = cli.end("partial", Some("pending_tool_result"));
+            assert!(done.status.success(), "{done:?}");
+            "pending_tool_result"
+        };
+        cli.json(&["validate"]);
+        cli.json(&["sync", "rebuild"]);
+        let report = task();
+        assert_eq!(report["runs"][0]["end_declaration"]["gap_reason"], reason);
+        assert_eq!(
+            report["metric_coverage"]["tool_results"]["state"],
+            "unknown"
+        );
+        assert_eq!(
+            report["metric_coverage"]["total_tokens"],
+            before["metric_coverage"]["total_tokens"]
+        );
+        assert_eq!(report["metric_coverage"]["total_tokens"]["value"], 24);
+        assert!(
+            !report["runs"][0]["gap_reason"]
+                .to_string()
+                .contains("missing_response_records")
+        );
+    }
+}
+
+#[test]
+fn a_tool_reason_cannot_release_a_pending_request() {
+    let cli = Cli::new();
+    cli.start();
+    let path = cli.write(&[api("A-req", "2026-12-08T09:59:58.000Z")]);
+    assert_eq!(cli.ingest(&path, None)["pending_requests"], 1);
+    for reason in ["pending_tool_result", "unresolved_tool_results"] {
+        refused(&cli.end("partial", Some(reason)), "pending_units_at_end");
+    }
+}
+
 /// Units known to be pending in the middle rule out `complete`, so the gap
 /// they leave stays among the gaps in doctor.
 #[test]
@@ -604,6 +665,19 @@ fn known_pending_units_rule_out_complete() {
     );
     let ended = cli.end("partial", Some("missing_response_records"));
     assert!(ended.status.success(), "{ended:?}");
+    let current = cli.json(&["report", "task", "gh:illusion-tech/demo#1"]);
+    assert_eq!(
+        current["runs"][0]["end_declaration"]["gap_reason"],
+        "missing_response_records,pending_tool_result"
+    );
+    assert_eq!(
+        current["metric_coverage"]["total_tokens"]["state"],
+        "lower_bound"
+    );
+    assert_eq!(
+        current["metric_coverage"]["tool_results"]["reasons"]["pending_tool_result"],
+        1
+    );
     assert_eq!(cli.doctor_ids("completeness_gaps"), vec![run]);
     assert!(cli.doctor_ids("lower_bound_runs").is_empty());
 }

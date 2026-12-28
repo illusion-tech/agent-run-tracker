@@ -823,18 +823,24 @@ art run end --status <STATUS> [--completeness <LEVEL>] [--gap-reason <TEXT>]
 attempts provide durable evidence. ART checks the Run file under lock.
 For pending, unknown or conflicting results, complete the evidence or use
 `--completeness partial --gap-reason unresolved_tool_results`. Otherwise
-the end fails with `unresolved_tools_at_end` (exit code 2). A later import
-can refine a result without changing the original end declaration.
+the end fails with `unresolved_tools_at_end` (exit code 2). The end receipt
+groups the recorded `tool_gaps` by `pending_tool_result`, `unknown_tool_status`
+and `conflicting_tool_results`. A later import can refine the current result
+without changing the original end declaration. Repeat the original range in
+the owning Run. A result in another Run cannot clear it.
 
 **Pending records.** ART checks a new end against the
 [pending records](#pending-records) of this worktree while it holds the lock
 of the Run file, so no import commits between the check and the end. When a
 file or range holds pending units, or its record is unconfirmed or stale, the
 end is refused with exit code `2` (`pending_units_at_end`) and the Run stays
-open. An end with `--completeness partial` passes if its reasons include
-`missing_response_records`; one that names `uncollected_tail` must pass the
-checks below instead. A `complete` Run therefore never leaves out a gap that
-ART knows of.
+open. If every range is confirmed and only tools are pending, use
+`--completeness partial --gap-reason pending_tool_result`. A range with
+pending requests, stale evidence or no confirmation needs
+`missing_response_records`. Combine simultaneous gaps in one comma-separated
+`--gap-reason`. ART preserves an explicit missing-response declaration and
+records a known pending tool separately. A declaration of `uncollected_tail`
+must pass the checks below.
 
 **`uncollected_tail`.** This gap reason declares that only the tail of the
 session was not collected: the request that ran the import in its own session,
@@ -848,7 +854,7 @@ end with exit code `2` in these cases, checked in this order:
 | `uncollected_tail_unrecorded` | This worktree recorded no import into the Run. |
 | `uncollected_tail_unconfirmed` | A record is not confirmed for the current content of its file. Import those ranges again. |
 | `uncollected_tail_nothing_pending` | No file or range was left with something pending. |
-| `uncollected_tail_not_tail` | In some file or range, something pending is not the tail of its file. Declare `missing_response_records` instead. |
+| `uncollected_tail_not_tail` | In some file or range, something pending is not the tail of its file. Declare `pending_tool_result` for tools alone or `missing_response_records` for missing requests. |
 
 Only the readers of the Claude Code transcript and of the Claude Code session
 events can report a tail, and the last import of each file and range counts. For
@@ -948,7 +954,7 @@ repository, repository key and month from the record. It works in these steps:
 | All clean, no declared gap reason | The Run ends as `complete`. |
 | All clean, with a declared gap reason | The Run ends as `partial` with that reason. |
 | Any range not clean or failed | Nothing is written, and the Run stays open with its record (`finalize_incomplete`). |
-| The same, with `--allow-partial` | The ranges that could be read are written, units without a terminal record included. The Run ends as `partial` with `missing_response_records`, added to a declared gap reason. |
+| The same, with `--allow-partial` | The ranges that could be read are written, units without a terminal record included. The Run ends as `partial`. ART adds `missing_response_records` for missing requests or unread ranges and `missing_tool_result` for missing tool results. It keeps any explicit declaration. |
 
 **Proofs at the cutoff.** Each proof is marked `cutoff` and names, as
 `replaces_until_ms`, the upper bound that its range was imported with. The
@@ -2039,7 +2045,9 @@ matching result. To close with that gap use
 `art run end --status succeeded --completeness partial --gap-reason unresolved_tool_results`
 when the work succeeded. Choose the actual work status. Include separate
 reasons for missing model responses. An unresolved tool can later be
-confirmed by importing into its original Run, even after handoff.
+confirmed by importing into its original Run, even after handoff. Inspect
+`runs[].end_declaration` for the original decision and `metric_coverage`
+for what the evidence can prove now.
 
 For a Codex receipt add `status` inside `response`. For a metered direct
 CLI Run supply only `object`, `id` and `status` against a verified native
@@ -2943,7 +2951,7 @@ the `Doctor` row holds `items` and the counts in the third column:
   `missing_response_records` that `uncollected_tail` qualifies. A Run ended as
   `unknown`, or as `partial` without a reason, stays among the gaps. Reasons
   are read as recorded, also those of a [restored Run](#restore-a-run). The
-  totals are lower bounds as for any partial Run, but the Run needs no action.
+  affected usage totals are lower bounds. The Run needs no action.
 - **Transcript checks.** `coverage_checks` of a Run in either array names the
   checks that its
   [coverage proofs](sources/claude_code_transcript.md#report-rule) miss, in
@@ -2971,6 +2979,53 @@ coverage. This also applies to existing records.
 - `observed_input_tokens` and `observed_output_tokens` retain the known
   portions of input and output.
 - A missing latency or tool status does not erase measured tokens.
+
+Use `metric_coverage` in JSON for a task, each entry of `report runs`, a
+breakdown, a whole-Run comparison slice such as `all.included`, and doctor
+for the repository. Compare like selections. A shared Run counts once in a
+selection, even when several work items link it. Individual work items
+cannot use a shared Run's inventory to establish their own exact counts.
+Repeated cumulative readings with ambiguous ownership can prove a joint
+increment for the selected group while leaving individual shares unknown.
+A comparison's direct-only subsets keep their existing direct amounts.
+Use the separate member analysis for revised assignments.
+
+Each metric has `state`, `measured`, `eligible` and a `reasons` map. Only
+`exact` and `lower_bound` have a `value`. Zero is a possible value in both
+states. `unknown` means insufficient evidence. `not_applicable` means the
+metric has no applicable population. Counts describe the observed sample.
+They cannot certify that a missing tail is empty. A reason counts the
+objects it affects, including distinct absent inventory members. A gap
+without a known list counts once per affected Run. Reasons can overlap.
+
+| Metric | Evidence and unit |
+| --- | --- |
+| `requests` | Distinct identified members. Only an independent inventory can close the population, including an explicitly empty one. |
+| `input_tokens`, `uncached_input_tokens`, `cache_read_input_tokens`, `cache_write_input_tokens`, `output_tokens`, `reasoning_output_tokens`, `total_tokens` | Proven token amounts. Sample sizes count usage records. Tree totals and components can have different coverage. |
+| `estimated_cost_usd`, `cost_basis`, `cost_by_basis` | Estimated amounts and their evidence. Keep incompatible bases separate. Missing prices do not imply free usage. |
+| `tool_results` | Attempts with a resolved observation. A verified nonterminal poll resolves the poll only. Use `outcomes.tools.confirmed` for confirmed terminals of supported attempts. |
+| `tool_cumulative_time_ms`, `tool_active_time_ms` | Sum and within-Run union of measured call intervals. A genuine zero interval differs from a missing end. |
+| `requests_with_latency`, `request_latency_sum_ms` | Requests with latency and the sum of those measurements. Prefer native latency, then verified planner evidence. |
+| `run_api_duration_ms`, `reported_wall_ms`, `reported_wait_ms` | API coverage, declared wall time and explicitly reported known wait, in milliseconds. Do not infer waiting time from gaps between Runs. |
+| `harness`, `runtime`, `model`, `provider_model` | Identified Runs, measurements with known runtime, attributable measurements and hosted records with provider-reported model. |
+
+The current `gap_reason` lists a code once. For an ended Run,
+`end_declaration` retains its end time, completeness, original reasons and
+any scoped tool counts. Doctor lists scoped originals in `end_declarations`.
+A matching later result can discharge one named attempt. The umbrella
+`unresolved_tool_results` remains until all named gaps resolve. A conflict
+can reopen it. Missing model responses, unscoped declarations and other
+independent gaps survive. A verified result outside an import range can
+resolve a reference without contributing its own usage to that range.
+
+For comparisons, `model_quality` shows `observed_requests`,
+`eligible_requests`, `unattributed_requests`, `excluded` and `by_model`.
+Each observed request has at most one exclusion, with missing or conflicting
+identity checked first. Divide `succeeded` by `confirmed` within a model
+only for a nonzero denominator. This is a request outcome sample. It cannot
+establish task acceptance or the success rate of unseen requests. Confirmed
+failures stay in the sample. All measured work, including unassigned and
+unverified attempts, stays in the appropriate investment totals.
 
 #### PR rework
 

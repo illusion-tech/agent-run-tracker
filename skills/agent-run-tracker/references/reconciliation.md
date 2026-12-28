@@ -166,6 +166,18 @@ report, look at these fields even on exit `0`:
 | `unregistered_models` | Observed models that the registry does not know. |
 | `member_gaps.results` | Check missing delivery, adoption and independent review separately. Recheck detached receipts and conflicts against the original members. |
 
+When the installed release emits `metric_coverage`, inspect it on the
+task, Run, breakdown, whole-Run comparison slice or repository you are
+reporting. Read `value` only for `exact` or `lower_bound`. Keep `unknown`
+and `not_applicable` distinct. Report `measured`, `eligible` and affected
+counts in `reasons` for the metric in question. A Run can be partial and
+still have an exact token total. A verified zero is a measurement.
+
+For a comparison, report `model_quality.eligible_requests` out of
+`observed_requests`, the unattributed count and `excluded` reasons. Use
+only confirmed outcomes with a verified model for model success rates.
+Keep measured failures and unattributed work in the investment totals.
+
 ### Compare parts of a work item
 
 ```sh
@@ -516,7 +528,9 @@ art --repo "$repo" --data-repo "$data" --json ingest claude-code --file "$log" -
   transcript has stopped growing.
 - Check `pending_requests` and `pending_tools` again. A Run that ended with
   `missing_response_records` keeps that gap after its pending records are
-  collected.
+  collected. A later terminal can discharge its own scoped tool gap.
+  Compare the original `end_declaration` with the current `gap_reason`.
+  An unscoped declaration stays open. Never edit a historical end.
 - A `retired_source` notice or warning means that the Run holds records that an
   earlier version wrote from stream-json or OTel. They count for nothing. Do not
   delete them. To restore the observed usage, import the original transcript,

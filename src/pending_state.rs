@@ -39,6 +39,10 @@ pub const UNCOLLECTED_TAIL: &str = "uncollected_tail";
 
 /// The gap reason of a Run that ended with pending units.
 pub const MISSING_RESPONSE_RECORDS: &str = "missing_response_records";
+/// A confirmed selection left tools unpublished. It does not identify
+/// their attempts, so a different source's receipt cannot discharge it.
+pub const PENDING_TOOL_RESULT: &str = "pending_tool_result";
+pub const UNRESOLVED_TOOL_RESULTS: &str = "unresolved_tool_results";
 
 /// One file and range of one reader.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

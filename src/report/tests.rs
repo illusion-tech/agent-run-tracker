@@ -3,6 +3,15 @@ use agent_run_tracker::store::{
     CompletenessGap, DoctorReport, PrReworkGap, RunListRow, TelemetryDb, UnresolvedCommit,
 };
 
+fn empty_doctor() -> DoctorReport {
+    let mut d = TelemetryDb::open_in_memory()
+        .unwrap()
+        .doctor_report()
+        .unwrap();
+    d.pricelist_version = None;
+    d
+}
+
 fn text(pretty: bool) -> Text {
     let mut text = Text::new(pretty, crate::Lang::En);
     text.color = false;
@@ -12,6 +21,7 @@ fn text(pretty: bool) -> Text {
 fn run(id: &str, status: &str, reason: Option<&str>) -> RunListRow {
     RunListRow {
         run_id: id.into(),
+        end_declaration: None,
         declared_root_runtime: None,
         role: "review".into(),
         status: Some(status.into()),
@@ -188,26 +198,7 @@ fn one_run_level_reading_never_turns_into_one_request_or_a_latency() {
 
 #[test]
 fn doctor_limits_are_per_category_and_untrusted_values_stay_in_one_row() {
-    let mut d = DoctorReport {
-        member_gaps: Default::default(),
-        model_evidence: Default::default(),
-        request_coverage: Default::default(),
-        completeness_gaps: vec![],
-        lower_bound_runs: vec![],
-        open_runs: vec![],
-        unresolved_commits: vec![],
-        missing_rework_rounds: vec![],
-        unregistered_models: vec![],
-        registry_version: agent_run_registry::VERSION.to_owned(),
-        pricelist_version: None,
-        unpriced_models: vec![],
-        unpriced_missing_timestamp_requests: 0,
-        unpriced_before_pricelist_requests: 0,
-        unpriced_missing_rate_requests: 0,
-        unpriced_missing_rates: vec![],
-        unpriced_incomplete_usage_requests: 0,
-        art_pin: None,
-    };
+    let mut d = empty_doctor();
     for i in 0..3 {
         d.completeness_gaps.push(CompletenessGap {
             run_id: format!("gap_{i}"),
@@ -246,26 +237,7 @@ fn doctor_limits_are_per_category_and_untrusted_values_stay_in_one_row() {
 
 #[test]
 fn doctor_names_the_transcript_checks_a_lower_bound_run_misses() {
-    let mut d = DoctorReport {
-        member_gaps: Default::default(),
-        model_evidence: Default::default(),
-        request_coverage: Default::default(),
-        completeness_gaps: vec![],
-        lower_bound_runs: vec![],
-        open_runs: vec![],
-        unresolved_commits: vec![],
-        missing_rework_rounds: vec![],
-        unregistered_models: vec![],
-        registry_version: agent_run_registry::VERSION.to_owned(),
-        pricelist_version: None,
-        unpriced_models: vec![],
-        unpriced_missing_timestamp_requests: 0,
-        unpriced_before_pricelist_requests: 0,
-        unpriced_missing_rate_requests: 0,
-        unpriced_missing_rates: vec![],
-        unpriced_incomplete_usage_requests: 0,
-        art_pin: None,
-    };
+    let mut d = empty_doctor();
     // A complete doctor shows no section.
     assert!(!text(false).doctor(&d).contains("Transcript checks"));
     d.lower_bound_runs.push(CompletenessGap {

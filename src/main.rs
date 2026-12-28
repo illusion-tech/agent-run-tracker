@@ -2890,8 +2890,8 @@ struct SourceLog<'a> {
 
 /// Check a new end of a Run against what the imports of this worktree left
 /// pending (`pending_state`), under the Run's file lock and the lock of its
-/// record. Units known to be pending, or selections whose counts were never
-/// confirmed, need `partial` with `missing_response_records`;
+/// record. Pending model units or unconfirmed selections need an explicit
+/// missing-response declaration. A confirmed tool-only gap is separate.
 /// `uncollected_tail` needs everything pending to be the tail of its file,
 /// and brings `missing_response_records` with it, which releases that do not
 /// know the tail read as missing usage.
@@ -2926,7 +2926,7 @@ fn check_pending_at_end(
             }
             pending_state::TailCheck::NotTail(n) => {
                 return Err(CliError::Validation(format!(
-                    "Run `{run_id}` 有 `{n}` 个文件或区间的未完成项不只属于其末条请求，请改为声明 missing_response_records (uncollected_tail_not_tail)"
+                    "Run `{run_id}` 有 `{n}` 个区间的未完成项不只属于末条请求。仅工具待定时用 pending_tool_result，缺请求时用 missing_response_records (uncollected_tail_not_tail)"
                 )));
             }
         }
@@ -2939,10 +2939,29 @@ fn check_pending_at_end(
         return Ok(outcome);
     }
     let open = imports.iter().filter(|import| import.open()).count();
-    if open > 0 && (outcome.completeness != Completeness::Partial || !missing) {
+    let models_open = imports.iter().any(|import| {
+        import.evidence != pending_state::Evidence::Confirmed || import.pending_requests > 0
+    });
+    let tools_open = imports.iter().any(|import| {
+        import.evidence == pending_state::Evidence::Confirmed && import.pending_tools > 0
+    });
+    let declared_tool = pending_state::names(reasons, pending_state::PENDING_TOOL_RESULT);
+    let unresolved = pending_state::names(reasons, pending_state::UNRESOLVED_TOOL_RESULTS);
+    if open > 0
+        && (outcome.completeness != Completeness::Partial
+            || (!missing && (models_open || !(declared_tool || unresolved))))
+    {
         return Err(CliError::Validation(format!(
-            "Run `{run_id}` 最近一次导入在 `{open}` 个文件或区间留有未完成项或未经确认的记录：请在这些单位写完后重新导入，或以 --completeness partial --gap-reason missing_response_records 结束；只剩会话末段时用 uncollected_tail (pending_units_at_end)"
+            "Run `{run_id}` 最近一次导入在 `{open}` 个文件或区间留有未完成项或未经确认的记录。请重新导入，或以 --completeness partial 结束。仅工具待定时用 --gap-reason pending_tool_result，缺请求或证据未经确认时用 missing_response_records (pending_units_at_end)"
         )));
+    }
+    // Keep this separate even if the same Run also has a scoped snapshot.
+    if tools_open && !declared_tool {
+        outcome.gap_reason = Some(format!(
+            "{},{}",
+            reasons.unwrap_or_default(),
+            pending_state::PENDING_TOOL_RESULT
+        ));
     }
     Ok(outcome)
 }

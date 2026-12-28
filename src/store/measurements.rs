@@ -88,7 +88,7 @@ pub(super) struct Measurement {
     pub model: Option<ModelId>,
     pub effort: String,
     pub kind: RecordKind,
-    pub has_latency: bool,
+    pub request_latency_ms: Option<u64>,
     pub missing_baseline: bool,
     pub pricing_gaps: Vec<PricingGap>,
     pricing_source: String,
@@ -149,6 +149,14 @@ impl Measurement {
     }
 }
 
+/// A joint proof requires at least two candidate Runs.
+pub(super) fn counter_ties(runs: &[super::details::RunInfo]) -> bool {
+    runs.iter()
+        .filter(|run| super::declares_gap(run.row.gap_reason.as_deref(), "ambiguous_counter_order"))
+        .nth(1)
+        .is_some()
+}
+
 /// Direct counter shares waiting for the Task population. Their original
 /// bounds have already been observed by the breakdown and stay in SQLite.
 #[derive(Default)]
@@ -158,7 +166,7 @@ pub(super) struct TaskCounters<'a> {
 
 /// Only a joint reading can reveal some conflicts. Report them on the
 /// Task, without assigning the conflicting increment to a particular Run.
-pub(super) struct JointUsage {
+struct JointUsage {
     pub bounds: Bounds,
     pub conflicts: BTreeSet<&'static str>,
 }
@@ -244,7 +252,50 @@ impl<'a> TaskCounters<'a> {
         Ok(joint)
     }
 
-    pub fn finish(
+    /// A comparison can reuse each Run in several populations. Copy only
+    /// selected data and only if we held back direct readings for a tie.
+    pub fn cover_selection(
+        &self,
+        db: &TelemetryDb,
+        nodes: &[RunNode<'a>],
+        usage: &HashMap<&'a str, RunUsage>,
+    ) -> Result<crate::coverage::Coverage<'a>, String> {
+        if self.shares.is_empty() {
+            return Ok(crate::coverage::cover(nodes, usage));
+        }
+        let selected = nodes.iter().map(|n| n.run_id).collect::<HashSet<_>>();
+        let shares = self
+            .shares
+            .iter()
+            .filter(|(_, (id, _))| selected.contains(id))
+            .map(|(key, &share)| (key.clone(), share))
+            .collect();
+        let records = selected
+            .into_iter()
+            .filter_map(|id| usage.get(id).map(|u| (id, u.clone())))
+            .collect();
+        Self { shares }.cover(db, nodes, records)
+    }
+
+    pub fn cover(
+        self,
+        db: &TelemetryDb,
+        nodes: &[RunNode<'a>],
+        mut usage: HashMap<&'a str, RunUsage>,
+    ) -> Result<crate::coverage::Coverage<'a>, String> {
+        let joint = self.finish(db, nodes, &mut usage)?;
+        let mut coverage = crate::coverage::cover(nodes, &usage);
+        coverage.totals = coverage.totals.add(&joint.bounds);
+        if !joint.conflicts.is_empty() {
+            let fields = joint.conflicts.into_iter().collect::<Vec<_>>().join(", ");
+            coverage
+                .warnings
+                .push(format!("usage_field_conflict: {fields}"));
+        }
+        Ok(coverage)
+    }
+
+    fn finish(
         mut self,
         db: &TelemetryDb,
         nodes: &[RunNode<'a>],
@@ -335,14 +386,22 @@ impl TelemetryDb {
         Ok(reports)
     }
 
-    // A prefix stored against a smaller later increment can cause a
-    // spurious usage_field_conflict. Reassemble the gaps by request so
-    // real conflicts on other records of the same Run are never erased.
-    pub(super) fn resumed_gap_reason(
+    /// Resolve corrections before coalescing codes, for both the Run list
+    /// and the diagnosis of that same Run in doctor and summary.
+    pub(super) fn current_gap_reason(
         &self,
         run_id: &str,
         reason: &mut Option<String>,
     ) -> Result<(), String> {
+        self.resumed_gap_reason(run_id, reason)?;
+        *reason = super::metrics::unique_reasons(reason.as_deref());
+        Ok(())
+    }
+
+    // A prefix stored against a smaller later increment can cause a
+    // spurious usage_field_conflict. Reassemble the gaps by request so
+    // real conflicts on other records of the same Run are never erased.
+    fn resumed_gap_reason(&self, run_id: &str, reason: &mut Option<String>) -> Result<(), String> {
         if !reason.as_deref().is_some_and(|s| {
             s.contains("usage_field_conflict") && s.contains("missing_initial_baseline")
         }) {
@@ -371,7 +430,7 @@ impl TelemetryDb {
         let declared: Option<String> = self
             .conn
             .query_row(
-                "SELECT gap_reason FROM runs WHERE run_id = ?1",
+                "SELECT current_reason FROM runs WHERE run_id = ?1",
                 [run_id],
                 |r| r.get(0),
             )
@@ -757,7 +816,7 @@ impl TelemetryDb {
                     model,
                     effort,
                     kind,
-                    has_latency: request_latency_ms.is_some(),
+                    request_latency_ms,
                     missing_baseline,
                     reported,
                     inferred_initial_output,

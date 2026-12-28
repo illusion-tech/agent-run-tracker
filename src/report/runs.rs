@@ -125,6 +125,10 @@ impl Text {
             );
             self.row("  Declared runtime", value);
         }
+        if let Some(end) = &r.end_declaration {
+            self.end_declaration(end);
+        }
+        self.metric_summary(&detail.metric_coverage, None);
         self.hosted_evidence(&detail.request_coverage, &detail.model_evidence);
         self.scoped_tokens("direct", &detail.direct);
         if let Some(tree) = &detail.tree_records {

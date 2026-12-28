@@ -174,6 +174,13 @@ evidence of which runtime executed a request. The registered engines are
 `anthropic/claude-code`, `google/antigravity` and `openai/codex`. Adding a source combination requires
 a separate reader and capability check.
 
+In reports, `metric_coverage.harness` counts Runs with an identified
+entry point. `runtime` counts measurements with a known execution engine.
+`model` counts attributable measurements. For hosted requests use
+`provider_model` to check provider-reported evidence. A configured or
+requested model alone cannot supply a missing provider identity. The
+registry does not assign unaccounted usage to any model.
+
 For T3 Code Desktop use `t3tools/t3code/desktop` only after verifying the
 actual surface. The hints `T3 Code` and `T3 Code Desktop` require confirmation.
 No web surface is registered for this product. Commit trailers keep their

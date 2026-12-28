@@ -125,7 +125,29 @@ fn a06_pending_late_failure_and_conflict_are_one_timed_attempt() {
     assert_eq!(after["tool_logical_calls"], 1);
     assert_eq!(after["tool_cumulative_time_ms"], 10);
     assert_eq!(after["outcomes"]["tools"]["results"], json!({"failed":1}));
+    assert_eq!(
+        after["runs"][0]["end_declaration"]["tool_gaps"],
+        json!({"pending_tool_result":1})
+    );
+    assert!(
+        !after["runs"][0]["gap_reason"]
+            .to_string()
+            .contains("unresolved_tool_results")
+    );
+    assert_eq!(after["metric_coverage"]["tool_results"]["state"], "exact");
+    assert_eq!(
+        after["metric_coverage"]["requests_with_latency"]["measured"],
+        1
+    );
     assert_eq!(after["outcomes"]["planner_latency_ms"], 1000);
+    assert_eq!(
+        after["metric_coverage"]["request_latency_sum_ms"]["value"],
+        1000
+    );
+    assert_eq!(
+        after["metric_coverage"]["requests_with_latency"]["value"],
+        1
+    );
     assert_eq!(after["total_tokens"], 600);
     planner(&w, &run, Some("DONE"), 1, &[generic("DONE")], false);
     ingest(&w, &run, AG);
@@ -135,6 +157,18 @@ fn a06_pending_late_failure_and_conflict_are_one_timed_attempt() {
         json!({"conflict":1})
     );
     assert_eq!(changed["tool_cumulative_time_ms"], 10);
+    assert_eq!(
+        changed["metric_coverage"]["tool_results"]["reasons"],
+        json!({"conflicting_tool_results":1})
+    );
+    assert_eq!(
+        changed["runs"][0]["end_declaration"],
+        after["runs"][0]["end_declaration"]
+    );
+    assert_eq!(
+        changed["metric_coverage"]["total_tokens"],
+        after["metric_coverage"]["total_tokens"]
+    );
     let file = fs::read_to_string(w.runs().join(format!("{run}.jsonl"))).unwrap();
     assert!(!file.contains("private-"));
 }
@@ -163,6 +197,25 @@ fn a12_late_response_changes_only_the_partition_of_observed_work() {
     assert_eq!(r["requests"]["failed"]["tokens"], 400);
     assert_eq!(r["success_rate"]["denominator"], 2);
     assert_eq!(r["success_rate"]["rate"], 0.5);
+    let included = compare(&w);
+    assert_eq!(included["tokens"], 1000);
+    assert_eq!(included["model_quality"]["observed_requests"], 2);
+    assert_eq!(included["model_quality"]["eligible_requests"], 0);
+    assert_eq!(
+        included["model_quality"]["excluded"],
+        json!({"missing_provider_model":2})
+    );
+    // A client label does not identify the provider model. A verified
+    // failure belongs to that model's quality sample and its investment.
+    append(&w, &run, &model("gpt-6.2-astra"));
+    let labeled = compare(&w);
+    assert_eq!(labeled["tokens"], 1000);
+    assert_eq!(labeled["model_quality"]["eligible_requests"], 1);
+    assert_eq!(labeled["model_quality"]["unattributed_requests"], 1);
+    assert_eq!(
+        labeled["model_quality"]["by_model"]["openai/gpt-6.2-astra"],
+        json!({"requests":1,"confirmed":1,"succeeded":0})
+    );
     assert_eq!(r["success_rate"]["sample_only"], false);
     assert_eq!(r["retries"]["request_tokens"], 600);
     assert_eq!(r["retries"]["request_retries"], 1);
@@ -172,6 +225,13 @@ fn a12_late_response_changes_only_the_partition_of_observed_work() {
     let conflict = task(&w);
     assert_eq!(conflict["outcomes"]["success_rate"]["conflicts"], 1);
     assert_eq!(conflict["outcomes"]["requests"]["conflict"]["tokens"], 400);
+    let included = compare(&w);
+    assert_eq!(included["tokens"], 1000);
+    assert_eq!(included["model_quality"]["eligible_requests"], 0);
+    assert_eq!(
+        included["model_quality"]["excluded"],
+        json!({"conflicting_request_results":1,"missing_provider_model":1})
+    );
     assert_eq!(conflict["total_tokens"], 1000);
 }
 

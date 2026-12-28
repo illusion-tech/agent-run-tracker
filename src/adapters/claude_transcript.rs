@@ -268,6 +268,9 @@ pub struct Pending {
     /// complete only when there are none.
     #[serde(skip)]
     pub forced: usize,
+    /// Subset of forced units that are tools without a result.
+    #[serde(skip)]
+    pub forced_tools: usize,
 }
 
 /// Where the units of one file start: the last of them, and those with
@@ -888,6 +891,7 @@ pub fn parse_with_logs(
         if finalize || (tool.result.is_some() && published.contains(tool.message.as_str())) {
             if tool.result.is_none() {
                 pending.forced += 1;
+                pending.forced_tools += 1;
             }
             out.push((tool.position, ctx.tool(id, tool)));
         } else {

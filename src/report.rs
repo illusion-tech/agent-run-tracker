@@ -4,6 +4,7 @@
 mod breakdown;
 mod compare;
 mod links;
+mod metrics;
 mod runs;
 mod select;
 mod task;
@@ -910,6 +911,7 @@ impl Text {
             }
         }
         self.member_gaps(&d.member_gaps);
+        self.metric_summary(&d.metric_coverage, None);
         self.hosted_evidence(&d.request_coverage, &d.model_evidence);
         self.finish()
     }

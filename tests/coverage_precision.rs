@@ -154,6 +154,16 @@ fn compare_reverse(mut reversed: Vec<TaskSummary>, reference: &[TaskSummary]) {
                     (a - b).abs()
                 );
                 assert_eq!(a.to_bits().abs_diff(b.to_bits()), 1);
+                // The new field repeats this same bound. Require an exact
+                // match to its own order before comparing everything else.
+                use agent_run_tracker::store::metrics::Estimate;
+                let price = &mut got.metric_coverage.estimated_cost_usd.estimate;
+                assert_eq!(*price, Estimate::LowerBound(a));
+                assert_eq!(
+                    want.metric_coverage.estimated_cost_usd.estimate,
+                    Estimate::LowerBound(b)
+                );
+                *price = Estimate::LowerBound(b);
             }
             (a, b) => assert_eq!(a, b),
         }
@@ -1163,6 +1173,39 @@ fn known_counter_categories_and_independent_field_baselines() {
             "Codex first output {first}, possible totals {allowed:?}, exact {:?}",
             r.output_tokens
         );
+    }
+}
+
+#[test]
+fn doctor_and_task_use_the_same_corrected_counter_gaps() {
+    let a = run(1);
+    for ids in [[1, 2], [2, 1]] {
+        let mut db = TelemetryDb::open_in_memory().unwrap();
+        db.ingest_events(&[
+            started(&a),
+            linked(&a, &task(1)),
+            snapshot(
+                &a,
+                ids[0],
+                None,
+                true,
+                json!({"output_tokens":2,"reasoning_output_tokens":2}),
+            ),
+            snapshot(
+                &a,
+                ids[1],
+                None,
+                false,
+                json!({"output_tokens":3,"reasoning_output_tokens":2}),
+            ),
+        ])
+        .unwrap();
+        let report = db.task_summary(&task(1)).unwrap();
+        let doctor = db.doctor_report().unwrap();
+        assert_eq!(doctor.metric_coverage, report.metric_coverage);
+        let reason = &report.runs[0].gap_reason;
+        assert!(!reason.as_deref().unwrap().contains("usage_field_conflict"));
+        assert_eq!(&doctor.completeness_gaps[0].gap_reason, reason);
     }
 }
 

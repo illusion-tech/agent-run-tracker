@@ -15,6 +15,9 @@ mod evidence;
 #[path = "codex_desktop/incremental.rs"]
 mod incremental;
 
+#[path = "codex_desktop/metrics.rs"]
+mod metrics;
+
 struct Desktop {
     root: PathBuf,
     run: PathBuf,

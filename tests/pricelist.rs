@@ -725,6 +725,7 @@ fn ended_event(run_id: &str, status: RunStatus, ended_at_ms: i64) -> EventEnvelo
                 gap_reason: None,
                 adapter_version: "test".to_owned(),
             },
+            tool_gaps: Vec::new(),
             removed: RemovedRunEndedFields::default(),
         },
     }
@@ -1864,6 +1865,25 @@ fn mixed_cost_json_emits_explicit_null_top_level_amounts_across_reports() {
         "--cohort",
         cohort_path.to_str().unwrap(),
     ]);
+
+    let doctor = run_cli_json(&["report", "doctor"]);
+    let metrics = &task_val["metric_coverage"];
+    for report in [
+        &runs_val["runs"][0],
+        &bd_val,
+        &cmp_val["all"]["included"],
+        &doctor,
+    ] {
+        assert_eq!(&report["metric_coverage"], metrics);
+    }
+    assert_eq!(metrics["cost_basis"]["value"], "mixed");
+    assert_eq!(metrics["estimated_cost_usd"]["state"], "unknown");
+    assert_eq!(
+        metrics["estimated_cost_usd"]["reasons"]["mixed_cost_bases"],
+        1
+    );
+    assert!(metrics["estimated_cost_usd"].get("value").is_none());
+    assert_eq!(metrics["cost_by_basis"].as_object().unwrap().len(), 2);
 
     for (label, obj) in [
         ("report task", &task_val),

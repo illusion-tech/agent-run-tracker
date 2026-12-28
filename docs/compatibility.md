@@ -29,12 +29,43 @@ published, and refusing would only leave finished records on the local disk.
 Moving the pin to a new release is a change to the data repository, reviewed like
 any other.
 
+## Metric coverage and end declarations
+
+Upgrade report readers, validation jobs and the data repository's pinned ART
+version before updating writers that publish scoped tool gaps. These writers
+may include a nonempty `tool_gaps` array on a v3 `run_ended`. Older builds can
+reject this field or miss its meaning. Skip publication until all consumers
+can read and validate it. The event identity and schema version are unchanged.
+No other event is required to end a Run.
+
+Rebuild the derived SQLite cache with `art sync rebuild` (layout 49). No raw
+logs, pending files or earlier caches are needed for replay. Existing v3 files
+without the array remain valid. A historical `missing_response_records` can
+cover more than one kind of missing work. A later tool result cannot cancel
+it. An unscoped `unresolved_tool_results` or `pending_tool_result` also
+survives. Preserve published files and v1 link digests. The original
+missing-usage rule still supplies the v1 whole-Run binding. Changes to current
+coverage, including resolving the last named attempt, do not enter that digest.
+
+Old reports can show fewer duplicate codes, additional gaps from guarded
+attempts and clearer missing or partial tool times. For analysis use
+[`metric_coverage`](cli-design.md#effective-coverage). The existing top-level
+counts and timing fields keep their wire types, including legacy numeric zero
+when no tool timing was available. Readers that validate exact JSON shapes
+must allow the new report fields and new end receipt counts. Rust code
+constructing `EventPayload::RunEnded` must supply `tool_gaps` (use
+`Vec::new()` for an unscoped historical end). The Claude transcript
+`Pending` type adds a `forced_tools` count within the existing `forced` total.
+The count is omitted from JSON. Update exhaustive patterns, report
+literals and uses of `DoctorReport` requiring `Eq`. Estimates in USD now
+make that report `PartialEq` only.
+
 ## Hosted execution declarations
 
 Version 0.11.0 cannot validate T3 Code Desktop or read the new
 `execution_evidence` event. Upgrade readers and validators, then move the
 data repository pin before publishing either change. Rebuild the local
-projection for layout 48. Writers refresh the derived claim catalog at
+projection for layout 49. Writers refresh the derived claim catalog at
 version 21. Released v3 events, their identities and v1 link
 bindings require no migration. A Run without an explicit root declaration
 keeps that field absent. Its models and file formats cannot establish the
@@ -131,7 +162,7 @@ revert evidence. Code Mode result decoding still requires 0.180.0.
 Existing observations retain their meaning. Re-preview the source
 before adding newly supported evidence. Require
 `guarded_import.native_tools = "scoped_attempts"` on the Codex source. The member projection stores verified thread and position
-references. Layout 48 stores admission claims for shared prefixes,
+references. Layout 49 stores admission claims for shared prefixes,
 direct and guarded tools, and planner evidence alongside per-task launch
 coverage. Rebuild even if you used an earlier development layout.
 Direct Desktop imports keep their ordinal keys. An existing ordinal
@@ -269,8 +300,8 @@ Guarded Codex locators can now include the optional digest described above.
 Rust callers using `TelemetryDb::ingest_events` must supply the original
 call before or in the same batch as any update. A T3 locator with a
 Desktop digest also requires its native attempt in that batch or a
-previous one. Rebuild development caches from layouts 43 through 47
-before importing updates. Layout 48 retains the original direct
+previous one. Rebuild development caches from layouts 43 through 48
+before importing updates. Layout 49 retains the original direct
 evidence, T3 call and attempt owners, verified rollback positions
 and the scope and digest of each identified native attempt. An orphan,
 a conflicting update or a second owner rejects the whole batch, even after
