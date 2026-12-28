@@ -940,7 +940,15 @@ fn ordinary_codex_sources_share_a_thread_claim_in_both_orders() {
 #[test]
 fn historical_cli_without_an_alias_does_not_inflate_desktop_usage() {
     let w = Workspace::new("legacy-thread");
+    let prior = closed(&w, "one");
     let (cli, desktop) = ordinary_pair(&w);
+    // A second reading gives the CLI a real delta, also covered by
+    // Desktop. Withholding just the unknown CLI baseline is insufficient.
+    fs::write(
+        w.tree.join("exec.jsonl"),
+        exec(&cli, "legacy", fresh(), &[(300, 100), (600, 200)]).log,
+    )
+    .unwrap();
     let file = w.runs().join(format!("{cli}.jsonl"));
     let before = fs::read(&file).unwrap();
     success(ordinary(&w, &cli, true));
@@ -968,6 +976,20 @@ fn historical_cli_without_an_alias_does_not_inflate_desktop_usage() {
         report.to_string().contains("ambiguous_usage_overlap"),
         "{report}"
     );
+    let task = work_item("one");
+    let links = json!({"schema_version":1,"repo":"demo","task_id":task,"links":[
+        {"id":"101","kind":"retry","run":cli,"previous_run":prior,"source":{"kind":"local_record","id":"91"},"scope":{"kind":"run"}},
+        {"id":"102","kind":"retry","run":desktop,"previous_run":prior,"source":{"kind":"local_record","id":"92"},"scope":{"kind":"run"}}
+    ]});
+    fs::write(w.tree.join("links.json"), links.to_string()).unwrap();
+    success(command(&w, &["sync", "links", "--file", "links.json"]));
+    success(command(&w, &["sync", "rebuild"]));
+    for name in ["links", "breakdown"] {
+        let report = success(command(&w, &["report", name, &task]));
+        let union = &report["linked"]["union"];
+        assert_eq!(union["observed_tokens"], 400, "{union}");
+        assert!(union["tokens"].is_null());
+    }
     assert_eq!(fs::read_to_string(file).unwrap(), old);
 }
 
