@@ -288,6 +288,41 @@ fn rollback_binding_requires_an_unbroken_native_history_through_the_tail() {
 }
 
 #[test]
+fn an_earlier_response_cannot_supply_the_parent_of_a_rollback_binding() {
+    let (w, host) = started("cx-replay-parent");
+    close(&w);
+    let direct = success(w.start_declared(&w.tree, "one"));
+    let file = w
+        .runs()
+        .join(format!("{}.jsonl", direct["run_id"].as_str().unwrap()));
+    let mut rows = prefix(&w, &host, 3);
+    let path = w.tree.join("cx.json");
+    let mut launch: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    launch["history"]["base"]["end_ordinal_exclusive"] = json!(1);
+    fs::write(path, launch.to_string()).unwrap();
+    rows[0]["ordinal"] = json!(1);
+    rows[0]["payload"]["history_base"] = launch["history"]["base"].clone();
+    rows.insert(1, request(2, "private-other"));
+    write_log(&w, &rows);
+    success(direct_suffix(&w));
+    import(&w, &host, "3");
+    let before = fs::read(&file).unwrap();
+    rows.push(result(5, "private-call", CALL, Some(true)));
+    let mut bad = rows.clone();
+    for row in &mut bad[1..=2] {
+        row["payload"]["parent_thread_id"] = json!("private-wrong-parent");
+    }
+    write_log(&w, &bad);
+    reject_other(direct_suffix(&w), "ambiguous_usage_overlap");
+    assert_eq!(fs::read(&file).unwrap(), before);
+    write_log(&w, &rows);
+    assert_eq!(success(direct_suffix(&w))["events_written"], 1);
+    assert_eq!(success(direct_suffix(&w))["events_written"], 0);
+    rebuild(&w);
+    assert_eq!(task(&w)["total_tokens"], 400);
+}
+
+#[test]
 fn an_unchanged_idless_neighbor_permits_only_the_identified_late_result() {
     for closed in [false, true] {
         let (w, host) = started("cx-mixed-replay");
@@ -326,6 +361,11 @@ fn an_unchanged_idless_neighbor_permits_only_the_identified_late_result() {
         }
         import(&w, &host, "3");
         let before = fs::read(&file).unwrap();
+        let mut replaced = rows.clone();
+        replaced[3] = result(5, "private-call", CALL, Some(true));
+        write_log(&w, &replaced);
+        reject_other(replay(), "conflicting_desktop_tool");
+        assert_eq!(fs::read(&file).unwrap(), before);
         rows.push(result(6, "private-call", CALL, Some(true)));
         let mut bad = rows.clone();
         bad[3]["payload"]["status"] = json!("failed");

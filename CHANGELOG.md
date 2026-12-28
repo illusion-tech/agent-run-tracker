@@ -129,6 +129,10 @@ are described on their GitHub Release pages.
   A fork, missing baseline or further rollback anywhere in the log
   invalidates that binding. An unchanged search without an ID in the
   original selection no longer blocks a result for an identified call.
+  A bound response can no longer borrow a parent thread from an earlier
+  response. Direct import now rejects results that reuse a recorded tool
+  position, including a search that gains another call's ID. This keeps
+  both attempts as originally recorded until the conflict is resolved.
   For tools without a native ID, including some web searches, a changed
   record or owner now fails validation and rebuild. Check conflicting
   source snapshots before retrying. Existing Run files stay unchanged.

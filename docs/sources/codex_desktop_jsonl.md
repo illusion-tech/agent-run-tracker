@@ -232,6 +232,10 @@ and a `success` flag contradict each other, so preview and import reject
 the record with or without an ID. Without an ID, the published search
 cannot accept a later state change. Replaying the same evidence in the
 original Run is safe. Repeating a line in the Run file is invalid.
+If a later snapshot gives that search the ID of an earlier call, import
+rejects the conflict before writing. A result cannot reuse a recorded
+tool's position, even beyond the selected range. A newly appended result
+can still resolve the earlier call.
 
 Check both unresolved counts. A successful work outcome can coexist with
 incomplete evidence. Use `run end --status succeeded --completeness partial
@@ -246,7 +250,9 @@ provides no verified end time. The terminal time contributes once when known.
 An unrelated T3 request on the same reverted suffix can coexist with a
 result for a previously admitted tool. Retain the numbered header and
 the original response. The session and thread must be explicit on the
-bound response. The reader checks the rollback boundary, response ID
+bound response. Any parent it names must match the numbered session
+header. An earlier response cannot supply that parent.
+The reader checks the rollback boundary, response ID
 and token counts. It scans all complete records for a second launch,
 a rollback marker or a missing baseline, including after the result.
 A fork also invalidates the binding. Other tools without IDs can stay

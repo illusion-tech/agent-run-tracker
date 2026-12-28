@@ -276,7 +276,9 @@ and the scope and digest of each identified native attempt. An orphan,
 a conflicting update or a second owner rejects the whole batch, even after
 reopening the database. A tool without a native ID can be replayed
 only with the same Run and original evidence. Changing the importer
-alone is harmless.
+alone is harmless. If a later snapshot turns that tool's position into
+another call's result, direct import rejects the snapshot. Narrowing the
+range to the earlier call does not bypass this check.
 
 Two verified logs can reuse an ordinal for distinct calls. A direct
 tool has no verified log identity. Its thread and ordinal must therefore
