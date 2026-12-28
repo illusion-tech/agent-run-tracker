@@ -63,11 +63,13 @@ impl Rollout<'_> {
                 attempt: attempt.clone(),
                 request: None,
             });
+            let thread = self.public_anchor.as_ref()?;
             tools.facts.push(Fact::CodexToolPosition {
-                thread: self.public_anchor.clone()?,
+                thread: thread.clone(),
                 log: scope.log.clone(),
                 ordinal,
                 attempt: attempt.clone(),
+                desktop_call: Some(key.desktop_call(thread)?),
             });
             let mut results = self
                 .observations

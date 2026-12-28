@@ -78,6 +78,60 @@ pub struct History {
     pub ordinal: u64,
 }
 
+/// Private, input-only Codex revert metadata. The hosted writer and a
+/// later Desktop replay must use exactly the same boundary commitment.
+#[derive(Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct HistoryBase {
+    pub thread_id: String,
+    pub end_ordinal_exclusive: u64,
+    pub end_byte_offset: u64,
+}
+
+impl std::fmt::Debug for HistoryBase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HistoryBase(..)")
+    }
+}
+
+impl HistoryBase {
+    fn anchor(instance: &PublicAnchor, log: &str) -> PublicAnchor {
+        PublicAnchor::derive(
+            "art-codex-rollout-v1",
+            &serde_json::to_string(&(instance, log)).expect("scoped rollout"),
+        )
+    }
+
+    pub fn bind(&self, instance: &PublicAnchor, rollout: &str, ordinal: u64) -> History {
+        History {
+            log: Self::anchor(instance, rollout),
+            predecessor: Self::anchor(instance, &self.thread_id),
+            boundary: self.boundary(instance),
+            first: self.end_ordinal_exclusive,
+            ordinal,
+        }
+    }
+
+    pub(crate) fn matches(&self, instance: &PublicAnchor, history: &History) -> bool {
+        history.first == self.end_ordinal_exclusive
+            && history.predecessor == Self::anchor(instance, &self.thread_id)
+            && history.boundary == self.boundary(instance)
+    }
+
+    fn boundary(&self, instance: &PublicAnchor) -> PublicAnchor {
+        PublicAnchor::derive(
+            "art-codex-base-v1",
+            &serde_json::to_string(&(
+                instance,
+                &self.thread_id,
+                self.end_ordinal_exclusive,
+                self.end_byte_offset,
+            ))
+            .expect("scoped boundary"),
+        )
+    }
+}
+
 /// Do not let a different importing machine alter the observed fact.
 pub fn record_digest(record: &EventEnvelope) -> PublicAnchor {
     let mut record = record.clone();
@@ -165,7 +219,7 @@ impl HostedMember {
             }
     }
 
-    fn matches(&self, record: &EventEnvelope) -> bool {
+    pub(crate) fn matches(&self, record: &EventEnvelope) -> bool {
         let EventPayload::RequestCompleted { provenance, .. } = &record.payload else {
             return false;
         };

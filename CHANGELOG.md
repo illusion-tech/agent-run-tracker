@@ -111,6 +111,13 @@ are described on their GitHub Release pages.
   This includes a direct tool at the same thread and ordinal as a
   verified rollback entry. Independent verified logs can still reuse
   ordinals. A T3 call stays with its original Run if its position changes.
+  New T3 locators carry the same opaque call digest as direct imports.
+  This prevents double counting across the two paths even when a copy
+  moves a call. Older locators only prove position. To add the digest,
+  preview and reimport the original T3 range into its original Run.
+  Rebuilding alone cannot recover the missing identity.
+  A late direct result can now complete its original call when another
+  Run owns a separate, verified request in the same rollback log.
   For tools without a native ID, including some web searches, a changed
   record or owner now fails validation and rebuild. Check conflicting
   source snapshots before retrying. Existing Run files stay unchanged.
@@ -122,14 +129,16 @@ are described on their GitHub Release pages.
   projection with `art sync rebuild`. Existing Run files and links stay as
   written. Older Runs have no declared root runtime. Historical default
   statuses do not count as confirmation in the new outcome report.
-  Refresh the projection to layout 46. For member changes and work results,
+  Refresh the projection to layout 47. For member changes and work results,
   review the files and dependencies with `publish --dry-run` and confirm
   with `--expect-scope`. Keep the original cohort and acceptance snapshot.
   Compare the new member totals separately from historical Run labels.
-  The claim catalog refreshes to version 19. Validation and rebuild
+  The claim catalog refreshes to version 20. Validation and rebuild
   reject attempts assigned to another Run's logical tool call. Before
   sharing Codex tool positions, verify that all readers support the new
-  `codex_tool_position` observation. The writer advertises
+  `codex_tool_position` observation and its optional `desktop_call` field.
+  The writer advertises `guarded_import.desktop_call` as
+  `codex-desktop-tools-1` and
   `guarded_import.native_tools` as `scoped_attempts`. For T3 turn imports,
   check `guarded_import.turn_evidence` and support for `codex_turn` and
   `nonterminal_poll`. Rebuilding alone cannot recover the execution

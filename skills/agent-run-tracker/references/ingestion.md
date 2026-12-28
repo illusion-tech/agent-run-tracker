@@ -324,7 +324,10 @@ with `delegation_id`, `parent_thread_id` and `child_thread_id` instead.
 The root has neither. Do not add usage or free text.
 
 For a mixed Codex range require `guarded_import.native_tools` to be
-`scoped_attempts`. Keep the verified bounds. A call may start before the
+`scoped_attempts`. For copies also seen by a direct reader, check
+`guarded_import.desktop_call` for `codex-desktop-tools-1`. Re-preview
+and reimport older T3 selections in their original Runs to add the
+digest for moved calls. Keep the verified bounds. A call may start before the
 first usage row. Include only requests
 in the launch list. Compare `binding.native_tools` with the expected
 initiations. Inspect pending, unknown and conflicting results separately.

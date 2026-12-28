@@ -175,6 +175,10 @@ fn runtime_discovery_and_host_capabilities_are_separate_offline_checks() {
         if source["source"] == "codex_desktop_jsonl" {
             assert_eq!(source["guarded_import"]["native_tools"], "scoped_attempts");
             assert_eq!(
+                source["guarded_import"]["desktop_call"],
+                "codex-desktop-tools-1"
+            );
+            assert_eq!(
                 source["guarded_import"]["code_mode"]["poll"],
                 "nonterminal_poll"
             );

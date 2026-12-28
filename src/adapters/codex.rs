@@ -196,6 +196,11 @@ pub struct Diagnostics {
     missing_compactions: Vec<u64>,
     #[serde(skip)]
     desktop_tool_ordinals: BTreeSet<u64>,
+    /// Only an existing tool can use a matched suffix request as context.
+    #[serde(skip)]
+    tool_replay: bool,
+    #[serde(skip)]
+    history_base: Option<(crate::execution::HistoryBase, PublicAnchor)>,
     #[serde(skip)]
     desktop_requests: BTreeMap<u64, EventEnvelope>,
     // Whole-file native join, including positions outside this selection.

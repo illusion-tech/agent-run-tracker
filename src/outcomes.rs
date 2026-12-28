@@ -184,6 +184,10 @@ pub enum Fact {
         thread: PublicAnchor,
         log: Option<PublicAnchor>,
         ordinal: u64,
+        /// Omitted by older collectors. Binds the scoped attempt to its
+        /// direct Desktop identity without disclosing the native ID.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        desktop_call: Option<PublicAnchor>,
     },
     ToolRetry {
         previous: PublicAnchor,
@@ -229,6 +233,7 @@ pub(crate) const KEYS: &[&str] = &[
     "scope",
     "call",
     "attempt",
+    "desktop_call",
     "thread",
     "log",
     "ordinal",
@@ -455,7 +460,7 @@ pub(crate) fn check_run(records: &HashMap<String, EventEnvelope>) -> Result<(), 
     let mut turns = HashMap::new();
     let mut host_runs = HashMap::new();
     let mut windows = std::collections::BTreeMap::new();
-    let mut positions = HashSet::new();
+    let mut positions = HashMap::new();
     let mut attempts = HashMap::new();
     let mut calls = HashMap::new();
     let mut model_edges = HashMap::new();
@@ -484,9 +489,9 @@ pub(crate) fn check_run(records: &HashMap<String, EventEnvelope>) -> Result<(), 
                     (owner.clone(), m.history.as_ref().map(|h| h.first)),
                 );
                 if let Some(h) = &m.history {
-                    positions.insert(position_key(thread, log, h.ordinal));
+                    positions.insert(position_key(thread, log, h.ordinal), None);
                 } else {
-                    positions.insert(m.record_id.clone());
+                    positions.insert(m.record_id.clone(), None);
                 }
             }
             scopes.insert(owner.clone(), m.runtime_id.as_str());
@@ -626,6 +631,7 @@ pub(crate) fn check_run(records: &HashMap<String, EventEnvelope>) -> Result<(), 
             thread,
             log,
             ordinal,
+            ..
         } = f
         {
             let (scope, base) = launches
@@ -641,7 +647,10 @@ pub(crate) fn check_run(records: &HashMap<String, EventEnvelope>) -> Result<(), 
             if native_attempt(call) != *attempt
                 || calls.get(call) != Some(&(scope, &None))
                 || base.is_some_and(|start| *ordinal <= start)
-                || !positions.insert(position_key(thread, log.as_ref(), *ordinal))
+                // Re-import can add the digest to a legacy locator. Only
+                // a second observation of the same attempt may coexist.
+                || positions.insert(position_key(thread, log.as_ref(), *ordinal), Some(attempt))
+                    .is_some_and(|old| old != Some(attempt))
             {
                 return Err("invalid_tool_attempt");
             }

@@ -183,6 +183,11 @@ even beyond the bound.
   Independent verified logs may use the same ordinal for distinct
   calls. A direct tool lacks that proof and conflicts with a verified
   suffix entry at the same thread and ordinal in either import order.
+- For an identified call, `desktop_call` also reserves the digest used
+  by the direct reader. Moving the initiation to a different ordinal
+  cannot give the other reader a second claim. Older locators without
+  that digest still reserve their positions. Preview and reimport the
+  verified range into its original Run to add the digest.
 - Publish only scoped references, positions, states and available timing.
   Do not copy a tool name, argument, command, output or raw identifier.
   A verified thread can identify the agent even when there is no
@@ -234,6 +239,13 @@ Reimport the original initiation range with the same `--run` and month,
 even after the Run ended. A result outside the range can improve the original
 call. Importing only the result range cannot claim it. A statusless output
 provides no verified end time. The terminal time contributes once when known.
+
+An unrelated T3 request on the same reverted suffix can coexist with a
+result for a previously admitted tool. Retain the numbered header and
+the original response. The reader checks the rollback boundary, response
+identity and token counts before accepting the result. This path cannot
+add a new tool, request or usage credit.
+
 An unfinished last JSON line sets `incomplete_tail`. Use `--finalize` on
 preview and import only after the log stops growing. An unfinished line
 then fails. Finalizing an open attempt supplies no evidence of success.

@@ -516,22 +516,33 @@ fn reject_tool_pair(left: &Workspace, a: &str, right: &Workspace, b: &str) {
 }
 
 fn suffix(w: &Workspace, id: &str, log: &str, complete: bool) {
+    snapshot(w, id, log, true, 4, complete);
+}
+
+fn snapshot(w: &Workspace, id: &str, log: &str, reverted: bool, to: u64, complete: bool) {
     let mut launch = cx(id);
-    let base = json!({"thread_id":SESSION,"end_ordinal_exclusive":2,"end_byte_offset":120});
-    launch["schema_version"] = json!(3);
-    launch["history"] = json!({"rollout_id":log,"base":base});
     launch["from"] = json!(3);
-    launch["to"] = json!(4);
+    launch["to"] = json!(to);
     launch["requests"] = json!([{"position":3,"response_id":log}]);
     let mut meta: Value = serde_json::from_str(CODEX.lines().next().unwrap()).unwrap();
-    meta["payload"]["history_base"] = base;
+    if reverted {
+        let base = json!({"thread_id":SESSION,"end_ordinal_exclusive":2,"end_byte_offset":120});
+        launch["schema_version"] = json!(3);
+        launch["history"] = json!({"rollout_id":log,"base":base});
+        meta["payload"]["history_base"] = base;
+        meta["ordinal"] = json!(2);
+    }
     meta["payload"]["cli_version"] = json!("0.180.0");
-    meta["ordinal"] = json!(2);
-    let mut tool = call(4, "private-call", CALL);
+    let n = to.max(4);
+    let mut tool = call(n, "private-call", CALL);
     tool["payload"]["name"] = json!("exec");
-    let mut rows = vec![meta, request(3, log), tool];
+    let mut rows = vec![meta, request(3, log)];
+    if n == 5 {
+        rows.push(json!({"ordinal":4,"type":"response_item","payload":{"type":"message"}}));
+    }
+    rows.push(tool);
     if complete {
-        rows.push(result(5, "private-call", CALL, Some(true)));
+        rows.push(result(n + 1, "private-call", CALL, Some(true)));
     }
     fs::write(w.tree.join("cx.json"), launch.to_string()).unwrap();
     fs::write(
@@ -555,6 +566,234 @@ fn direct_suffix(w: &Workspace) -> Output {
             "4",
         ],
     )
+}
+
+#[test]
+fn moved_tools_cannot_switch_between_direct_and_guarded_owners() {
+    for reverted in [false, true] {
+        for (hosted_first, pending) in [(false, false), (false, true), (true, false)] {
+            let (w, id) = started("cx-moved-owner");
+            snapshot(&w, &id, "private-next", reverted, 5, true);
+            let dry = success(read(&w, &id, "3", "5", None, false));
+            let hosted = || read(&w, &id, "3", "5", dry["selection"].as_str(), false);
+            close(&w);
+            success(w.start_declared(&w.tree, "one"));
+            if hosted_first {
+                success(hosted());
+                snapshot(&w, &id, "private-next", reverted, 4, true);
+                assert!(!direct_suffix(&w).status.success());
+            } else {
+                snapshot(&w, &id, "private-next", reverted, 4, !pending);
+                success(direct_suffix(&w));
+                let file = w.runs().join(format!("{id}.jsonl"));
+                let before = fs::read(&file).unwrap();
+                snapshot(&w, &id, "private-next", reverted, 5, true);
+                reject(
+                    read(&w, &id, "3", "5", None, false),
+                    "conflicting_host_claim",
+                );
+                reject(hosted(), "conflicting_host_claim");
+                assert_eq!(fs::read(file).unwrap(), before);
+                snapshot(&w, &id, "private-next", reverted, 4, true);
+                success(direct_suffix(&w));
+            }
+            rebuild(&w);
+            let r = task(&w);
+            assert_eq!(r["tool_total_attempts"], 1);
+            assert_eq!(r["outcomes"]["tools"]["confirmed"], 1);
+            assert_eq!(r["tool_cumulative_time_ms"], 10);
+        }
+    }
+}
+
+#[test]
+fn moved_tools_cannot_be_double_charged_by_offline_merge_or_incremental_batches() {
+    use agent_run_tracker::write::{DataRepo, RunRef};
+    for reverted in [false, true] {
+        let (host, id) = started("cx-moved-host");
+        snapshot(&host, &id, "private-next", reverted, 5, true);
+        let dry = success(read(&host, &id, "3", "5", None, false));
+        success(read(&host, &id, "3", "5", dry["selection"].as_str(), false));
+        let direct = Workspace::new("cx-moved-direct");
+        let ordinary = success(direct.start(&direct.tree, "one"));
+        snapshot(&direct, &id, "private-next", reverted, 4, true);
+        success(direct_suffix(&direct));
+        // Version 19 saw the position but did not index its call. Keep
+        // the file fingerprint so the upgrade must refresh the catalog.
+        let target = RunRef {
+            repo: "demo",
+            month: MONTH,
+            run_id: &id,
+        };
+        DataRepo::new(&host.data).append(target, &[]).unwrap();
+        let db = rusqlite::Connection::open(host.data.join(".art/catalog.sqlite")).unwrap();
+        assert_eq!(
+            db.execute(
+                "DELETE FROM claims WHERE key LIKE 'id:guarded-desktop-call:%'",
+                []
+            )
+            .unwrap(),
+            1
+        );
+        db.pragma_update(None, "user_version", 19).unwrap();
+        drop(db);
+        reject_tool_pair(&host, &id, &direct, ordinary["run_id"].as_str().unwrap());
+    }
+}
+
+#[test]
+fn replay_of_a_legacy_locator_adds_one_digest_without_rewriting_or_recounting() {
+    use agent_run_tracker::{
+        identity::PublicAnchor,
+        outcomes::Fact,
+        schema::{EventEnvelope, EventPayload, ExecutionFact},
+        store::TelemetryDb,
+    };
+    let (w, id) = started("cx-legacy-locator");
+    snapshot(&w, &id, "private-next", false, 5, true);
+    let import = || {
+        let dry = success(read(&w, &id, "3", "5", None, false));
+        success(read(&w, &id, "3", "5", dry["selection"].as_str(), false))
+    };
+    import();
+    let file = w.runs().join(format!("{id}.jsonl"));
+    let mut rows: Vec<EventEnvelope> = fs::read_to_string(&file)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let mut changed = None;
+    for e in &mut rows {
+        if let EventPayload::ExecutionEvidence {
+            fact: ExecutionFact::Outcome(f),
+        } = &e.payload
+            && let Fact::CodexToolPosition {
+                desktop_call: Some(_),
+                ..
+            } = f.as_ref()
+        {
+            let with_digest = |digest| {
+                let mut fact = f.clone();
+                if let Fact::CodexToolPosition { desktop_call, .. } = fact.as_mut() {
+                    *desktop_call = digest;
+                }
+                ExecutionFact::Outcome(fact).event(&id, e.recorded_at_ms.unwrap())
+            };
+            changed = Some(with_digest(Some(PublicAnchor::derive(
+                "test",
+                "another-call",
+            ))));
+            *e = with_digest(None);
+        }
+    }
+    let original = rows
+        .iter()
+        .map(|e| format!("{}\n", serde_json::to_string(e).unwrap()))
+        .collect::<String>();
+    assert!(!original.contains("desktop_call"));
+    fs::write(&file, &original).unwrap();
+    rebuild(&w);
+    let mut db = TelemetryDb::open_in_memory().unwrap();
+    db.load_repo_dir(&w.data.join("data/v1/repos/demo"))
+        .unwrap();
+    let old = db.task_summary(&work_item("one")).unwrap();
+    assert_eq!(import()["events_written"], 1);
+    assert_eq!(import()["events_written"], 0);
+    let new = fs::read_to_string(&file).unwrap();
+    assert!(new.starts_with(&original));
+    assert_eq!(new.matches("desktop_call").count(), 1);
+    assert!(!new.contains("private-"));
+    rebuild(&w);
+    assert_eq!(task(&w)["tool_total_attempts"], 1);
+    let extra = serde_json::from_str(new.lines().last().unwrap()).unwrap();
+    assert_eq!(db.ingest_events(&[extra]).unwrap(), 1);
+    assert!(
+        db.ingest_events(&[changed.unwrap()])
+            .unwrap_err()
+            .contains("conflicting_desktop_tool")
+    );
+    assert_eq!(db.task_summary(&work_item("one")).unwrap(), old);
+    close(&w);
+    success(w.start_declared(&w.tree, "one"));
+    snapshot(&w, &id, "private-next", false, 4, true);
+    reject_other(direct_suffix(&w), "record_owned_by_other_run");
+    // Different native calls remain independent on the same thread.
+    let path = w.tree.join("cx.jsonl");
+    let other = fs::read_to_string(&path)
+        .unwrap()
+        .replace("private-call", "private-other");
+    fs::write(path, other).unwrap();
+    success(direct_suffix(&w));
+    rebuild(&w);
+    assert_eq!(task(&w)["tool_total_attempts"], 2);
+}
+
+#[test]
+fn a_bound_reverted_request_allows_only_consistent_late_tool_results() {
+    for closed in [false, true] {
+        let (w, id) = started("cx-reverted-result");
+        close(&w);
+        let direct = success(w.start_declared(&w.tree, "one"));
+        let run = direct["run_id"].as_str().unwrap();
+        snapshot(&w, &id, "private-next", true, 3, false);
+        success(direct_suffix(&w));
+        if closed {
+            partial_end(&w);
+        }
+        let dry = success(read(&w, &id, "3", "3", None, false));
+        success(read(&w, &id, "3", "3", dry["selection"].as_str(), false));
+        rebuild(&w);
+        let before = task(&w);
+        assert_eq!(before["outcomes"]["tools"]["results"]["pending"], 1);
+        assert_eq!(before["total_tokens"], 400);
+        let held = |key: &str| fs::read(w.runs().join(format!("{key}.jsonl"))).unwrap();
+        let original = held(run);
+        let other = held(&id);
+        let late = || {
+            command(
+                &w,
+                &[
+                    "ingest",
+                    "codex",
+                    "--file",
+                    "cx.jsonl",
+                    "--from-ordinal",
+                    "4",
+                    "--to-ordinal",
+                    "4",
+                    "--run",
+                    run,
+                    "--year-month",
+                    MONTH,
+                ],
+            )
+        };
+        snapshot(&w, &id, "private-next", true, 3, true);
+        let path = w.tree.join("cx.jsonl");
+        let good = fs::read_to_string(&path).unwrap();
+        for bad in [
+            good.replace("private-next", "private-changed"),
+            good.replace("300", "301"),
+            good.replace("120", "121"),
+            good.replace("0.180.0", "0.181.0"),
+        ] {
+            assert_ne!(bad, good);
+            fs::write(&path, bad).unwrap();
+            reject_other(late(), "ambiguous_usage_overlap");
+            assert_eq!(held(run), original);
+        }
+        fs::write(&path, good).unwrap();
+        assert_eq!(success(late())["events_written"], 1);
+        assert_eq!(success(late())["events_written"], 0);
+        assert_eq!(held(&id), other);
+        assert!(held(run).starts_with(&original));
+        rebuild(&w);
+        let r = task(&w);
+        assert_eq!(r["tool_total_attempts"], 1);
+        assert_eq!(r["outcomes"]["tools"]["results"], json!({"succeeded":1}));
+        assert_eq!(r["tool_cumulative_time_ms"], 10);
+        assert_eq!(r["total_tokens"], 400);
+    }
 }
 
 #[test]
