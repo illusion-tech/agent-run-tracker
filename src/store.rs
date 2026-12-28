@@ -402,7 +402,8 @@ pub struct TelemetryDb {
 // Layout 41 rechecks Desktop ownership and withholds unproven CLI prefixes.
 // Layout 42 verifies shared response prefixes and planner evidence.
 // Layout 43 retains direct tool identities and the strongest observed stage.
-const CACHE_SCHEMA_VERSION: u32 = 43;
+// Layout 44 checks original tool identities and results across incremental batches.
+const CACHE_SCHEMA_VERSION: u32 = 44;
 
 /// The fewest hexadecimal digits by which the cache resolves an abbreviated
 /// commit link: Git's shortest default abbreviation.
@@ -433,6 +434,12 @@ impl Admission {
         matches!(
             event.source(),
             Some(crate::identity::CODEX_CLI | crate::identity::CODEX_DESKTOP)
+        ) || matches!(
+            &event.payload,
+            EventPayload::ToolCallCompleted {
+                status: crate::schema::ToolStatus::Pending,
+                ..
+            }
         ) || crate::execution::member(event).is_some()
             || crate::codex_meter::fact(event).is_some()
             || crate::observations::planner::origin(event).is_some()
@@ -1799,10 +1806,13 @@ impl TelemetryDb {
         Ok(())
     }
 
-    /// 幂等导入一批事件：重复 `ingest_event_id` 静默跳过，累计快照按独立计数流求差。
+    /// 幂等导入一批事件，累计快照按独立计数流求差。
     ///
-    /// The batch passes the shared record rules or is rejected whole, and it
-    /// is projected entirely or not at all.
+    /// Direct Codex tool updates require the original call in this batch
+    /// or an earlier committed batch. Order within a batch is immaterial.
+    /// Exact replays are idempotent. Conflicting evidence fails even when
+    /// its event ID is already present. Admission and projection commit
+    /// or roll back together.
     pub fn ingest_events(&mut self, events: &[EventEnvelope]) -> Result<usize, String> {
         // Reject the whole batch before projecting any of it.
         for (idx, event) in events.iter().enumerate() {

@@ -34,7 +34,7 @@ any other.
 Version 0.11.0 cannot validate T3 Code Desktop or read the new
 `execution_evidence` event. Upgrade readers and validators, then move the
 data repository pin before publishing either change. Rebuild the local
-projection for layout 43. Writers refresh the derived claim catalog at
+projection for layout 44. Writers refresh the derived claim catalog at
 version 17. Released v3 events, their identities and v1 link
 bindings require no migration. A Run without an explicit root declaration
 keeps that field absent. Its models and file formats cannot establish the
@@ -131,7 +131,7 @@ revert evidence. Code Mode result decoding still requires 0.180.0.
 Existing observations retain their meaning. Re-preview the source
 before adding newly supported evidence. Require
 `guarded_import.native_tools = "scoped_attempts"` on the Codex source. The member projection stores verified thread and position
-references. Layout 43 stores admission claims for shared prefixes, direct
+references. Layout 44 stores admission claims for shared prefixes, direct
 tools and planner evidence alongside per-task launch coverage. Rebuild even if
 you used an earlier development layout.
 Direct Desktop imports keep their ordinal keys. An existing ordinal
@@ -248,8 +248,14 @@ counts each line as another attempt will overcount. Upgrade readers and
 validators, update the data repository pin and run `art sync rebuild`
 before publishing from new collectors. Check `sources[].direct_tools` for
 `codex-desktop-tools-1` in the JSON capabilities of `openai/codex/desktop`.
-The separate `codex exec --json`
-reader and guarded tool facts keep their existing contracts.
+The separate `codex exec --json` reader and guarded tool facts keep their
+existing contracts.
+
+Rust callers using `TelemetryDb::ingest_events` must supply the original
+call before or in the same batch as any update. Rebuild development
+caches from layout 43 before importing updates. Layout 44 retains the
+original evidence across batches and database reopens. An orphan or
+conflicting update rejects the whole batch, including on replay.
 
 Rebuild includes recorded historical calls in task outcomes. It preserves
 their status and time, including intervals that older collectors measured

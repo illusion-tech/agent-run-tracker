@@ -1,9 +1,9 @@
 use super::*;
 
-const CALL: &str = r#"{"timestamp":"2026-06-09T08:00:00Z","type":"session_meta","payload":{"id":"SECRET-session"}}
+pub(super) const CALL: &str = r#"{"timestamp":"2026-06-09T08:00:00Z","type":"session_meta","payload":{"id":"SECRET-session"}}
 {"timestamp":"2026-06-09T08:00:01Z","type":"response_item","payload":{"type":"function_call","call_id":"SECRET-call","name":"read_file","arguments":"SECRET-args","status":"completed"}}"#;
-const TEXT: &str = r#"{"timestamp":"2026-06-09T08:00:02Z","type":"response_item","payload":{"type":"function_call_output","call_id":"SECRET-call","output":"SECRET-success"}}"#;
-const DONE: &str = r#"{"timestamp":"2026-06-09T08:00:03Z","type":"response_item","payload":{"type":"function_call_output","call_id":"SECRET-call","success":true}}"#;
+pub(super) const TEXT: &str = r#"{"timestamp":"2026-06-09T08:00:02Z","type":"response_item","payload":{"type":"function_call_output","call_id":"SECRET-call","output":"SECRET-success"}}"#;
+pub(super) const DONE: &str = r#"{"timestamp":"2026-06-09T08:00:03Z","type":"response_item","payload":{"type":"function_call_output","call_id":"SECRET-call","success":true}}"#;
 pub(super) const PARTIAL: &[&str] = &[
     "run",
     "end",
@@ -442,6 +442,16 @@ fn validation_and_cold_rebuild_reject_detached_or_inconsistent_tool_evidence() {
             _ => unreachable!(),
         }
         write_fixture(&t, &events);
+        let batch: Vec<_> = events
+            .iter()
+            .cloned()
+            .map(|e| serde_json::from_value(e).unwrap())
+            .collect();
+        let mut incremental = TelemetryDb::open_in_memory().unwrap();
+        assert!(
+            incremental.ingest_events(&batch).is_err(),
+            "incremental: {case}"
+        );
         assert!(
             !validate_data_repo(&data).unwrap().errors.is_empty(),
             "{case}"

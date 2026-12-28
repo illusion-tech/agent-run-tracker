@@ -12,6 +12,9 @@ mod acceptance;
 #[path = "codex_desktop/evidence.rs"]
 mod evidence;
 
+#[path = "codex_desktop/incremental.rs"]
+mod incremental;
+
 struct Desktop {
     root: PathBuf,
     run: PathBuf,
