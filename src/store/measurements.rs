@@ -95,6 +95,7 @@ pub(super) struct Measurement {
     pricing_times: [Option<i64>; 3],
     stated_cost: bool,
     pub row: CoverageRow,
+    /// Live amount for a frozen v1 binding. Never serialized into its digest.
     pub reported: Option<Box<Bounds>>,
     pub inferred_initial_output: bool,
 }
@@ -485,12 +486,7 @@ impl TelemetryDb {
                     frozen.exact[usage::UNCACHED] = current.exact[usage::UNCACHED];
                     frozen.lower[usage::UNCACHED] = current.lower[usage::UNCACHED];
                 }
-                if let Some(current) = item.row.usage.replace(frozen)
-                    && current != frozen
-                    && item.reported.is_none()
-                {
-                    item.reported = Some(Box::new(current));
-                }
+                item.row.usage = Some(frozen);
             }
         }
         Ok(measurements)
@@ -507,11 +503,9 @@ impl TelemetryDb {
         } else {
             HashMap::new()
         };
-        let mut observations = if report_mode {
-            self.observations_by_request(run_id)?
-        } else {
-            HashMap::new()
-        };
+        // Both readers reconcile the same live bounds. Only binding
+        // material retains the original projection alongside them.
+        let mut observations = self.observations_by_request(run_id)?;
         let registry = if report_mode {
             Some(agent_run_registry::pricelist().map_err(|err| err.to_string())?)
         } else {
@@ -554,7 +548,7 @@ impl TelemetryDb {
                     row.get::<_, Option<i64>>(7)?.map(|v| v as u64);
                 let run_api_duration_ms: Option<u64> =
                     row.get::<_, Option<i64>>(8)?.map(|v| v as u64);
-                let unpaired = report_mode && row.get::<_, bool>(37)?;
+                let unpaired = row.get::<_, bool>(37)?;
                 let cost_exact: Option<f64> = if unpaired { None } else { row.get(9)? };
                 let observed = NormalizedUsage {
                     uncached_input_tokens: row.get::<_, Option<i64>>(26)?.map(|v| v as u64),
@@ -587,29 +581,24 @@ impl TelemetryDb {
                     lower: usage::fields(&lower),
                 };
                 let request_id: String = row.get(22)?;
-                let mut reported = reports
+                let original = usage;
+                let resumed = reports
                     .remove(&request_id)
-                    .map(|r| Box::new(r.apply(usage)));
-                if unpaired {
-                    reported = None;
-                }
+                    .filter(|_| !unpaired)
+                    .map(|r| r.apply(original));
                 let inferred_initial_output = exact.output_tokens.is_none()
-                    && reported
+                    && resumed
                         .as_ref()
                         .is_some_and(|b| b.exact[usage::OUTPUT].is_some());
                 let usage = if unpaired {
                     Bounds::default()
-                } else if report_mode {
-                    reported
-                        .take()
-                        .map_or_else(|| usage.for_report(None), |r| *r)
                 } else {
-                    usage
+                    resumed.unwrap_or_else(|| original.for_report(None))
                 };
                 let lo_cost_usd: Option<f64> = if unpaired { None } else { row.get(23)? };
                 let metered = row.get::<_, bool>(36)?;
                 let (hosted_models, usage) = match row.get::<_, Option<String>>(34)? {
-                    Some(subject) if report_mode => {
+                    Some(subject) if !unpaired => {
                         let native = row
                             .get::<_, Option<String>>(35)?
                             .map(|s| {
@@ -634,6 +623,11 @@ impl TelemetryDb {
                     }
                     _ => (None, usage),
                 };
+                // Even an entirely unknown live amount must override a
+                // previously exact v1 amount. Counter restoration below
+                // may change the digest input once more.
+                let reported = (!report_mode).then(|| Box::new(usage));
+                let usage = if report_mode { usage } else { original };
                 let native_cost_basis: Option<String> = row.get(28)?;
                 let started_at_ms: Option<i64> = row.get(29)?;
                 let recorded_at_ms: Option<i64> = row.get(30)?;

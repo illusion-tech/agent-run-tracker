@@ -220,7 +220,12 @@ impl Evidence {
         match &link.scope {
             Scope::Requests { refs } => refs
                 .iter()
-                .map(|key| Some((key.clone(), run.units.get(key)?.candidate.amount.tokens?)))
+                .map(|key| {
+                    Some((
+                        key.clone(),
+                        Amount::from_bounds(run.units.get(key)?.reported()).tokens?,
+                    ))
+                })
                 .collect(),
             Scope::Run {} => {
                 if run.info.missing_usage || run.units.is_empty() {
@@ -411,8 +416,8 @@ impl<'a> Selection<'a> {
             if let Some(keys) = scope {
                 // Scope membership and uniqueness have already been checked.
                 for &key in keys {
-                    let unit = &units[key];
-                    bounds = Some(bounds.map_or(unit.bounds, |old| old.add(&unit.bounds)));
+                    let reported = units[key].reported();
+                    bounds = Some(bounds.map_or(reported, |old| old.add(&reported)));
                 }
                 missing_wall = true;
                 out.reasons.insert("partial_scope");

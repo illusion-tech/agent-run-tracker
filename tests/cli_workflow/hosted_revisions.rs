@@ -248,3 +248,86 @@ fn s08_zero_work_and_unexpected_members_require_an_explicit_inventory_revision()
         check(3, json!(3), true);
     }
 }
+
+fn link_measurement(w: &Workspace, id: &str, requests: bool) -> Value {
+    let dir = w.data.join("data/v1/repos/demo/prs/0000-0999");
+    fs::create_dir_all(&dir).unwrap();
+    let task = work_item("one");
+    let pr = json!({"schema_version":1,"repo":"demo","pr_number":7,"task_id":task,"merged":true,"review_rework_rounds":1,"first_review_passed":false,"commit_mappings":[]});
+    fs::write(dir.join("pr-7.json"), pr.to_string()).unwrap();
+    let scope = if requests {
+        let report = success(command(w, &["report", "links", &task, "--run", id]));
+        let reference = report["candidates"][0]["reference"].as_str().unwrap();
+        json!({"kind":"requests","refs":[reference]})
+    } else {
+        json!({"kind":"run"})
+    };
+    let links = json!({"schema_version":1,"repo":"demo","task_id":task,"links":[
+        {"id":"101","run":id,"kind":"repair","scope":scope,"source":{"kind":"github_review","pr":7,"round":1,"id":"7001"}}]});
+    fs::write(w.tree.join("links.json"), links.to_string()).unwrap();
+    success(command(w, &["sync", "links", "--file", "links.json"]));
+    success(command(w, &["report", "links", &task]))["links"][0]["binding"].clone()
+}
+
+#[test]
+fn link_amounts_follow_revisions_and_conflicts_without_rebinding() {
+    for (requests, late, conflict, codex) in [
+        (false, false, false, false),
+        (true, false, false, false),
+        (false, true, false, false),
+        (false, false, true, false),
+        (true, false, true, false),
+        (false, false, true, true),
+    ] {
+        let (w, id) = started("link-revision");
+        if codex {
+            ingest(&w, &id, CX);
+        } else {
+            snapshot(&w, &id, Some(300), Some(200), Value::Null);
+            ingest(&w, &id, AG);
+        }
+        close(&w);
+        let binding = (!late).then(|| link_measurement(&w, &id, requests));
+        if codex {
+            append(&w, &id, &amount(200));
+        } else {
+            let revision = if conflict {
+                Value::Null
+            } else {
+                json!({"sequence":1,"replaces":"native"})
+            };
+            snapshot(&w, &id, Some(300), Some(100), revision);
+            update(&w, &id);
+        }
+        let binding = binding.unwrap_or_else(|| link_measurement(&w, &id, requests));
+        rebuild(&w);
+        let expected = if conflict { Value::Null } else { json!(400) };
+        let current = task(&w);
+        assert_eq!(current["total_tokens"], expected);
+        let report = success(command(
+            &w,
+            &["report", "links", &work_item("one"), "--run", &id],
+        ));
+        let link = &report["links"][0];
+        assert_eq!(link["status"], "active");
+        assert_eq!(link["binding"], binding);
+        assert!(binding.is_string());
+        let split = success(command(&w, &["report", "breakdown", &work_item("one")]));
+        for subtotal in [
+            &link["subtotal"],
+            &report["linked"]["union"],
+            &split["linked"]["union"],
+        ] {
+            assert_eq!(subtotal["tokens"], expected, "{subtotal}");
+            if conflict {
+                assert_eq!(
+                    subtotal["observed_tokens"],
+                    current["observed_input_tokens"].as_u64().unwrap()
+                        + current["observed_output_tokens"].as_u64().unwrap(),
+                    "{subtotal}"
+                );
+            }
+        }
+        assert_eq!(report["candidates"][0]["tokens"], expected);
+    }
+}
