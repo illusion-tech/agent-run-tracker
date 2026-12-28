@@ -94,7 +94,7 @@ are described on their GitHub Release pages.
   projection with `art sync rebuild`. Existing Run files and links stay as
   written. Older Runs have no declared root runtime. Historical default
   statuses do not count as confirmation in the new outcome report.
-  Refresh the projection to layout 40. For member changes and work results,
+  Refresh the projection to layout 41. For member changes and work results,
   review the files and dependencies with `publish --dry-run` and confirm
   with `--expect-scope`. Keep the original cohort and acceptance snapshot.
   Compare the new member totals separately from historical Run labels.
@@ -106,6 +106,19 @@ are described on their GitHub Release pages.
   check `guarded_import.turn_evidence` and support for `codex_turn` and
   `nonterminal_poll`. Rebuilding alone cannot recover the execution
   status of older calls. Re-preview the authorized source to add evidence.
+- **Codex CLI first readings.** After a rebuild, plain CLI imports,
+  including older records, no longer assume the counter started at zero.
+  A first reading of 700 with no proven start used to contribute 700.
+  It now contributes 0 to the observed lower bound. The total stays
+  unknown and `missing_initial_baseline` appears in the coverage gaps.
+  A preceding reading of 400 in the same continuous counter stream can
+  establish 300 of growth. If a record also carries a cumulative cost,
+  its observed cost can decrease for the same reason. Raw readings and
+  v1 link bindings stay intact.
+  To count a verified fresh launch in full, choose verified process
+  metering before importing it. If a counter file in another repository
+  is truncated, both catalog and direct reads use its readable prefix
+  and flag the missing context. The total stays unknown.
 - **Historical Codex usage.** New CLI imports reserve the corresponding
   Desktop thread. Ordinary imports of the same thread through both
   sources now fail in either order. A rebuild can lower historical
@@ -130,17 +143,33 @@ are described on their GitHub Release pages.
   it from a previous task. An empty assignment alone no longer proves
   zero usage. A verified repair or the same native child under a new
   label can change an independent acceptance to a self-check. This also
-  applies when the repairer's label was withdrawn. The original verdict
-  stays visible, but an independent pass can become unknown.
+  applies to verified T3 roots and delegates after partial registration
+  or label withdrawal. A request-level repair link in a shared Run still
+  identifies its repairer even when the amount cannot be allocated.
+  The verdict stays visible, but an independent pass can become unknown.
+  Moving the last contributing member leaves detached evidence visible
+  on the original task. Comparisons now check native tool result times
+  against entry and cutoff, so work can move outside the cohort and a
+  previously accepted snapshot can fail the cutoff check.
 - **Antigravity imports.** T3 preview and write now reject a mapped
   message step separated from the selected planner by another user
   input. This applies to tool matches, explicit steps and ACP receipts.
+  A fuller transcript can also reveal a reused response ID or a user
+  input between an earlier import and the current step of one launch.
+  ART checks these steps even outside the newly selected range.
   Existing usage records stay unchanged. To check an earlier selection,
   preview the original authorized inputs again.
 - **Conflicting imports.** Validation and rebuild now reject conflicting
   CLI thread aliases, contradictory revert histories and Desktop
-  reconnect revisions owned by different Runs. Check the source copies
-  before combining them. Retain the original files for investigation.
+  reconnect revisions owned by different Runs. They also reject an
+  offline merge of hosted and unbound Desktop usage on one thread,
+  including a reverted suffix that could repeat a counted response.
+  Check the source copies before combining them.
+- **Timeline replay.** A preview compares Codex snapshots across all
+  proposed targets. Conflicting shared records block the first write.
+  A shorter matching prefix can replay. When a missing middle turn
+  belongs to the same session, reuse the original two Run IDs for
+  backfill and replay. An interrupted import still commits per Run.
 - **Development snapshots.** The unpublished T3 format now records
   ordered Codex turn members and verified Antigravity response bindings.
   Upgrade readers for `planner_origin` before importing more planner

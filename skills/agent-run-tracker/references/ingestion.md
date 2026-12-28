@@ -66,7 +66,8 @@ Returning to Codex after Claude Code is another segment. If an ordinal
 is missing or an intermediate file has never been verified, start a new
 ART Run for the next verified segment. Even identical session IDs on
 both sides cannot rule out a switch in between. Keep both Run IDs for
-backfill and replay. A previously measured middle launch remains valid
+backfill and replay even when the missing turn later proves to belong
+to that same session. A previously measured middle launch remains valid
 when the host later omits its file. Preserve the earlier Run IDs and
 their months. Only use this procedure for one
 continuous task interval on the root thread. Handle delegated work with
@@ -104,7 +105,9 @@ its own launch evidence.
    requires a fresh preview. Alternatively, supply
    independently verified `steps` with native `position` and `created_at_ms` pairs.
    Check that every mapped message step belongs to the same user input
-   as the tool matches, explicit steps or ACP responses. A session ID or
+   as the tool matches, explicit steps or ACP responses. Recheck prior
+   steps in a fuller transcript. A repeated response ID or a previously
+   unseen user input can invalidate the selection. A session ID or
    message alone selects no requests. Withhold `fileIndex` if a
    source cannot be verified. Never copy amounts from T3 usage totals.
    Omit the file for queued, starting, preparing and rolled-back launches.
@@ -184,7 +187,9 @@ art --json --repo "$repo" --data-repo "$data" ingest t3 \
 Repeat with identical input and `--expect-selection "$selection"`.
 Use `--year-month` once for a common month or once per Run, in order.
 The preview and commit check all proposed segments together against the
-stored history before writing. A commit is atomic for one
+stored history before writing. If two Codex logs cover the same thread,
+check that the shared records agree, including missing fields. A matching
+shorter prefix can replay. A commit is atomic for one
 Run. Re-preview and replay the full interval after an interruption.
 Report `missing_t3_turn`, `partial_t3_turn`, any remaining tail and
 observed usage. A matched subset is a lower bound. If this capability
@@ -440,8 +445,10 @@ original record set fixed. Use a separate receipt for each fact.
   and any explicit independence attestation. Set `occurred_at_ms` to
   the time the verdict was reached. A reviewer's recheck after starting
   a repair of the item is a self-check. It cannot prove an independent
-  pass. Withdrawing a label does not erase a verified native child
-  identity. Check that the reviewer and all contributors have known
+  pass. Check repair links to individual requests even on a shared
+  Run. A verified native child, T3 delegate or root can remain the same
+  executor after a partial registration or label withdrawal.
+  Check that the reviewer and all contributors have known
   labels before counting an independent pass. A merge cannot supply a
   verdict.
 

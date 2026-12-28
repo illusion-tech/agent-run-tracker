@@ -482,7 +482,9 @@ art --repo "$repo" --data-repo "$data" --json ingest codex --file "$log" --run "
 Set `$exec` to the execution ID saved at the first import. Stop if it cannot be
 recovered: a new value would publish the same records under new identities. Keep
 the [bounds of the source](sources/codex_cli_jsonl.md), including any original
-`--counter-start`.
+`--counter-start`. Neither ID proves a zero origin. Rebuilding may withhold
+the first reading from the lower bound. Keep the original files and check
+`missing_initial_baseline` before interpreting a changed subtotal.
 
 ```sh
 art --json ingest inspect codex --file "$log" --run "$run" --execution-id "$exec"

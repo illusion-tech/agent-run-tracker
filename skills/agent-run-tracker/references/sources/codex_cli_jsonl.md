@@ -7,8 +7,11 @@ Codex Desktop has [its own page](codex_desktop_jsonl.md).
 An import takes the whole log. In Codex 0.179.0 a resumed process can
 include earlier work in the first reading. Later turns in the same
 process are increments. A plain import applies the historical counter
-contract. Check the [verified path](#verified-process-metering) before
-writing a multi-turn or resumed process. Leave unresolved work pending.
+contract. The first positive reading alone supplies no lower bound
+without a proven start. This also applies to one turn, older imports
+and Runs with a declared runtime. Look for `missing_initial_baseline`.
+Check the [verified path](#verified-process-metering) before importing
+when you have launch evidence. Leave unresolved work pending.
 
 Choose one stable execution ID for this output and save it as `$exec`. Use it
 for every preview and import of the same output, and never for another one, even
