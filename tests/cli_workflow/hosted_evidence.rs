@@ -141,17 +141,22 @@ fn an_independent_inventory_can_arrive_first_and_never_creates_a_request() {
         json!(["missing_members"])
     );
     append(&w, &run, &full);
-    let counts = |n: usize, gap: &str| {
-        let c = &task(&w)["request_coverage"];
+    let counts = |n: usize, gap: &str, affected: usize| {
+        let report = task(&w);
+        let c = &report["request_coverage"];
+        assert_eq!(
+            report["metric_coverage"]["requests"]["reasons"][gap],
+            affected
+        );
         assert_eq!(c["observed_request_count"], n, "{c}");
         assert!(c["exact_request_count"].is_null(), "{c}");
         assert_eq!(c["gaps"], json!([gap]));
         assert_eq!(task(&w)["request_count_known"], false);
     };
-    counts(0, "missing_members");
+    counts(0, "missing_members", 2);
     assert!(task(&w)["member_work"]["total_tokens"].is_null());
     ingest(&w, &run, AG);
-    counts(1, "missing_members");
+    counts(1, "missing_members", 1);
     assert!(task(&w)["total_tokens"].is_null());
     assert!(task(&w)["member_work"]["total_tokens"].is_null());
     ingest(&w, &run, CX);
@@ -161,6 +166,7 @@ fn an_independent_inventory_can_arrive_first_and_never_creates_a_request() {
     let coverage = &report["request_coverage"];
     assert_eq!(report["request_count_known"], true);
     assert_eq!(coverage["exact_request_count"], 2, "{report}");
+    assert_eq!(report["metric_coverage"]["requests"]["reasons"], json!({}));
     let breakdown = success(command(
         &w,
         &["report", "breakdown", &work_item("one"), "--by", "all"],
@@ -172,6 +178,7 @@ fn an_independent_inventory_can_arrive_first_and_never_creates_a_request() {
     let doctor = success(command(&w, &["report", "doctor"]));
     let comparison = compare(&w);
     for view in [&breakdown, &runs["runs"][0], &doctor, &comparison] {
+        assert_eq!(view["metric_coverage"], report["metric_coverage"]);
         assert_eq!(&view["request_coverage"], coverage, "{view}");
         assert_eq!(view["model_evidence"], report["model_evidence"], "{view}");
     }
@@ -183,9 +190,9 @@ fn an_independent_inventory_can_arrive_first_and_never_creates_a_request() {
     let mut other = inventory(&w, &run, vec![child()]);
     other["inventory_id"] = json!("private-different-ledger");
     append(&w, &run, &other);
-    counts(2, "conflicting_manifests");
+    counts(2, "conflicting_manifests", 1);
     rebuild(&w);
-    counts(2, "conflicting_manifests");
+    counts(2, "conflicting_manifests", 1);
     assert_eq!(task(&w)["total_tokens"], 1000);
 }
 
@@ -198,7 +205,14 @@ fn explicit_empty_inventory_is_distinct_from_unobserved_and_late_work_reopens_it
     assert!(task(&w)["member_work"]["total_tokens"].is_null());
     append(&w, &run, &empty);
     assert_eq!(task(&w)["member_work"]["total_tokens"], 0);
-    assert_eq!(task(&w)["request_coverage"]["exact_request_count"], 0);
+    let report = task(&w);
+    assert_eq!(report["request_coverage"]["exact_request_count"], 0);
+    assert_eq!(report["metric_coverage"]["requests"]["state"], "exact");
+    assert_eq!(report["metric_coverage"]["requests"]["value"], 0);
+    assert_eq!(
+        report["metric_coverage"]["requests_with_latency"]["state"],
+        "not_applicable"
+    );
     assert_eq!(task(&w)["request_count_known"], true);
     assert_eq!(task(&w)["request_latency_known"], false);
     ingest(&w, &run, CX);

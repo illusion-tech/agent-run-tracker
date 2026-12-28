@@ -11,6 +11,7 @@ use agent_run_tracker::deferred;
 use agent_run_tracker::git_dir::common_git_dir;
 use agent_run_tracker::identity::{ArtCliEvent, RecordKey};
 use agent_run_tracker::layout::validate_year_month;
+use agent_run_tracker::outcomes::{ToolGap, tool_gap_counts};
 use agent_run_tracker::pending_state;
 use agent_run_tracker::run_id::validate_run_id;
 use agent_run_tracker::schema::{
@@ -46,19 +47,21 @@ pub(super) struct Terminal {
     pub status: RunStatus,
     pub ended_at_ms: i64,
     pub wall_ms: u64,
+    tool_gaps: std::collections::BTreeMap<&'static str, usize>,
 }
 
 impl Terminal {
     fn report(&self, cli: &GlobalOpts, id: &str, path: &Path, already_ended: bool) {
         if cli.json {
-            println!(
-                "{}",
-                json!({
-                    "ok": true, "run_id": id, "path": path, "status": self.status,
-                    "ended_at_ms": self.ended_at_ms, "wall_time_ms": self.wall_ms,
-                    "already_ended": already_ended,
-                })
-            );
+            let mut report = json!({
+                "ok": true, "run_id": id, "path": path, "status": self.status,
+                "ended_at_ms": self.ended_at_ms, "wall_time_ms": self.wall_ms,
+                "already_ended": already_ended,
+            });
+            if !self.tool_gaps.is_empty() {
+                report["tool_gaps"] = json!(self.tool_gaps);
+            }
+            println!("{report}");
         } else if !cli.quiet {
             let key = if already_ended { "cleared" } else { "ended" };
             println!(
@@ -76,14 +79,22 @@ impl Terminal {
 }
 
 impl Outcome {
-    fn check_tools(&self, cli: &GlobalOpts, unresolved: bool) -> Result<(), CliError> {
-        if unresolved
+    fn check_tools(&self, cli: &GlobalOpts, gaps: &[ToolGap]) -> Result<(), CliError> {
+        if !gaps.is_empty()
             && (self.completeness != Completeness::Partial
-                || !pending_state::names(self.gap_reason.as_deref(), "unresolved_tool_results"))
+                || !pending_state::names(
+                    self.gap_reason.as_deref(),
+                    pending_state::UNRESOLVED_TOOL_RESULTS,
+                ))
         {
-            return Err(CliError::Validation(cli.error_text(
-                "unresolved-tools-at-end",
-                "工具尝试仍有待定、未知或冲突的结果。请补导结果，或以 --completeness partial --gap-reason unresolved_tool_results 收尾 (unresolved_tools_at_end)。",
+            let counts = tool_gap_counts(gaps);
+            let count = |code: &str| counts.get(code).copied().unwrap_or_default();
+            let pending = count("pending_tool_result");
+            let unknown = count("unknown_tool_status");
+            let conflicts = count("conflicting_tool_results");
+            return Err(CliError::Validation(cli.error_message(
+                format!("工具结果待定 {pending}，状态未知 {unknown}，冲突 {conflicts}。请补导结果，或以 --completeness partial --gap-reason unresolved_tool_results 收尾 (unresolved_tools_at_end)。"),
+                |lang| msg!(lang,"unresolved-tools-at-end",pending=pending,unknown=unknown,conflicts=conflicts),
             )));
         }
         Ok(())
@@ -93,6 +104,7 @@ impl Outcome {
         cli: &GlobalOpts,
         id: &str,
         started_at_ms: i64,
+        gaps: Vec<ToolGap>,
     ) -> Result<(Terminal, EventEnvelope), CliError> {
         let ended_at_ms = now_ms();
         if ended_at_ms < started_at_ms {
@@ -100,7 +112,12 @@ impl Outcome {
                 "{id} 当前时间 ({ended_at_ms}) 早于开始时间 ({started_at_ms})，未写入终态。请在系统时钟恢复后重试"
             ),|lang|msg!(lang,"run-clock",id=id,end=ended_at_ms,start=started_at_ms)).into());
         }
-        self.event_at(cli, id, started_at_ms, ended_at_ms)
+        let (mut terminal, mut event) = self.event_at(cli, id, started_at_ms, ended_at_ms)?;
+        terminal.tool_gaps = tool_gap_counts(&gaps);
+        if let EventPayload::RunEnded { tool_gaps, .. } = &mut event.payload {
+            *tool_gaps = gaps;
+        }
+        Ok((terminal, event))
     }
 
     /// The terminal event at a given end, which must not precede the start.
@@ -130,6 +147,7 @@ impl Outcome {
             status: self.status,
             ended_at_ms,
             wall_ms,
+            tool_gaps: Default::default(),
         };
         let event = EventEnvelope {
             schema_version: EVENT_SCHEMA_VERSION,
@@ -146,6 +164,7 @@ impl Outcome {
                 ended_at_ms,
                 run_wall_time_ms: wall_ms,
                 known_wait_time_ms: self.known_wait_ms,
+                tool_gaps: Vec::new(),
                 removed: Default::default(),
                 provenance: Provenance {
                     source: "art_cli".to_string(),
@@ -304,9 +323,9 @@ fn finish(
                     "Run `{id}` 已推迟收尾，只有 art run finalize 能以 complete 结束它；请用 art run finalize --run {id}，或以 partial 或 unknown 结束 (deferred_run_needs_finalize)"
                 )));
             }
-            outcome.check_tools(cli, unresolved)?;
+            outcome.check_tools(cli, &unresolved)?;
             let outcome = super::check_pending_at_end(git_dir, id, outcome)?;
-            let (terminal, event) = outcome.event(cli, id, started_at_ms)?;
+            let (terminal, event) = outcome.event(cli, id, started_at_ms, unresolved)?;
             txn.stage(&[event])?;
             terminal
         }
@@ -398,8 +417,8 @@ pub(super) fn stage_end(
             |lang| msg!(lang, "exists-end", id = id),
         )));
     }
-    outcome.check_tools(cli, unresolved)?;
-    let (terminal, event) = outcome.event(cli, id, started_at_ms)?;
+    outcome.check_tools(cli, &unresolved)?;
+    let (terminal, event) = outcome.event(cli, id, started_at_ms, unresolved)?;
     txn.stage(&[event])?;
     Ok(terminal)
 }
@@ -408,7 +427,7 @@ fn recorded_lifecycle(
     txn: &RunTxn<'_>,
     id: &str,
     pointer: &Pointer<'_>,
-) -> Result<(i64, Option<Terminal>, bool), CliError> {
+) -> Result<(i64, Option<Terminal>, Vec<ToolGap>), CliError> {
     let active = match *pointer {
         Pointer::Keep(active) => active,
         Pointer::Clear(_, active) => Some(active),
@@ -489,6 +508,7 @@ fn recorded_lifecycle(
                 status,
                 ended_at_ms,
                 run_wall_time_ms,
+                tool_gaps,
                 provenance,
                 ..
             } => {
@@ -503,6 +523,7 @@ fn recorded_lifecycle(
                     status,
                     ended_at_ms,
                     wall_ms: run_wall_time_ms,
+                    tool_gaps: tool_gap_counts(&tool_gaps),
                 });
             }
             _ if event.ingest_event_id == start_key || event.ingest_event_id == end_key => {
@@ -518,5 +539,5 @@ fn recorded_lifecycle(
             "{id} 根主体的引擎声明与活动指针不符，保留指针"
         )));
     }
-    Ok((start, end, progress.unresolved()))
+    Ok((start, end, progress.gaps()))
 }

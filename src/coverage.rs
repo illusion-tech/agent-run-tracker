@@ -500,7 +500,7 @@ const TOKENS: View<Bounds> = View {
 const COST: View<Cost> = View { of: Records::cost };
 
 /// The usage records of one Run.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct RunUsage {
     /// Disjoint evidence. Sum each scope separately to preserve the order
     /// of floating-point cost additions within a Run.
@@ -807,9 +807,9 @@ pub(crate) struct Coverage<'a> {
     /// Runs whose tokens the report counts on their own: no ancestor states
     /// the tokens of its tree.
     pub token_runs: Vec<&'a str>,
-    /// At least one Run has neither token evidence nor a covering ancestor
-    /// in this population. Distinct from an explicitly declared gap.
-    pub has_unmeasured_runs: bool,
+    /// Runs with neither token evidence nor a covering ancestor in this
+    /// population. Distinct from explicitly declared gaps.
+    pub unmeasured_runs: usize,
     /// The estimated cost; `None` when no record states a cost.
     pub cost: Option<Cost>,
     pub api: Option<ApiDuration>,
@@ -995,14 +995,14 @@ pub(crate) fn cover<'a>(runs: &[RunNode<'a>], usage: &HashMap<&'a str, RunUsage>
     // Parents before children: Runs whose tokens no ancestor states.
     let mut covered: HashSet<&str> = HashSet::new();
     let mut token_runs = Vec::new();
-    let mut has_unmeasured_runs = false;
+    let mut unmeasured_runs = 0;
     for &id in &order {
         let records = usage_of(id);
         if !covered.contains(id) {
             if records.has_usage() {
                 token_runs.push(id);
             } else {
-                has_unmeasured_runs = true;
+                unmeasured_runs += 1;
             }
         }
         if covered.contains(id) || records.covers_tree() {
@@ -1026,7 +1026,7 @@ pub(crate) fn cover<'a>(runs: &[RunNode<'a>], usage: &HashMap<&'a str, RunUsage>
     Coverage {
         totals: tokens.unwrap_or_default(),
         token_runs,
-        has_unmeasured_runs,
+        unmeasured_runs,
         cost: cost.filter(Cost::has_evidence),
         api,
         warnings,
@@ -1137,7 +1137,7 @@ mod tests {
         ]);
         let coverage = cover(&runs, &records);
         assert_eq!(coverage.token_runs, ["c"]);
-        assert!(!coverage.has_unmeasured_runs);
+        assert_eq!(coverage.unmeasured_runs, 0);
         assert_eq!(io(&coverage), ((Some(10), Some(3)), (None, None)));
         assert!(warned(&coverage, "partial_subtree_coverage"));
     }
@@ -1178,7 +1178,7 @@ mod tests {
         child.cost = Some(Cost::stated(CostBasisKey::SdkEstimated, 0.75, Some(0.75)));
 
         let empty_child = family(of(vec![request.clone()]), RunUsage::default());
-        assert!(empty_child.has_unmeasured_runs);
+        assert_eq!(empty_child.unmeasured_runs, 1);
 
         let independent = family(of(vec![request.clone()]), of(vec![child.clone()]));
         assert_eq!(independent.token_runs, ["p", "c"]);

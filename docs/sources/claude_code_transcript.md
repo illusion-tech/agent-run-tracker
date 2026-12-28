@@ -385,12 +385,21 @@ reported:
 | --- | --- |
 | Nothing pending in any file and range, even when a range selected nothing | Needs no declaration |
 | Nothing pending or only the tail in every file and range, each read at the file's current content, and a tail in at least one | `--completeness partial --gap-reason uncollected_tail` |
-| Any other pending unit | `--completeness partial --gap-reason missing_response_records` |
+| All ranges confirmed, only tools pending | `--completeness partial --gap-reason pending_tool_result` |
+| Other pending requests, stale or unconfirmed records | `--completeness partial --gap-reason missing_response_records` |
 
 [`art run end`](../cli-design.md#run-lifecycle-art-run) checks the end against
 the imports recorded in the worktree. It refuses `uncollected_tail` unless they
-show the tail pending and nothing else, and while they hold pending units it
-refuses every end but these two declarations.
+show the tail pending and nothing else. Use separate codes for missing
+requests and missing tool results when both occur.
+
+- `pending_tool_result` identifies a confirmed range with pending tools.
+  It cannot discharge a pending request. It leaves independent token
+  evidence intact. The range count alone does not identify an attempt,
+  so it cannot be cleared by a later unrelated tool result.
+- `run finalize --allow-partial` records `missing_tool_result` for tool gaps.
+  It adds `missing_response_records` for missing model responses or unread
+  ranges. An explicit missing-response declaration remains in force.
 
 - `missing_response_records` leaves the exact totals of the Run and its tree
   unknown in every report and in a rebuild from the JSONL, whatever other Runs

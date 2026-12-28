@@ -31,6 +31,7 @@ fn timed(id: &str, role: RunRole, at: i64, wall: u64) -> [EventEnvelope; 2] {
             ended_at_ms: end,
             run_wall_time_ms: wall,
             known_wait_time_ms: None,
+            tool_gaps: Vec::new(),
             removed: Default::default(),
             provenance: provenance.clone(),
         },
@@ -69,7 +70,15 @@ fn the_same_task_totals_preserve_different_role_shares_and_intervals() {
         let doctor = db.doctor_report().unwrap();
         assert_eq!(doctor.lower_bound_runs.len(), 2);
         assert!(doctor.completeness_gaps.is_empty());
-        assert_eq!(&full, baseline.get_or_insert_with(|| full.clone()));
+        // Only the newly exposed end timestamp changes with the offset.
+        let mut comparable = full.clone();
+        let end = comparable.runs[1].end_declaration.as_mut().unwrap();
+        assert_eq!(end.ended_at_ms, 919 + offset);
+        end.ended_at_ms -= offset;
+        assert_eq!(
+            &comparable,
+            baseline.get_or_insert_with(|| comparable.clone())
+        );
         let rows = db.run_details(&t, None).unwrap();
         assert_eq!(rows.len(), 2);
         for (i, tokens) in [x, y].into_iter().enumerate() {

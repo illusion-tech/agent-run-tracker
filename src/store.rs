@@ -15,8 +15,7 @@ use crate::cache_file;
 use crate::catalog::{StreamView, is_damaged};
 use crate::copilot::NumericConstraint;
 use crate::counter::{Reading, attribute};
-use crate::coverage::{RunNode, RunUsage, cover};
-use crate::dedup::tool_time_stats;
+use crate::coverage::{RunNode, RunUsage};
 use crate::identity::{CopilotRecord, DesktopRecord, RecordKey};
 use crate::layout::{
     ReadLayout, Section, SourceError, is_case_alias, is_pr_source, pr_file_path, repo_location,
@@ -40,14 +39,17 @@ pub mod links;
 mod measurements;
 pub mod members;
 mod meter;
+pub mod metrics;
 pub mod outcomes;
 mod rewrites;
 pub mod t3;
+mod tool_gaps;
 pub use details::{
     ModelEvidence, RunDetail, RunDetails, RunFilter, RunUsageDetail, TokenCounts, TokenEvidence,
 };
 pub use measurements::RecordKind;
 pub use rewrites::RewriteSummary;
+pub use tool_gaps::EndDeclaration;
 
 /// The one admission of a record into the projection, for records of this
 /// business repository and context records alike.
@@ -124,6 +126,9 @@ pub(crate) fn parse_pr_source(
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct RunListRow {
     pub run_id: String,
+    /// Immutable end evidence. The flat completeness fields are current.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_declaration: Option<EndDeclaration>,
     /// Root declaration only. This is not attribution of any measurements.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub declared_root_runtime: Option<crate::schema::RootRuntime>,
@@ -153,6 +158,7 @@ pub struct PrReworkSummary {
 /// 按 Task 汇总的可信统计视图。
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct TaskSummary {
+    pub metric_coverage: metrics::Coverage,
     pub member_work: members::Report,
     pub outcomes: outcomes::Report,
     #[serde(skip_serializing_if = "evidence::ModelEvidence::is_empty")]
@@ -245,8 +251,13 @@ pub struct GlobalSummary {
 }
 
 /// 缺口与未解析提交诊断视图（`art report doctor`）。
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct DoctorReport {
+    pub metric_coverage: metrics::Coverage,
+    /// Preserve the evidence behind a changed conclusion, including when
+    /// the Run no longer appears under completeness_gaps.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub end_declarations: BTreeMap<String, EndDeclaration>,
     pub member_gaps: members::Gaps,
     #[serde(skip_serializing_if = "evidence::ModelEvidence::is_empty")]
     pub model_evidence: evidence::ModelEvidence,
@@ -407,7 +418,8 @@ pub struct TelemetryDb {
 // Layout 46 also retains untracked tools, suffix aliases and attempt owners.
 // Layout 47 also checks scoped attempts against direct calls at other ordinals.
 // Layout 48 also retains native attempt scopes for reverse digest checks.
-const CACHE_SCHEMA_VERSION: u32 = 48;
+// Layout 49 separates the original end declaration from current tool gaps.
+const CACHE_SCHEMA_VERSION: u32 = 49;
 
 /// The fewest hexadecimal digits by which the cache resolves an abbreviated
 /// commit link: Git's shortest default abbreviation.
@@ -842,8 +854,12 @@ impl TelemetryDb {
                     started_at_ms INTEGER,
                     ended_at_ms INTEGER,
                     run_wall_time_ms INTEGER,
+                    known_wait_time_ms INTEGER,
                     completeness TEXT,
-                    gap_reason TEXT
+                    gap_reason TEXT,
+                    current_reason TEXT,
+                    end_tool_gaps TEXT,
+                    hosted_tool_gaps TEXT
                 );
                 -- The work items each Run links; a Run may link several.
                 CREATE TABLE IF NOT EXISTS run_tasks (
@@ -1420,6 +1436,8 @@ impl TelemetryDb {
                         SELECT run_id, COALESCE(gap_reason, 'tool_' || completeness), NULL
                         FROM tool_calls WHERE completeness != 'complete' AND parent_tool_call_id IS NULL
                         UNION ALL
+                        SELECT run_id, hosted_tool_gaps, NULL FROM runs WHERE hosted_tool_gaps IS NOT NULL
+                        UNION ALL
                         -- A remote compaction and no compaction can produce
                         -- identical CLI events, even on the next exec resume.
                         SELECT DISTINCT run_id, 'codex_compaction_unverified', NULL
@@ -1456,8 +1474,10 @@ impl TelemetryDb {
                         FROM run_gaps GROUP BY run_id
                     )
                     SELECT r.*,
-                        CASE WHEN g.run_id IS NULL THEN r.completeness ELSE 'partial' END AS coverage,
-                        COALESCE(r.gap_reason || ',' || g.reasons, r.gap_reason, g.reasons)
+                        CASE WHEN g.run_id IS NOT NULL THEN 'partial'
+                             WHEN r.end_tool_gaps IS NOT NULL AND r.current_reason IS NULL THEN 'complete'
+                             ELSE r.completeness END AS coverage,
+                        COALESCE(r.current_reason || ',' || g.reasons, r.current_reason, g.reasons)
                             AS coverage_reason
                     FROM runs r LEFT JOIN grouped g ON r.run_id = g.run_id;
                 ",
@@ -1903,6 +1923,7 @@ impl TelemetryDb {
     fn ingest_batch(&mut self, events: &[EventEnvelope]) -> Result<usize, String> {
         let mut inserted = 0usize;
         let mut scopes = BTreeMap::new();
+        let mut tools = tool_gaps::Batch::default();
         // Only the calls this batch touched need refinement. Scanning every
         // Copilot request on every batch is what made a rebuild quadratic.
         let mut affected = BTreeSet::new();
@@ -1940,6 +1961,7 @@ impl TelemetryDb {
                 }
                 _ => {}
             }
+            tools.observe(self, event)?;
             self.apply_event(event)?;
             if !scopes.contains_key(&event.run_id) {
                 scopes.insert(event.run_id.clone(), self.member_scope(&event.run_id)?);
@@ -1949,6 +1971,7 @@ impl TelemetryDb {
                 .expect("loaded scope")
                 .observe(event)?;
         }
+        tools.save(self)?;
         for (owner, scope) in scopes {
             self.save_scope(&owner, &scope)?;
             if scope.has_execution_context() {
@@ -2118,6 +2141,7 @@ impl TelemetryDb {
                 status,
                 ended_at_ms,
                 run_wall_time_ms,
+                known_wait_time_ms,
                 provenance,
                 ..
             } => {
@@ -2128,7 +2152,9 @@ impl TelemetryDb {
                             ended_at_ms = ?3,
                             run_wall_time_ms = ?4,
                             completeness = ?5,
-                            gap_reason = ?6
+                            gap_reason = ?6,
+                            current_reason = ?6,
+                            known_wait_time_ms = ?7
                         WHERE run_id = ?1",
                         params![
                             event.run_id,
@@ -2137,6 +2163,7 @@ impl TelemetryDb {
                             *run_wall_time_ms as i64,
                             completeness_str(provenance.completeness),
                             provenance.gap_reason,
+                            known_wait_time_ms.map(|v| v as i64),
                         ],
                     )
                     .map_err(|err| format!("更新 run_ended 失败: {err}"))?;
@@ -3940,22 +3967,27 @@ impl TelemetryDb {
                  ORDER BY r.run_id ASC",
             )
             .map_err(|err| format!("查询缺口失败: {err}"))?;
-        stmt.query_map([], |row| {
-            Ok(CoverageRow {
-                gap: CompletenessGap {
-                    run_id: row.get(0)?,
-                    task_ids: split_task_ids(row.get(1)?),
-                    completeness: row.get(2)?,
-                    gap_reason: row.get(3)?,
-                    coverage_checks: split_task_ids(row.get(6)?),
-                },
-                declared: row.get(4)?,
-                declared_reason: row.get(5)?,
+        let mut rows = stmt
+            .query_map([], |row| {
+                Ok(CoverageRow {
+                    gap: CompletenessGap {
+                        run_id: row.get(0)?,
+                        task_ids: split_task_ids(row.get(1)?),
+                        completeness: row.get(2)?,
+                        gap_reason: row.get(3)?,
+                        coverage_checks: split_task_ids(row.get(6)?),
+                    },
+                    declared: row.get(4)?,
+                    declared_reason: row.get(5)?,
+                })
             })
-        })
-        .map_err(|err| format!("读取缺口失败: {err}"))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|err| format!("解析缺口失败: {err}"))
+            .map_err(|err| format!("读取缺口失败: {err}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| format!("解析缺口失败: {err}"))?;
+        for row in &mut rows {
+            self.current_gap_reason(&row.gap.run_id, &mut row.gap.gap_reason)?;
+        }
+        Ok(rows)
     }
 
     /// Runs without an end that started before `before_ms`.
@@ -4069,15 +4101,7 @@ impl TelemetryDb {
             );
         }
 
-        let mut run_id_stmt = self
-            .conn
-            .prepare("SELECT run_id FROM projected_requests UNION SELECT owner FROM member_scopes ORDER BY run_id ASC")
-            .map_err(|err| format!("查询定价诊断 Run 列表失败: {err}"))?;
-        let diag_run_ids = run_id_stmt
-            .query_map([], |row| row.get::<_, String>(0))
-            .map_err(|err| format!("读取定价诊断 Run 列表失败: {err}"))?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|err| format!("解析定价诊断 Run 列表失败: {err}"))?;
+        let runs = self.run_rows(None, None, RunFilter::default())?;
         let mut unpriced_models = BTreeSet::new();
         let mut unpriced_missing_timestamp_requests = 0_u64;
         let mut unpriced_before_pricelist_requests = 0_u64;
@@ -4087,65 +4111,100 @@ impl TelemetryDb {
         let mut model_evidence = evidence::ModelEvidence::default();
         let mut member_gaps = members::Gaps::default();
         let mut receipts = Vec::new();
-        for run_id in diag_run_ids {
-            let scope = self.member_scope(&run_id)?;
-            member_gaps.observe(&run_id, &scope);
-            receipts.extend(scope.results.into_iter().map(|obs| (run_id.clone(), obs)));
-            for record in self.measurements(&run_id)? {
-                if !record.subset_only
-                    && !record
-                        .request_id
-                        .split_once(':')
-                        .is_some_and(|(_, k)| scope.seeds.contains_key(k))
-                {
-                    member_gaps.unmeasured_records += 1;
-                }
-                model_evidence.observe(&record);
-                if let Some(model) = record
-                    .hosted_models
-                    .as_ref()
-                    .and_then(|m| m.provider_reported.reported())
-                {
-                    note_unregistered(&mut unregistered_models, model);
-                }
-                let mut saw_missing_timestamp = false;
-                let mut saw_before_pricelist = false;
-                let mut saw_missing_rate = false;
-                let mut saw_incomplete_usage = false;
-                for gap in record.pricing_gaps {
-                    match gap {
-                        PricingGap::ModelNotInPricelist(model_id) => {
-                            unpriced_models.insert(model_id);
-                        }
-                        PricingGap::MissingTimestamp => saw_missing_timestamp = true,
-                        PricingGap::BeforeEarliestEffectiveDate => saw_before_pricelist = true,
-                        PricingGap::MissingRate(missing) => {
-                            saw_missing_rate = true;
-                            unpriced_missing_rates.insert(missing);
-                        }
-                        PricingGap::IncompleteUsage => saw_incomplete_usage = true,
-                        PricingGap::UnregisteredOrUnknownModel
-                        | PricingGap::MissingProviderModel
-                        | PricingGap::ConflictingProviderModels
-                        | PricingGap::HistoricalPricelistVersionUnknown => {}
+        let mut diagnose =
+            |run_id: &str, records: &[measurements::Measurement]| -> Result<(), String> {
+                let scope = self.member_scope(run_id)?;
+                member_gaps.observe(run_id, &scope);
+                receipts.extend(
+                    scope
+                        .results
+                        .into_iter()
+                        .map(|obs| (run_id.to_owned(), obs)),
+                );
+                for record in records {
+                    if !record.subset_only
+                        && !record
+                            .request_id
+                            .split_once(':')
+                            .is_some_and(|(_, k)| scope.seeds.contains_key(k))
+                    {
+                        member_gaps.unmeasured_records += 1;
                     }
+                    model_evidence.observe(record);
+                    if let Some(model) = record
+                        .hosted_models
+                        .as_ref()
+                        .and_then(|m| m.provider_reported.reported())
+                    {
+                        note_unregistered(&mut unregistered_models, model);
+                    }
+                    let mut saw_missing_timestamp = false;
+                    let mut saw_before_pricelist = false;
+                    let mut saw_missing_rate = false;
+                    let mut saw_incomplete_usage = false;
+                    for gap in &record.pricing_gaps {
+                        match gap {
+                            PricingGap::ModelNotInPricelist(model_id) => {
+                                unpriced_models.insert(model_id.clone());
+                            }
+                            PricingGap::MissingTimestamp => saw_missing_timestamp = true,
+                            PricingGap::BeforeEarliestEffectiveDate => saw_before_pricelist = true,
+                            PricingGap::MissingRate(missing) => {
+                                saw_missing_rate = true;
+                                unpriced_missing_rates.insert(missing.clone());
+                            }
+                            PricingGap::IncompleteUsage => saw_incomplete_usage = true,
+                            PricingGap::UnregisteredOrUnknownModel
+                            | PricingGap::MissingProviderModel
+                            | PricingGap::ConflictingProviderModels
+                            | PricingGap::HistoricalPricelistVersionUnknown => {}
+                        }
+                    }
+                    unpriced_missing_timestamp_requests += u64::from(saw_missing_timestamp);
+                    unpriced_before_pricelist_requests += u64::from(saw_before_pricelist);
+                    unpriced_missing_rate_requests += u64::from(saw_missing_rate);
+                    unpriced_incomplete_usage_requests += u64::from(saw_incomplete_usage);
                 }
-                unpriced_missing_timestamp_requests += u64::from(saw_missing_timestamp);
-                unpriced_before_pricelist_requests += u64::from(saw_before_pricelist);
-                unpriced_missing_rate_requests += u64::from(saw_missing_rate);
-                unpriced_incomplete_usage_requests += u64::from(saw_incomplete_usage);
-            }
+                Ok(())
+            };
+        let projection =
+            self.read_population(&runs, |run, records| diagnose(&run.row.run_id, records))?;
+        // Public Rust callers can project records before a Run start. They
+        // still participate in diagnostics, without inventing a Run.
+        let mut orphans = self.conn.prepare(
+            "SELECT owner FROM member_scopes WHERE NOT EXISTS (SELECT 1 FROM runs WHERE run_id=owner)"
+        ).map_err(|e| e.to_string())?;
+        for owner in orphans
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| e.to_string())?
+        {
+            let id = owner.map_err(|e| e.to_string())?;
+            diagnose(&id, &self.measurements(&id)?)?;
         }
+        let end_declarations = runs
+            .iter()
+            .filter_map(|run| {
+                let end = run.row.end_declaration.as_ref()?;
+                (!end.tool_gaps.is_empty()).then(|| (run.row.run_id.clone(), end.clone()))
+            })
+            .collect();
         let pricelist_version = agent_run_registry::pricelist()
             .ok()
             .map(|pl| pl.pricelist_version().to_owned());
 
         member_gaps.results = members::analysis::result_gaps(self, receipts)?;
         member_gaps.missing_t3_turn = self.missing_member_turn(None)?;
+        let request_coverage = self.repository_requests()?;
         Ok(DoctorReport {
+            metric_coverage: projection.evidence.project(
+                &projection.proof,
+                &request_coverage,
+                metrics::Selection::default(),
+            ),
+            end_declarations,
             member_gaps,
             model_evidence,
-            request_coverage: self.repository_requests()?,
+            request_coverage,
             completeness_gaps,
             lower_bound_runs,
             open_runs,
@@ -4171,16 +4230,26 @@ impl TelemetryDb {
         &self,
         runs: &'a [details::RunInfo],
         mut observe: impl FnMut(&'a details::RunInfo, &measurements::Measurement) -> Result<(), String>,
-    ) -> Result<crate::coverage::Coverage<'a>, String> {
+    ) -> Result<metrics::Projection<'a>, String> {
+        self.read_population(runs, |run, records| {
+            records.iter().try_for_each(|record| observe(run, record))
+        })
+    }
+
+    fn read_population<'a>(
+        &self,
+        runs: &'a [details::RunInfo],
+        mut observe: impl FnMut(
+            &'a details::RunInfo,
+            &[measurements::Measurement],
+        ) -> Result<(), String>,
+    ) -> Result<metrics::Projection<'a>, String> {
+        let mut collector = metrics::Collector::default();
+        let mut members = crate::request_coverage::RequestCoverage::default();
         let mut usage = HashMap::<&str, RunUsage>::new();
         let mut nodes = Vec::with_capacity(runs.len());
         let mut counters = measurements::TaskCounters::default();
-        // Only a tie between at least two selected Runs can be resolved.
-        let ties = runs
-            .iter()
-            .filter(|run| declares_gap(run.row.gap_reason.as_deref(), "ambiguous_counter_order"))
-            .nth(1)
-            .is_some();
+        let ties = measurements::counter_ties(runs);
         for run in runs {
             let run_id = run.row.run_id.as_str();
             nodes.push(RunNode {
@@ -4188,24 +4257,26 @@ impl TelemetryDb {
                 parent_run_id: run.parent_run_id.as_deref(),
                 missing_usage: run.missing_usage,
             });
-            for mut record in self.measurements(run_id)? {
-                observe(run, &record)?;
+            let records = self.measurements(run_id)?;
+            collector.read(self, run, &records)?;
+            observe(run, &records)?;
+            for mut record in records {
+                record.observe_request(&mut members);
                 if ties {
                     counters.collect(run, &mut record);
                 }
                 usage.entry(run_id).or_default().push(record.row);
             }
         }
-        let joint = counters.finish(self, &nodes, &mut usage)?;
-        let mut coverage = cover(&nodes, &usage);
-        coverage.totals = coverage.totals.add(&joint.bounds);
-        if !joint.conflicts.is_empty() {
-            let fields = joint.conflicts.into_iter().collect::<Vec<_>>().join(", ");
-            coverage
-                .warnings
-                .push(format!("usage_field_conflict: {fields}"));
-        }
-        Ok(coverage)
+        let coverage = counters.cover(self, &nodes, usage)?;
+        let (mut evidence, outcomes) = collector.finish();
+        let requests = evidence.requests(&members, runs.iter().map(|run| &run.proof));
+        Ok(metrics::Projection {
+            proof: coverage,
+            requests,
+            evidence,
+            outcomes,
+        })
     }
 
     /// 按 Task 汇总质量/投入/耗时与覆盖率（严格执行父子作用域互斥与 null 语义保留）。
@@ -4248,21 +4319,15 @@ impl TelemetryDb {
         let mut effort_distribution: BTreeMap<String, usize> = BTreeMap::new();
         let mut unregistered_models: BTreeSet<String> = BTreeSet::new();
         let mut single_model_requests = 0usize;
-        let mut members = crate::request_coverage::RequestCoverage::default();
         let mut run_level_usage_summaries = 0usize;
         let mut cumulative_turn_snapshots = 0usize;
         let mut turn_usage_records = 0usize;
-        let mut observed_request_latency_count = 0usize;
-        let mut outcomes = outcomes::Accumulator::default();
-        for run in &runs {
-            outcomes.load(self, &run.row.run_id)?;
-        }
         let mut run_has_missing_baseline: HashSet<&str> = HashSet::new();
         let mut inferred_initial_output = false;
         let mut pricing_gaps: BTreeSet<String> = BTreeSet::new();
 
         let mut model_evidence = evidence::ModelEvidence::default();
-        let coverage = self.task_coverage(&runs, |run, item| {
+        let projection = self.task_coverage(&runs, |run, item| {
             model_evidence.observe(item);
             if let Some(m) = item
                 .hosted_models
@@ -4280,9 +4345,6 @@ impl TelemetryDb {
                 RecordKind::Turn => turn_usage_records += 1,
                 RecordKind::Request => {
                     single_model_requests += 1;
-                    item.observe_request(&mut members);
-                    observed_request_latency_count +=
-                        usize::from(outcomes.observe(&run.row.run_id, item) || item.has_latency);
                 }
             }
             if item.missing_baseline {
@@ -4297,6 +4359,14 @@ impl TelemetryDb {
             }
             Ok(())
         })?;
+        let metric_coverage = projection.metrics();
+        let metrics::Projection {
+            proof: coverage,
+            requests: request_coverage,
+            evidence,
+            outcomes,
+        } = projection;
+        let observed_request_latency_count = metric_coverage.requests_with_latency.sample.measured;
         let mut coverage_warnings = coverage.warnings;
         for w in coverage.cost_warnings {
             if !coverage_warnings.contains(&w) {
@@ -4334,10 +4404,6 @@ impl TelemetryDb {
         let mut complete_runs = 0usize;
         let mut failed_or_cancelled_runs = 0usize;
         let mut no_commit_runs = 0usize;
-        let mut tool_logical_calls = 0usize;
-        let mut tool_total_attempts = 0u64;
-        let mut tool_cumulative_time_ms = 0u64;
-        let mut tool_active_time_ms = 0u64;
         for info in &runs {
             let r = &info.row;
             if matches!(
@@ -4349,38 +4415,6 @@ impl TelemetryDb {
             if r.commit_count == 0 {
                 no_commit_runs += 1;
             }
-
-            let mut tstmt = self
-                .conn
-                .prepare(
-                    "SELECT attempt_count, started_at_ms, ended_at_ms
-                     FROM tool_calls
-                     WHERE run_id = ?1 AND parent_tool_call_id IS NULL AND desktop_stage IS NULL",
-                )
-                .map_err(|err| format!("准备 tool_calls 查询失败: {err}"))?;
-            let mut intervals = outcomes.intervals(&r.run_id);
-            let trows = tstmt
-                .query_map(params![r.run_id], |row| {
-                    Ok((
-                        row.get::<_, i64>(0)? as u64,
-                        row.get::<_, Option<i64>>(1)?,
-                        row.get::<_, Option<i64>>(2)?,
-                    ))
-                })
-                .map_err(|err| format!("查询 tool_calls 失败: {err}"))?;
-            for item in trows {
-                let (attempts, start, end) =
-                    item.map_err(|err| format!("读取 tool_calls 失败: {err}"))?;
-                tool_logical_calls += 1;
-                tool_total_attempts += attempts;
-                if let (Some(s), Some(e)) = (start, end) {
-                    intervals.push((s, e));
-                }
-            }
-            // 统一口径：累计时间是各顶层工具耗时的算术和，活跃时间是区间并集。
-            let (cum, act) = tool_time_stats(&intervals);
-            tool_cumulative_time_ms += cum;
-            tool_active_time_ms += act;
 
             if r.completeness.as_deref() == Some("complete") {
                 complete_runs += 1;
@@ -4419,7 +4453,6 @@ impl TelemetryDb {
         let run_api_duration_ms = coverage.api.and_then(|a| a.exact);
         let observed_run_api_duration_ms = coverage.api.map(|a| a.lo);
 
-        let request_coverage = members.for_runs(runs.iter().map(|r| &r.proof));
         let request_count_known = if runs
             .iter()
             .any(|r| r.harness_id == crate::identity::T3_DESKTOP || r.proof.requires_manifest)
@@ -4441,9 +4474,10 @@ impl TelemetryDb {
 
         let run_list: Vec<_> = runs.into_iter().map(|info| info.row).collect();
         let outcomes = outcomes.finish(request_coverage.request_count_known, self.redo(task_id)?);
-        tool_logical_calls += outcomes.tools.logical_calls;
-        tool_total_attempts += outcomes.tools.attempts as u64;
+        let tool_logical_calls = evidence.legacy_calls + outcomes.tools.logical_calls;
+        let tool_total_attempts = evidence.legacy_attempts + outcomes.tools.attempts as u64;
         Ok(TaskSummary {
+            metric_coverage,
             member_work: self.member_work(items, details, RunFilter::default())?,
             outcomes,
             task_id: task_id.to_string(),
@@ -4485,8 +4519,8 @@ impl TelemetryDb {
             unregistered_models: unregistered_models.into_iter().collect(),
             tool_logical_calls,
             tool_total_attempts,
-            tool_cumulative_time_ms,
-            tool_active_time_ms,
+            tool_cumulative_time_ms: u64::try_from(evidence.cumulative).unwrap_or(u64::MAX),
+            tool_active_time_ms: u64::try_from(evidence.active).unwrap_or(u64::MAX),
             uncertain_coverage,
             coverage_warnings,
             runs: run_list,

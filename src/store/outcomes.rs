@@ -314,14 +314,19 @@ impl Accumulator {
         .unwrap_or((Outcome::Unknown, false))
     }
 
+    pub(super) fn tools(&self) -> &Tools {
+        &self.report.tools
+    }
+
     pub fn intervals(&mut self, run: &str) -> Vec<(i64, i64)> {
         self.intervals.remove(run).unwrap_or_default()
     }
 
-    /// Returns true only for a newly proven planner latency.
-    pub fn observe(&mut self, run: &str, m: &Measurement) -> bool {
+    /// Prefer the native measurement. Only fill a missing latency with
+    /// an independently verified planner interval for this request.
+    pub fn observe(&mut self, run: &str, m: &Measurement) -> Option<u64> {
         if m.kind != RecordKind::Request {
-            return false;
+            return None;
         }
         let r = self.requests.remove(&m.request_id).unwrap_or_default();
         let state = r.states.resolve(Outcome::Unknown);
@@ -345,14 +350,12 @@ impl Accumulator {
         if r.retry {
             self.retries.insert(key);
         }
-        if let Some(ms) = r.latency
-            && !m.has_latency
-        {
+        m.request_latency_ms.or_else(|| {
+            let ms = r.latency?;
             let sum = self.report.planner_latency_ms.get_or_insert(0);
             *sum = sum.saturating_add(ms);
-            return true;
-        }
-        false
+            Some(ms)
+        })
     }
 
     pub fn finish(mut self, known: bool, redo: links::Redo) -> Report {

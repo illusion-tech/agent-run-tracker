@@ -409,6 +409,7 @@ fn ended(run: &str, gap: Option<&str>) -> EventEnvelope {
                 gap_reason: gap.map(str::to_owned),
                 adapter_version: "test".to_owned(),
             },
+            tool_gaps: Vec::new(),
             removed: Default::default(),
         },
     }

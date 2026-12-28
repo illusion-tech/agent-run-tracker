@@ -9,6 +9,24 @@ are described on their GitHub Release pages.
 
 ### Highlights
 
+- **Check each metric separately** (#186). Task, Run, breakdown,
+  comparison and doctor reports distinguish exact values, proven lower
+  bounds, unknowns and inapplicable measurements in `metric_coverage`.
+  Check the affected counts before comparing costs, tool times or model
+  outcomes. A failed request stays in the investment totals. The comparison
+  now shows which requests could be attributed and verified.
+- **Historical reports can look different** (#186). Repeated reason codes
+  appear once per Run. Comparison totals now use the same joint evidence
+  as task reports when several Runs tie on a cumulative counter. A single
+  Run still gets only its provable share. Missing tool durations no longer
+  look like measured zero in task text. Previously recorded guarded
+  attempts can expose a pending, unknown or disputed result and make
+  a Run partial. Existing
+  `missing_response_records` and unscoped tool declarations stay open.
+  No historical file or v1 link digest is rewritten. A new partial end can
+  name specific attempts. Matching results can then clear only that current
+  gap while preserving the original declaration. Use `pending_tool_result`
+  for confirmed transcript ranges that have only pending tools.
 - **Keep open Codex Desktop calls** (#185). Direct imports now save each
   tool attempt as soon as it starts. Preview, import and task reports
   distinguish pending calls, outputs of unknown status and confirmed
@@ -96,6 +114,12 @@ are described on their GitHub Release pages.
 
 ### Upgrading
 
+- **Upgrade before writing scoped ends** (#186). Upgrade readers,
+  validators and the data repository's CI pin before publishing a v3
+  `run_ended` with `tool_gaps`. Run `art sync rebuild` for layout 49.
+  Update Rust literals for `RunEnded`, transcript `Pending` and reports.
+  See [compatibility](docs/compatibility.md#metric-coverage-and-end-declarations)
+  for the new fields.
 - **Direct Codex Desktop tools** (#185). Upgrade readers, validators and
   the data repository pin before publishing `pending` or `:tool:` revisions.
   After a rebuild, task outcome counts include older recorded Desktop
@@ -144,7 +168,7 @@ are described on their GitHub Release pages.
   projection with `art sync rebuild`. Existing Run files and links stay as
   written. Older Runs have no declared root runtime. Historical default
   statuses do not count as confirmation in the new outcome report.
-  Refresh the projection to layout 48. For member changes and work results,
+  Refresh the projection to layout 49. For member changes and work results,
   review the files and dependencies with `publish --dry-run` and confirm
   with `--expect-scope`. Keep the original cohort and acceptance snapshot.
   Compare the new member totals separately from historical Run labels.

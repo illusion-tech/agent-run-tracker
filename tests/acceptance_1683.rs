@@ -116,6 +116,7 @@ fn make_run_ended(run_id: &str, completeness: Completeness) -> EventEnvelope {
             ended_at_ms: 9_000,
             run_wall_time_ms: 8_000,
             known_wait_time_ms: None,
+            tool_gaps: Vec::new(),
             removed: Default::default(),
             provenance: Provenance {
                 source: "art_cli".to_string(),

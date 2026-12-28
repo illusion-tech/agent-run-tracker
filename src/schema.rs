@@ -727,6 +727,10 @@ pub enum EventPayload {
         run_wall_time_ms: u64,
         #[serde(default)]
         known_wait_time_ms: Option<u64>,
+        /// Unresolved attempts observed before this end, in anchor order.
+        /// Absent on historical or unscoped declarations.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tool_gaps: Vec<crate::outcomes::ToolGap>,
         provenance: Provenance,
         /// Fields that preview builds wrote and `run_ended` no longer has.
         #[serde(flatten)]

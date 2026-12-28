@@ -242,6 +242,14 @@ incomplete evidence. Use `run end --status succeeded --completeness partial
 --gap-reason unresolved_tool_results` in that case. Declare any missing
 model responses separately. Use the actual work status.
 
+With a scoped writer, `run_ended.tool_gaps` names each unresolved attempt
+by its opaque anchor and preserves whether it was pending, unknown or in
+conflict. Check `runs[].end_declaration` and `metric_coverage.tool_results`
+after a late import. Only the matched attempt can resolve. A tool result
+cannot supply a missing compaction response, request latency or provider
+model. A historical end without a list keeps its declaration. Upgrade
+readers and validators before publishing [scoped ends](../compatibility.md#metric-coverage-and-end-declarations).
+
 Reimport the original initiation range with the same `--run` and month,
 even after the Run ended. A result outside the range can improve the original
 call. Importing only the result range cannot claim it. A statusless output

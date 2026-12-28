@@ -96,6 +96,7 @@ pub struct RunUsageDetail {
 /// The original Run fields plus the available measurements for that Run.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RunDetail {
+    pub metric_coverage: super::metrics::Coverage,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub t3_turns: Vec<super::t3::Turn>,
     pub outcomes: super::outcomes::Report,
@@ -163,7 +164,7 @@ struct Accumulator {
 }
 
 impl Accumulator {
-    fn push(&mut self, record: measurements::Measurement) {
+    fn push(&mut self, record: &measurements::Measurement) {
         let Some(bounds) = record.row.usage else {
             return;
         };
@@ -173,7 +174,7 @@ impl Accumulator {
             self.shares.push(share);
         }
         self.missing_baseline |= record.missing_baseline;
-        let key = ModelKey::from_record(&record);
+        let key = ModelKey::from_record(record);
         self.models
             .entry(key)
             .and_modify(|(count, total, cost, shares)| {
@@ -188,8 +189,8 @@ impl Accumulator {
                 (
                     1,
                     bounds,
-                    record.row.cost,
-                    record.row.cost_share.into_iter().collect(),
+                    record.row.cost.clone(),
+                    record.row.cost_share.clone().into_iter().collect(),
                 )
             });
     }
@@ -262,6 +263,7 @@ pub(super) struct RunInfo {
     pub harness_id: String,
     pub started_at_ms: Option<i64>,
     pub ended_at_ms: Option<i64>,
+    pub known_wait_time_ms: Option<u64>,
     pub missing_usage: bool,
     /// The v1 link digest predates the CLI compaction coverage check.
     pub binding_missing_usage: bool,
@@ -311,30 +313,28 @@ impl TelemetryDb {
             .map(|info| {
                 let mut direct = Accumulator::default();
                 let mut tree = Accumulator::default();
-                let mut members = crate::request_coverage::RequestCoverage::default();
                 let mut model_evidence = super::evidence::ModelEvidence::default();
-                let mut outcomes = super::outcomes::Accumulator::default();
-                outcomes.load(self, &info.row.run_id)?;
                 let mut timeline = if info.harness_id == crate::identity::T3_DESKTOP {
                     super::t3::Timeline::read(self, &info.row.run_id)?
                 } else {
                     super::t3::Timeline::default()
                 };
-                for record in self.measurements(&info.row.run_id)? {
-                    outcomes.observe(&info.row.run_id, &record);
-                    timeline.observe(&record);
-                    model_evidence.observe(&record);
-                    record.observe_request(&mut members);
+                let projection = self.task_coverage(std::slice::from_ref(&info), |_, record| {
+                    timeline.observe(record);
+                    model_evidence.observe(record);
                     if record.row.scope.is_tree() {
                         tree.push(record);
                     } else {
                         direct.push(record);
                     }
-                }
-                let request_coverage = members.for_runs([&info.proof]);
+                    Ok(())
+                })?;
+                let metric_coverage = projection.metrics();
+                let request_coverage = projection.requests;
                 Ok(RunDetail {
                     t3_turns: timeline.finish(),
-                    outcomes: outcomes.finish(
+                    metric_coverage,
+                    outcomes: projection.outcomes.finish(
                         request_coverage.request_count_known,
                         super::links::Redo::default(),
                     ),
@@ -379,7 +379,8 @@ impl TelemetryDb {
                         r.run_wall_time_ms,
                         (SELECT COUNT(1) FROM commit_links c WHERE c.run_id = r.run_id) AS commits,
                         r.harness_id, r.started_at_ms, r.ended_at_ms, r.gap_reason, r.parent_run_id,
-                        r.root_runtime_id, r.root_runtime_version
+                        r.root_runtime_id, r.root_runtime_version, r.completeness, r.end_tool_gaps,
+                        r.known_wait_time_ms
                  FROM run_coverage r
                  WHERE (?1 IS NULL OR EXISTS (
                            SELECT 1 FROM run_tasks t WHERE t.run_id = r.run_id AND t.task_id = ?1))
@@ -403,6 +404,27 @@ impl TelemetryDb {
                     let task_ids = split_task_ids(row.get(1)?);
                     let gap_reason: Option<String> = row.get(5)?;
                     let declared: Option<String> = row.get(11)?;
+                    let end_declaration = if let Some(ended_at_ms) = row.get(10)? {
+                        let gaps: Option<String> = row.get(16)?;
+                        Some(super::EndDeclaration {
+                            ended_at_ms,
+                            completeness: row.get(15)?,
+                            gap_reason: declared.clone(),
+                            tool_gaps: gaps
+                                .map(|s| serde_json::from_str(&s))
+                                .transpose()
+                                .map_err(|e| {
+                                    rusqlite::Error::FromSqlConversionFailure(
+                                        16,
+                                        rusqlite::types::Type::Text,
+                                        Box::new(e),
+                                    )
+                                })?
+                                .unwrap_or_default(),
+                        })
+                    } else {
+                        None
+                    };
                     let binding_missing_usage = measurements::binding_missing_usage(
                         declared.as_deref(),
                         gap_reason.as_deref(),
@@ -413,6 +435,7 @@ impl TelemetryDb {
                         harness_id: row.get(8)?,
                         started_at_ms: row.get(9)?,
                         ended_at_ms: row.get(10)?,
+                        known_wait_time_ms: row.get::<_, Option<i64>>(17)?.map(|v| v as u64),
                         binding_missing_usage,
                         missing_usage: measurements::report_missing_usage(
                             &row.get::<_, String>(8)?,
@@ -420,6 +443,7 @@ impl TelemetryDb {
                             gap_reason.as_deref(),
                         ),
                         row: RunListRow {
+                            end_declaration,
                             run_id: row.get(0)?,
                             declared_root_runtime: match row.get(13)? {
                                 Some(runtime_id) => Some(crate::schema::RootRuntime {
@@ -456,7 +480,7 @@ impl TelemetryDb {
                     info.proof.manifests.clear();
                 }
             }
-            self.resumed_gap_reason(&info.row.run_id, &mut info.row.gap_reason)?;
+            self.current_gap_reason(&info.row.run_id, &mut info.row.gap_reason)?;
         }
         Ok(runs)
     }

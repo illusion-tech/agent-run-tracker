@@ -124,9 +124,12 @@ To [end the Run](../ingestion.md#finish-once), use the last counts:
   close it with `art run finalize` after the session. Import every subagent file
   and the compaction log before you defer, because `finalize` reads again only
   the ranges that were imported.
-- Anything else is pending, for example because the session moved on to the next
-  task before a reply was written: end with `missing_response_records` and
-  collect the range later.
+- All ranges are confirmed and only `pending_tools` is positive. If
+  `run end --help` supports `pending_tool_result`, use that code with
+  `--completeness partial`. This preserves known model usage.
+- Other requests are pending or the range is unconfirmed. Use
+  `missing_response_records` and collect the range later. If both kinds
+  of evidence are missing, name both codes.
 
 ## Reach exact totals
 

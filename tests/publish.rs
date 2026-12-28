@@ -44,6 +44,7 @@ fn ended(run: &str) -> EventEnvelope {
             ended_at_ms: 9,
             run_wall_time_ms: 8,
             known_wait_time_ms: None,
+            tool_gaps: Vec::new(),
             removed: Default::default(),
             provenance: Provenance {
                 source: "art_cli".to_owned(),

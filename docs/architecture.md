@@ -308,6 +308,33 @@ Reports state both values: `estimated_cost_usd` with
 only when upstream states zero or, for a cost, when the pricelist prices the
 usage at exactly zero.
 
+#### Per-metric coverage
+
+Select the Runs and active evidence once. Fold each measurement into its own
+sample. Resolve request membership against the independent inventory and
+compute token, API-duration and cost values with the existing coverage
+forest. Joint increments of tied counters are proved again for each whole
+comparison selection. A group cannot borrow an increment from another
+group. A tree reading can cover a child with no reading of its own. Never
+add a parent's tree amount to that child's direct amount. Counts of covered
+records describe the evidence and cannot be added to recover a token total.
+
+For each metric keep an exact value where proven, otherwise a proven lower
+bound if available. Use unknown for an applicable metric with missing
+evidence and not applicable when there is no such population. A measured
+zero can be exact or a bound. A reason counts affected objects, so two
+missing requests in one inventory count twice. Two observations of one
+attempt contribute one current state. An unenumerated gap counts once per
+Run. A single object can affect multiple metrics. Display codes on a Run
+are distinct, in first occurrence order.
+
+Request latency uses the native value or a verified planner interval for the
+same request. Count each request once. Sum known durations separately from
+Run API time, declared wall time and reported waiting time. These sums
+cannot establish cross-Run clock comparability. Tool timing uses only valid
+intervals and is independent of result confirmation. See the
+[report contract](cli-design.md#effective-coverage).
+
 #### Coverage Precision Checks
 
 [Source tests](../tests/coverage_precision.rs) and [API duration
@@ -650,7 +677,7 @@ Reports estimate the cost of requests that state none from the public
 The computation runs when a report is queried and changes no stored data:
 
 - Published Run files are never rewritten.
-- The projection (`CACHE_SCHEMA_VERSION = 48`) stores only the facts of the
+- The projection (`CACHE_SCHEMA_VERSION = 49`) stores only the facts of the
   records, such as `cost_basis`, `started_at_ms`, `ended_at_ms` and
   `recorded_at_ms`.
 - Version 1 link bindings (`TelemetryDb::binding_measurements`) never read the
@@ -1393,6 +1420,25 @@ lock. Require an explicit partial end with `unresolved_tool_results`
 for pending, unknown or conflicting attempts. Preserve the original end
 when late evidence changes the current report. A tool-only gap cannot
 withdraw independent usage evidence.
+
+For a scoped partial end, store the unresolved attempts in the optional
+`run_ended.tool_gaps` array. Each item holds the opaque `attempt` anchor
+and the state `pending`, `unknown` or `conflict`. Sort by anchor and reject
+duplicates. A direct anchor binds the original Desktop ordinal entity.
+A guarded anchor identifies the original attempt in the same Run. Never
+store the native call ID, arguments, output or path. An empty array is
+omitted and conveys no authority to release a declaration.
+
+Validate the snapshot against the exact file prefix at the end. Native
+timestamps can repeat, so timestamps alone cannot identify later receipts.
+The unordered incremental API requires the named initiations and evidence
+for each stated gap in the batch or the previous projection. Reject a
+contradiction in the same transaction. Recompute current reasons from
+the merged attempts on every update. Remove the scoped declaration only
+after all its members resolve. A later conflict restores that gap. Retain
+the original end time, completeness, reasons and counts separately.
+An independent request gap, an unscoped declaration and new outstanding
+attempts remain visible.
 
 Resolve distinct confirmed states before computing rates. Identical
 evidence is idempotent. A terminal supersedes pending and unknown

@@ -607,6 +607,7 @@ fn counter_stream_baselines_persist_across_sqlite_reopen() {
             ended_at_ms: 4_000,
             run_wall_time_ms: 3_000,
             known_wait_time_ms: None,
+            tool_gaps: Vec::new(),
             removed: Default::default(),
             provenance: Provenance {
                 source: "art_cli".to_string(),

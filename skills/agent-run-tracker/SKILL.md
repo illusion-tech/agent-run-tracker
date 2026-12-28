@@ -332,8 +332,9 @@ start, stop and reconcile the returned record before you retry.
   trailer only where project policy permits it.
 - **Usage and end.** [Inspect, import and end the Run](references/ingestion.md),
   including failed or cancelled attempts. Never end a Run without its matching
-  active pointer. Keep unknown metrics `null`: a successful task can have
-  partial telemetry.
+  active pointer. Inspect [per-metric coverage](references/reconciliation.md#read-full-results)
+  when available. Keep a measured zero distinct from a missing value.
+  Declare pending tools separately from missing model responses.
 - **Checks and publication.** [Validate, sync and report](references/reconciliation.md)
   for PRs, tasks without PRs, cache rebuilds, errors and recovery.
   [Publish authorized records](references/reconciliation.md#publish-authorized-records)

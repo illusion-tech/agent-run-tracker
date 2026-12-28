@@ -160,8 +160,24 @@ fn same_population_all_four_formats_and_failure_monotonicity() {
         assert_eq!(row["pr_rework"]["observed_rounds"], rounds);
     }
     let a = &r["all"];
+    let mut included = a["included"].clone();
+    let metrics = included
+        .as_object_mut()
+        .unwrap()
+        .remove("metric_coverage")
+        .unwrap();
+    let sample = included
+        .as_object_mut()
+        .unwrap()
+        .remove("model_quality")
+        .unwrap();
     assert_eq!(
-        a["included"],
+        metrics["total_tokens"],
+        json!({"state":"exact","value":54900,"eligible":22,"measured":22,"reasons":{}})
+    );
+    assert_eq!(sample["observed_requests"], 0, "summaries are not requests");
+    assert_eq!(
+        included,
         json!({"runs":22,"tokens":54900,"observed_tokens":null,"request_coverage":observed_only(0)})
     );
     assert_eq!(a["failed_or_cancelled"]["tokens"], 18300);
@@ -244,6 +260,10 @@ fn across_groups_and_outside_the_queue_have_different_totals() {
     emit(&d, 401, &[101, 201], 900, "succeeded");
     let r = read(&d, &c);
     assert_eq!(r["cross_group"]["tokens"], 900);
+    assert_eq!(
+        r["cross_group"]["metric_coverage"]["total_tokens"]["value"],
+        900
+    );
     assert_eq!(r["all"]["included"]["tokens"], 55800);
     for (i, n) in [(0, 18000), (1, 21600)] {
         let a = &r["groups"][i];
@@ -252,6 +272,10 @@ fn across_groups_and_outside_the_queue_have_different_totals() {
             json!({"numerator":n,"denominator":3,"lower_bound":true})
         );
         assert_eq!(a["warnings"], json!(["cross_group_unallocated"]));
+        let amount = &a["included"]["metric_coverage"]["total_tokens"];
+        assert_eq!(amount["state"], "lower_bound");
+        assert_eq!(amount["value"], n);
+        assert_eq!(amount["reasons"]["incomplete_selection"], 1);
     }
     assert_eq!(r["groups"][2]["included"]["tokens"], 15300);
     emit(&d, 402, &[101, 999], 1200, "succeeded");
@@ -263,6 +287,10 @@ fn across_groups_and_outside_the_queue_have_different_totals() {
     c["groups"][2]["acceptance_rule"] = json!("v2");
     let r = read(&d, &c);
     assert!(r["all"]["included"]["observed_tokens"].is_null());
+    let total = &r["all"]["included"]["metric_coverage"]["total_tokens"];
+    assert_eq!(total["state"], "unknown");
+    assert!(total.get("value").is_none());
+    assert_eq!(total["reasons"]["token_basis_mismatch"], 1);
     assert!(r["all"]["p50_ms"].is_null());
     assert_eq!(r["groups"][2]["included"]["tokens"], 15300);
     for opt in ["--pretty", "--compact"] {
@@ -320,6 +348,54 @@ fn missing_members_open_members_and_mixed_clocks_do_not_meet_the_same_gates() {
     assert_eq!(row["delivery_ms"], json!([]));
     assert!(row["p50_ms"].is_null());
     assert!(row["no_commit_reviews"]["tokens"].is_null());
+}
+
+#[test]
+fn tied_counters_use_the_same_joint_evidence_in_the_full_selection() {
+    let d = fixture();
+    let c = cohort(&["A"], vec![member(42, "A", 240)]);
+    let at = (BASE + 323_000) as i64;
+    for id in [IMPL, REVIEW] {
+        let mut events: Vec<Value> = sample(IMPL)
+            .replace(IMPL, id)
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .filter(|v: &Value| {
+                matches!(v["event_type"].as_str(), Some("run_started" | "run_ended"))
+            })
+            .collect();
+        events.insert(1, json!(linked(id, TASK)));
+        if id == IMPL {
+            events.insert(2, json!(thread_reading(id, "tied", "zero", at - 1, 0, 0)));
+        }
+        events.insert(2, json!(thread_reading(id, "tied", id, at, 11, 3)));
+        put(
+            &d,
+            id,
+            &events
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+    }
+    let report = |args: &[&str]| -> Value { serde_json::from_str(&output(&d, args)).unwrap() };
+    let task = report(&["--json", "report", "task", TASK]);
+    let breakdown = report(&["--json", "report", "breakdown", TASK, "--by", "all"]);
+    let doctor = report(&["--json", "report", "doctor"]);
+    let comparison = read(&d, &c);
+    let totals = &task["metric_coverage"]["total_tokens"];
+    assert_eq!(totals["value"], 14, "{totals}");
+    for view in [
+        &breakdown,
+        &doctor,
+        &comparison["all"]["included"],
+        &comparison["groups"][0]["included"],
+    ] {
+        assert_eq!(&view["metric_coverage"]["total_tokens"], totals);
+    }
+    assert_eq!(comparison["all"]["included"]["observed_tokens"], 14);
+    fs::remove_dir_all(d).unwrap();
 }
 
 #[test]
@@ -546,7 +622,12 @@ fn tree_totals_distinguish_empty_children_from_missing_usage() {
     let r = read(&d, &c);
     let b = super::breakdown::read(&d, TASK, &[]);
     assert_eq!(b["tokens"], 1500);
+    assert_eq!(b["metric_coverage"]["total_tokens"]["state"], "exact");
     for row in [&r["all"], &r["groups"][0]] {
+        assert_eq!(
+            row["included"]["metric_coverage"]["total_tokens"],
+            b["metric_coverage"]["total_tokens"]
+        );
         assert_eq!(row["included"]["tokens"], b["tokens"]);
         assert_eq!(row["per_accepted"]["lower_bound"], false);
         assert_eq!(row["warnings"], json!([]));
@@ -567,6 +648,14 @@ fn tree_totals_distinguish_empty_children_from_missing_usage() {
         for row in [&r["all"], &r["groups"][0]] {
             assert!(row["included"]["tokens"].is_null());
             assert_eq!(row["included"]["observed_tokens"], 1500);
+            assert_eq!(
+                row["included"]["metric_coverage"]["total_tokens"]["state"],
+                "lower_bound"
+            );
+            assert_eq!(
+                row["included"]["metric_coverage"]["total_tokens"]["value"],
+                1500
+            );
             assert_eq!(row["per_accepted"]["lower_bound"], true);
             assert_eq!(
                 row["warnings"]
@@ -593,6 +682,12 @@ fn a_tree_snapshot_can_cover_a_child_and_proves_no_unassigned_remainder() {
     let b = super::breakdown::read(&d, TASK, &["--by", "role"]);
     assert!(b["tokens"].is_null());
     assert_eq!(b["observed_tokens"], 1500);
+    assert_eq!(b["metric_coverage"]["total_tokens"]["state"], "lower_bound");
+    assert_eq!(b["metric_coverage"]["total_tokens"]["value"], 1500);
+    assert_eq!(
+        b["metric_coverage"]["total_tokens"]["reasons"]["partial_subtree_coverage"],
+        1
+    );
     let role = &b["by"]["role"];
     assert_eq!(role["reason"], "tree_overlap");
     assert_eq!(role["observed_attributed_tokens"], 7);

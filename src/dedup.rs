@@ -6,6 +6,13 @@
 ///
 /// 无效或零长区间（`end <= start`）按 0 计。
 pub fn tool_time_stats(intervals: &[(i64, i64)]) -> (u64, u64) {
+    let (cumulative, active) = tool_time_sums(intervals);
+    (u64::try_from(cumulative).unwrap_or(u64::MAX), active as u64)
+}
+
+/// Keep wide intermediates so reports can distinguish overflow from a
+/// measured u64::MAX. The union is bounded by the span of the i64 clock.
+pub(crate) fn tool_time_sums(intervals: &[(i64, i64)]) -> (u128, u128) {
     let mut valid: Vec<(i64, i64)> = intervals
         .iter()
         .copied()
@@ -15,24 +22,24 @@ pub fn tool_time_stats(intervals: &[(i64, i64)]) -> (u64, u64) {
         return (0, 0);
     }
 
-    let cumulative: u64 = valid
+    let cumulative: u128 = valid
         .iter()
-        .map(|&(start, end)| u64::try_from(end - start).unwrap_or(0))
+        .map(|&(start, end)| u128::from(end.abs_diff(start)))
         .sum();
 
     valid.sort_unstable_by_key(|&(start, end)| (start, end));
-    let mut active: u64 = 0;
+    let mut active: u128 = 0;
     let (mut cur_start, mut cur_end) = valid[0];
     for &(start, end) in &valid[1..] {
         if start <= cur_end {
             cur_end = cur_end.max(end);
         } else {
-            active += u64::try_from(cur_end - cur_start).unwrap_or(0);
+            active += u128::from(cur_end.abs_diff(cur_start));
             cur_start = start;
             cur_end = end;
         }
     }
-    active += u64::try_from(cur_end - cur_start).unwrap_or(0);
+    active += u128::from(cur_end.abs_diff(cur_start));
 
     (cumulative, active)
 }

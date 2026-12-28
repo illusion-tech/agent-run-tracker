@@ -77,6 +77,7 @@ const RECORD_RULES: &[RecordRule] = &[
     cost_estimate,
     cost_basis_pairing,
     attempt_count,
+    tool_gap_shape,
     desktop_usage_shape,
     transcript_coverage_shape,
     execution_evidence_shape,
@@ -121,6 +122,29 @@ pub fn harness_violation(harness_id: &str) -> Option<Violation> {
         message.push_str(&unregistered.candidates.join("、"));
     }
     Some(Violation::new("unregistered_harness", message))
+}
+
+fn tool_gap_shape(event: &EventEnvelope, _: Option<&RecordKey>, out: &mut Vec<Violation>) {
+    if let EventPayload::RunEnded {
+        tool_gaps,
+        provenance,
+        ..
+    } = &event.payload
+        && !tool_gaps.is_empty()
+        && (provenance.completeness != crate::schema::Completeness::Partial
+            || !crate::pending_state::names(
+                provenance.gap_reason.as_deref(),
+                crate::pending_state::UNRESOLVED_TOOL_RESULTS,
+            )
+            || !tool_gaps
+                .windows(2)
+                .all(|pair| pair[0].attempt < pair[1].attempt))
+    {
+        out.push(Violation::new(
+            "invalid_tool_gap_snapshot",
+            "工具缺口必须按尝试标识唯一排序并与收尾声明一致",
+        ));
+    }
 }
 
 fn execution_evidence_shape(
@@ -1234,7 +1258,21 @@ impl RunChecker {
             }
             EventPayload::DesktopUsage { .. } => self.desktop_revisions.push(event.clone()),
             EventPayload::SourceAnchorEvidence { .. } => self.evidence.push((line, event.clone())),
-            EventPayload::RunEnded { .. } => {
+            EventPayload::RunEnded { tool_gaps, .. } => {
+                if !tool_gaps.is_empty() {
+                    let mut before = crate::outcomes::ToolProgress::default();
+                    for seen in self.identities.values() {
+                        before.observe(seen);
+                    }
+                    if *tool_gaps != before.gaps()
+                        || !tool_gaps.iter().all(|gap| before.witnessed(gap))
+                    {
+                        found.push(Violation::new(
+                            "invalid_tool_gap_snapshot",
+                            "收尾的工具缺口与此前同一 Run 的尝试不符",
+                        ));
+                    }
+                }
                 self.ended.get_or_insert(line);
             }
             // Work items are linked before the end, so an ended Run never

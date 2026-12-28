@@ -1,4 +1,13 @@
 unknown = unknown
+label-metrics = Metrics
+label-original-end = Original end
+label-model-sample = Model sample
+metric-exact = exact
+metric-lower-bound = lower bound
+metric-na = not applicable
+metric-summary = Requests { $requests }  ·  Tokens { $tokens }  ·  Cost { $cost }  ·  Observed coverage for tool results { $tools }, latency { $latency }, model { $model }
+original-end = { $at } ms  ·  { $completeness }  ·  { $reasons }  ·  { $attempts }
+model-sample = { $id }  ·  Verified outcomes with a model { $used }/{ $total }  ·  Unattributed { $missing }  ·  Exclusions { $reasons }
 label-coverage = Coverage
 label-pr-rework = PR rework
 label-unregistered-models = Unregistered models

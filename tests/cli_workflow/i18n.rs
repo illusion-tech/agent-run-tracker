@@ -28,6 +28,23 @@ fn success(lang: &str, args: &[&str]) -> String {
 }
 #[test]
 fn help_is_local_before_config_or_execution() {
+    for lang in ["en", "zh-CN"] {
+        let end = success(lang, &["run", "end", "--help"]);
+        for gap in [
+            "pending_tool_result",
+            "unresolved_tool_results",
+            "missing_response_records",
+        ] {
+            assert!(end.contains(gap), "{end}");
+        }
+        let finalize = success(lang, &["run", "finalize", "--help"]);
+        assert!(
+            finalize.contains("missing_tool_result")
+                && finalize.contains("missing_response_records"),
+            "{finalize}"
+        );
+        assert!(success(lang, &["report", "task", "--help"]).contains("metric_coverage"));
+    }
     let mirror = success("zh-CN", &["help", "help"]);
     assert!(
         mirror.contains("用法:") && mirror.contains("命令:") && !mirror.contains("help-"),
@@ -60,6 +77,14 @@ fn localized_summary_retains_unknown_versus_observed_and_columns() {
     let args = ["report", "task", TASK];
     let zh = success("zh-CN", &args);
     let en = success("en", &args);
+    assert!(
+        zh.contains("指标完整度") && zh.contains("工具结果") && zh.contains("模型归属"),
+        "{zh}"
+    );
+    assert!(
+        en.contains("Metrics") && en.contains("Observed coverage for tool results"),
+        "{en}"
+    );
     for (out, values) in [
         (
             zh,

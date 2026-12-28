@@ -58,7 +58,9 @@ that gap use `--completeness partial --gap-reason unresolved_tool_results`.
 Keep missing model responses separate. When the file grows, preview and
 reimport the original interval into its original `--run`, even after handoff.
 A result beyond the upper bound can resolve that call. Check
-`report task` and `outcomes.tools.results` after import. Add `--finalize`
+`report task` and `outcomes.tools.results` after import. Where available,
+compare `runs[].end_declaration` with the current `metric_coverage.tool_results`.
+Keep any independent compaction or missing-response gap. Add `--finalize`
 only when the log has stopped growing. Unanswered calls then become unknown.
 
 Keep each native position with one owner. Do not reimport a tool already

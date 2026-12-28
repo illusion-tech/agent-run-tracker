@@ -427,7 +427,8 @@ struct Read {
     events: Vec<EventEnvelope>,
     starts: HashMap<String, i64>,
     row: Value,
-    clean: bool,
+    missing_requests: bool,
+    missing_tools: bool,
 }
 
 /// Read and parse one recorded range from its bound file, writing nothing.
@@ -474,7 +475,8 @@ fn read_range(run_id: &str, import: &DeferredImport, held: &Held) -> Result<Read
         coverage.extend(parse(*bound)?.coverage);
     }
     let pending = parsed.pending;
-    let clean = pending.pending_requests + pending.pending_tools + pending.forced == 0;
+    let missing_requests = pending.pending_requests > 0 || pending.forced > pending.forced_tools;
+    let missing_tools = pending.pending_tools > 0 || pending.forced_tools > 0;
     let row = json!({
         "events": parsed.events.len(),
         "pending_requests": pending.pending_requests,
@@ -488,7 +490,8 @@ fn read_range(run_id: &str, import: &DeferredImport, held: &Held) -> Result<Read
         starts: parsed.starts,
         bytes,
         row,
-        clean,
+        missing_requests,
+        missing_tools,
     })
 }
 
@@ -592,7 +595,7 @@ pub(super) fn finalize(
         });
         match read_range(run_id, import, &held) {
             Ok(read) => {
-                if !read.clean {
+                if read.missing_requests || read.missing_tools {
                     open += 1;
                 }
                 if let (Some(row), Some(found)) = (row.as_object_mut(), read.row.as_object()) {
@@ -634,13 +637,23 @@ pub(super) fn finalize(
             None => (Completeness::Complete, None),
         }
     } else if allow_partial {
-        let missing = pending_state::MISSING_RESPONSE_RECORDS;
-        let reason = match declared_reason {
-            Some(reason) if pending_state::names(Some(reason), missing) => reason.to_owned(),
-            Some(reason) => format!("{reason},{missing}"),
-            None => missing.to_owned(),
-        };
-        (Completeness::Partial, Some(reason))
+        let unread = reads.len() != record.imports.len();
+        let mut reasons = declared_reason.into_iter().collect::<Vec<_>>();
+        for (present, code) in [
+            (
+                unread || reads.iter().any(|(_, read)| read.missing_requests),
+                pending_state::MISSING_RESPONSE_RECORDS,
+            ),
+            (
+                reads.iter().any(|(_, read)| read.missing_tools),
+                "missing_tool_result",
+            ),
+        ] {
+            if present && !pending_state::names(declared_reason, code) {
+                reasons.push(code);
+            }
+        }
+        (Completeness::Partial, Some(reasons.join(",")))
     } else {
         return Err(refuse(
             format!(
@@ -828,7 +841,8 @@ mod tests {
             events: Vec::new(),
             starts: HashMap::new(),
             row: Value::Null,
-            clean: true,
+            missing_requests: false,
+            missing_tools: false,
         }
     }
 

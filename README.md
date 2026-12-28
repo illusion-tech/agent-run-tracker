@@ -214,13 +214,14 @@ Common cases:
   separate files. [Import each one][claude].
 - **One session did several tasks.** [Limit the time range][claude] of the
   import to leave out the other work.
-- **The report says `partial`.** ART cannot yet prove that the log holds every
-  request, so the usage is a lower bound. `art report doctor` lists the reasons.
-- **Requests or tools are still pending.** This can happen even with
-  `--finalize`, for example when a call that compacted the context left no
-  completion record. Once the log has the missing records, import it again with
-  the same options. If they never arrive, end the Run with
-  `art run end --status succeeded --completeness partial --gap-reason missing_response_records`.
+- **The report says `partial`.** Check `art report doctor` and
+  [`metric_coverage`](docs/cli-design.md#effective-coverage) in task JSON.
+  A missing tool result can leave the measured token total exact.
+- **Requests or tools are still pending.** Import the same ranges again once
+  the log has the missing records. If you must close a Claude Code transcript
+  Run, choose the actual work status and `--completeness partial`. Use
+  `--gap-reason pending_tool_result` for confirmed ranges with only pending
+  tools. Missing requests require `--gap-reason missing_response_records`.
 - **You imported no log, or the log holds no usage.** If nothing is pending, end
   the Run with `--completeness partial --gap-reason missing_usage` instead of the
   default `complete`. For other cases, see [how to end a Run][finish].

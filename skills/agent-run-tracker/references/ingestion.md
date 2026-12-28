@@ -516,14 +516,18 @@ Set `$status` to the actual outcome: `succeeded`, `failed`, `cancelled`,
 | Coverage is confirmed | `--completeness complete` |
 | Only the request that ran a regular import, or the open turn of a cloud session, is still pending | `--completeness partial --gap-reason uncollected_tail` |
 | A direct Codex Desktop or guarded tool attempt is pending, unknown or disputed | `--completeness partial --gap-reason unresolved_tool_results` |
-| A regular import still reports missing model responses or pending units of another adapter | `--completeness partial --gap-reason missing_response_records` |
+| The confirmed import ranges have only unpublished tools pending | `--completeness partial --gap-reason pending_tool_result` |
+| An import still lacks model responses, or a range is stale or unconfirmed | `--completeness partial --gap-reason missing_response_records` |
 | No reader supports the export | `--completeness partial --gap-reason unsupported_harness_adapter` |
 | Another known gap | `--completeness partial` with a specific code, such as `missing_usage` or `uncertain_run_boundary` |
 | Coverage cannot be assessed | `--completeness unknown` with a reason |
 
-If both gaps exist, include both codes in one comma-separated
-`--gap-reason`. Import late results against the original attempt in its
-owning Run. Preserve the first end declaration.
+Combine simultaneous gaps in one comma-separated `--gap-reason`.
+Check `run end --help` on the installed release. Upgrade report readers,
+validators and the data repository's pin before sharing a scoped
+`run_ended.tool_gaps`. Reimport late results against the original attempt
+in its owning Run. Preserve the first end declaration. A tool status
+alone cannot prove or disprove model usage.
 
 Always pass `--completeness`. The default is `complete`, even when no usage was
 imported. Leave unknown counts and costs `null`. For an unsupported export, keep
@@ -569,7 +573,8 @@ when nothing stays pending or lacks a terminal record. It does not publish.
 
 - `finalize_unstable`: retry once the session has stopped writing.
 - `finalize_incomplete`: retry later, or add `--allow-partial` to end the Run as
-  `partial` with `missing_response_records`.
+  `partial`. Current writers add `missing_tool_result` for unresolved tools
+  and `missing_response_records` for missing requests or unread ranges.
 
 Do not import into a deferred Run or end it as complete with `art run end`; ART
 refuses both. `art run deferred` lists the Runs that still wait.

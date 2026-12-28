@@ -55,6 +55,12 @@ pub struct Group {
 
 #[derive(Debug, Serialize, Default)]
 pub struct Slice {
+    /// This selection's whole Run forest. Direct-only subsets have no
+    /// independent inventory and retain the existing direct amounts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metric_coverage: Option<super::metrics::Coverage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_quality: Option<super::metrics::Quality>,
     #[serde(skip_serializing_if = "super::evidence::ModelEvidence::is_empty")]
     pub model_evidence: super::evidence::ModelEvidence,
     pub request_coverage: crate::request_coverage::RequestCounts,
@@ -362,7 +368,8 @@ impl TelemetryDb {
             }
             let runs = self.run_rows(None, None, super::RunFilter::default())?;
             let population = Population::load(self, &runs, &tasks, &snapshot)?;
-            (cross_group, outside) = population.summarize(&mut all, &mut rows, mixed_basis);
+            (cross_group, outside) =
+                population.summarize(self, &mut all, &mut rows, mixed_basis)?;
         }
         if mixed_basis {
             all.warnings.insert("token_basis_mismatch");

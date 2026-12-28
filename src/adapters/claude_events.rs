@@ -1195,6 +1195,7 @@ pub fn parse(
                 pending_tools: window.tools.len(),
                 tail_only: true,
                 forced: 0,
+                forced_tools: 0,
             };
         }
     }

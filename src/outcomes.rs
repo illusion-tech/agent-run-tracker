@@ -5,7 +5,7 @@ use crate::identity::{Claim, DesktopRecord, PublicAnchor, RecordKey};
 use crate::observations;
 use crate::schema::{EventEnvelope, EventPayload, ExecutionFact, ToolStatus};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -61,7 +61,7 @@ impl Outcome {
     }
 }
 
-#[derive(Default)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub(crate) struct States(BTreeSet<State>);
 impl States {
     pub fn observe(&mut self, s: State) {
@@ -389,12 +389,81 @@ impl Fact {
     }
 }
 
-/// Check new completion declarations using the same results as reports.
-/// No dependence on an importer cache or on the order of receipt arrival.
-#[derive(Default)]
-pub struct ToolProgress(HashMap<PublicAnchor, States>);
+/// Opaque identity at the Run's append boundary. A later receipt can have
+/// the *same* native timestamp as the initiation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolGap {
+    pub attempt: PublicAnchor,
+    pub state: ToolGapState,
+}
+
+pub fn tool_gap_counts(gaps: &[ToolGap]) -> BTreeMap<&'static str, usize> {
+    let mut counts = BTreeMap::new();
+    for gap in gaps {
+        *counts.entry(gap.state.code()).or_default() += 1;
+    }
+    counts
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolGapState {
+    Pending,
+    Unknown,
+    Conflict,
+}
+
+impl ToolGapState {
+    pub(crate) fn from_outcome(outcome: Outcome) -> Option<Self> {
+        match outcome {
+            Outcome::Pending => Some(Self::Pending),
+            Outcome::Unknown => Some(Self::Unknown),
+            Outcome::Conflict => Some(Self::Conflict),
+            _ => None,
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Pending => "pending_tool_result",
+            Self::Unknown => "unknown_tool_status",
+            Self::Conflict => "conflicting_tool_results",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum Initiation {
+    Direct,
+    Hosted,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct AttemptProgress {
+    // A result may precede its initiation in an unordered projection batch.
+    // It cannot witness an end declaration on its own.
+    initiation: Option<Initiation>,
+    states: States,
+}
+
+/// The same reducer is used by the writer, file checker and projection.
+/// Direct and hosted identities are scoped by the enclosing Run.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct ToolProgress {
+    attempts: BTreeMap<PublicAnchor, AttemptProgress>,
+}
 
 impl ToolProgress {
+    pub(crate) fn relevant(event: &EventEnvelope) -> bool {
+        matches!(&event.payload, EventPayload::ToolCallCompleted {provenance, ..}
+            if provenance.source == crate::identity::CODEX_DESKTOP)
+            || matches!(
+                fact(event),
+                Some(Fact::ToolAttempt { .. } | Fact::ToolResult { .. })
+            )
+    }
+
     pub fn observe(&mut self, event: &EventEnvelope) {
         // Both formats can coexist. A direct tool and every supplement
         // share the ordinal entity, independently of producer or import order.
@@ -407,11 +476,14 @@ impl ToolProgress {
             && provenance.source == crate::identity::CODEX_DESKTOP
         {
             let key = PublicAnchor::derive("art-direct-desktop-attempt-v1", tool_call_id);
-            self.0.entry(key).or_default().observe((*status).into());
+            let item = self.attempts.entry(key).or_default();
+            item.initiation = Some(Initiation::Direct);
+            item.states.observe((*status).into());
         }
         match fact(event) {
             Some(Fact::ToolAttempt { attempt, .. }) => {
-                self.0.entry(attempt.clone()).or_default();
+                self.attempts.entry(attempt.clone()).or_default().initiation =
+                    Some(Initiation::Hosted);
             }
             Some(Fact::ToolResult {
                 attempt,
@@ -419,18 +491,68 @@ impl ToolProgress {
                 exit,
                 ..
             }) => {
-                self.0
+                self.attempts
                     .entry(attempt.clone())
                     .or_default()
+                    .states
                     .observe_tool(*state, *exit);
             }
             _ => {}
         }
     }
     pub fn unresolved(&self) -> bool {
-        self.0
+        self.attempts
             .values()
-            .any(|states| !states.resolve(Outcome::Pending).resolved_tool())
+            .any(|item| !item.states.resolve(Outcome::Pending).resolved_tool())
+    }
+
+    pub fn gaps(&self) -> Vec<ToolGap> {
+        self.attempts
+            .iter()
+            .filter_map(|(attempt, item)| {
+                let state = ToolGapState::from_outcome(item.states.resolve(Outcome::Pending))?;
+                Some(ToolGap {
+                    attempt: attempt.clone(),
+                    state,
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn settled(&self, gap: &ToolGap) -> bool {
+        self.attempts
+            .get(&gap.attempt)
+            .is_some_and(|item| item.states.resolve(Outcome::Pending).resolved_tool())
+    }
+
+    pub(crate) fn hosted_reasons(&self) -> BTreeSet<&'static str> {
+        self.attempts
+            .values()
+            .filter(|item| item.initiation == Some(Initiation::Hosted))
+            .filter_map(|item| {
+                ToolGapState::from_outcome(item.states.resolve(Outcome::Pending))
+                    .map(ToolGapState::code)
+            })
+            .collect()
+    }
+
+    /// Batch input is unordered. Require the named state itself to have
+    /// been witnessed, even when a terminal in the batch supersedes it.
+    pub(crate) fn witnessed(&self, gap: &ToolGap) -> bool {
+        let Some(AttemptProgress {
+            initiation: Some(source),
+            states,
+        }) = self.attempts.get(&gap.attempt)
+        else {
+            return false;
+        };
+        match gap.state {
+            ToolGapState::Pending => {
+                *source == Initiation::Hosted || states.0.contains(&State::Pending)
+            }
+            ToolGapState::Unknown => states.0.contains(&State::Unknown),
+            ToolGapState::Conflict => states.resolve(Outcome::Pending) == Outcome::Conflict,
+        }
     }
 }
 

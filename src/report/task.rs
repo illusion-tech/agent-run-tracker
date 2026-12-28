@@ -23,6 +23,7 @@ impl Text {
             Some(s.uncertain_coverage),
         );
         self.tokens(s);
+        self.metric_summary(&s.metric_coverage, None);
         self.member_work(&s.member_work);
         if s.shared_runs > 0 {
             let n = self.number(s.shared_runs);
@@ -678,8 +679,8 @@ impl Text {
         }
         self.models(&s.effort_distribution);
         self.hosted_evidence(&s.request_coverage, &s.model_evidence);
-        let cumulative = self.number(s.tool_cumulative_time_ms);
-        let active = self.number(s.tool_active_time_ms);
+        let cumulative = self.metric_duration(&s.metric_coverage.tool_cumulative_time_ms);
+        let active = self.metric_duration(&s.metric_coverage.tool_active_time_ms);
         if self.pretty {
             let calls = self.quantity(s.tool_logical_calls, "call");
             let attempts = self.quantity(s.tool_total_attempts, "attempt");

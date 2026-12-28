@@ -172,8 +172,8 @@ art init --data-repo /path/to/agent-runs --repo widget
 
 - **用了子代理或压缩过上下文**：这些日志在单独的文件里，需要[逐个导入][claude]。
 - **一个会话做了几件事**：导入时要[限定时间范围][claude]，以免把别的工作算进来。
-- **报告显示 `partial`**：ART 还不能证明日志包含了全部请求，此时的用量是下限。`art report doctor` 会列出原因。
-- **还有待处理的请求或工具**：用了 `--finalize` 也可能出现，例如压缩上下文的调用没有留下完成记录。日志补齐后按同样的选项重新导入；补不齐时，用 `art run end --status succeeded --completeness partial --gap-reason missing_response_records` 结束。
+- **报告显示 `partial` 时**，用 `art report doctor` 查看原因，并查看任务 JSON 中的 [`metric_coverage`](docs/cli-design.md#effective-coverage)。仅缺工具结果时，已核实的 Token 总量仍可为精确值。
+- **请求或工具尚未完成时**，等日志补齐后按相同区间重新导入。如需提前结束 Claude Code 转录记录的采集，选择实际工作状态和 `--completeness partial`。所有区间均已确认且仅工具待定时，用 `--gap-reason pending_tool_result`。缺模型响应时，用 `--gap-reason missing_response_records`。
 - **没有导入日志，或者日志里没有用量**：如果没有待处理项，用 `--completeness partial --gap-reason missing_usage` 结束，不要使用默认的 `complete`。其他情况见[结束 Run 的选项][finish]。
 - **Run 没有正常结束**：见[启动与恢复][recovery]。
 
