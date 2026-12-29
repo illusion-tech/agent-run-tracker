@@ -60,9 +60,11 @@ one line.
 ## Check or install the CLI
 
 Use the CLI and Skill from the same release or reviewed revision. T3 Code
-Desktop requires ART 0.12.0 or later. Check the advertised capabilities
-before collecting a task. With another version, check the command's
-`--help` for each option you need. Never start a Run to test an ID.
+Desktop requires ART 0.12.0 or later. Use 0.12.1 or later to collect
+a verified Codex turn after an earlier disconnect in the same session.
+Check the advertised capabilities before collecting a task. With another
+version, check the command's `--help` for each option you need. Never
+start a Run to test an ID.
 
 `art --version` appends where the build comes from: the commit and its UTC
 date, with `-dirty` for changed inputs, or `crates.io`, `registry`, `package`
@@ -97,7 +99,7 @@ release workflow built from the release commit. GitHub attests each archive
 and the executable in it, which proves where a binary came from.
 
 ```sh
-cargo binstall --strategies crate-meta-data agent-run-tracker@0.12.0
+cargo binstall --strategies crate-meta-data agent-run-tracker@0.12.1
 ```
 
 This installs only the attached executable. Releases attach one for Linux
@@ -122,7 +124,7 @@ cannot run, the match is not confirmed. A verified executable reports `source`
 From crates.io:
 
 ```sh
-cargo install agent-run-tracker --version 0.12.0 --locked
+cargo install agent-run-tracker --version 0.12.1 --locked
 art --version
 ```
 

@@ -5,14 +5,25 @@ the notes of that version's GitHub Release; the release workflow adds the
 installation steps and the commit it published from. Releases before 0.3.3
 are described on their GitHub Release pages.
 
-## Unreleased
+## 0.12.1
 
-- **Collect later Codex turns after a T3 disconnect** (#194). ART 0.12.0
-  could reject every later turn in the same session when an earlier
-  turn lacked an end event. Both T3 import paths can now select a later
-  turn once a separate, fully verified turn has closed in between.
-  Preview the original authorized log again. Existing Runs and gaps
-  stay unchanged until you import additional evidence.
+### Highlights
+
+- **Collect later Codex turns after a T3 disconnect** (#194). An older
+  turn with no end event could block collection for the rest of the
+  session. Both the single-turn and timeline imports can now select a
+  later turn when a separate, verified turn has closed in between.
+  ART counts only the selected turn's requests. The interrupted turn
+  stays unresolved.
+
+### Upgrading
+
+- If ART 0.12.0 reported `unverified_codex_turn`, preview the original
+  authorized log again. Check the selected range before importing with
+  the new selection. If the preceding turn is still open or the
+  interrupted turn resumes, keep the gap.
+- No data migration is needed. Upgrading or rebuilding reports leaves
+  existing records and end declarations unchanged.
 
 ## 0.12.0
 

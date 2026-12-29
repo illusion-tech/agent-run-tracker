@@ -17,21 +17,21 @@ ART 是一个命令行工具。它把编程助手的本地日志、Git 提交和
 
 ## 安装
 
-**下载可执行文件。** [v0.12.0 发布页][release]提供 Windows（`x86_64`）和 Linux（`x86_64`、`aarch64`，glibc 2.35 或更高版本）的程序，解压后放到 `PATH` 中的目录即可。发行说明介绍了如何验证下载的文件。
+**下载可执行文件。** [v0.12.1 发布页][release]提供 Windows（`x86_64`）和 Linux（`x86_64`、`aarch64`，glibc 2.35 或更高版本）的程序，解压后放到 `PATH` 中的目录即可。发行说明介绍了如何验证下载的文件。
 
 **用 cargo-binstall 安装同一份程序：**
 
 ```sh
-cargo binstall --strategies crate-meta-data agent-run-tracker@0.12.0
+cargo binstall --strategies crate-meta-data agent-run-tracker@0.12.1
 ```
 
 **从源码安装，适用于 macOS 和其他系统。** 需要 Rust 1.100.0 或更高版本，以及 C 编译器和链接器：
 
 ```sh
-cargo install agent-run-tracker --version 0.12.0 --locked
+cargo install agent-run-tracker --version 0.12.1 --locked
 ```
 
-运行 `art --version`，输出以 `art 0.12.0` 开头就说明安装好了。
+运行 `art --version`，输出以 `art 0.12.1` 开头就说明安装好了。
 
 ## 试用示例
 
@@ -44,7 +44,7 @@ git -C laneflow-agent-runs switch --detach 3ab8b05dc3e64a6ed220f5bfb900636e795d7
 art --lang zh-CN --repo agent-run-tracker --data-repo laneflow-agent-runs report task 'gh:illusion-tech/agent-run-tracker#135'
 ```
 
-用 `art 0.12.0` 和上面的数据提交可以重现以下数字。如果 Git 无法克隆 SHA-256 仓库，
+用 `art 0.12.1` 和上面的数据提交可以重现以下数字。如果 Git 无法克隆 SHA-256 仓库，
 可下载[同一份快照的 ZIP][snapshot]，将 `--data-repo` 指向解压出的目录。
 
 ### 读懂这份报告
@@ -80,7 +80,7 @@ Token 数        总量 未知
 记录            429 条单次请求  ·  0 份快照  ·  0 条整轮用量  ·  0 条运行级记录
 估算费用        合计 未知 USD  ·  已观测 35.4727098 USD
 费用口径        pricelist_recomputed  ·  2026-12-29
-价格表          anthropic/claude-opus-5-5 @ 2026-12-03（standard_5m_cache）  ·  核对 2026-12-29  ·  注册表 0.12.0
+价格表          anthropic/claude-opus-5-5 @ 2026-12-03（standard_5m_cache）  ·  核对 2026-12-29  ·  注册表 0.12.1
 定价缺口        incomplete_usage
 模型            anthropic/claude-opus-5-5[xhigh]  ·  411 条记录
 模型            anthropic/claude-opus-5-5[high]  ·  18 条记录
@@ -259,7 +259,7 @@ Antigravity 缺少工具 ID 时，可借助 [ACP 回执](docs/sources/antigravit
 [runs]: https://github.com/illusion-tech/laneflow-agent-runs
 [snapshot]: https://github.com/illusion-tech/laneflow-agent-runs/archive/3ab8b05dc3e64a6ed220f5bfb900636e795d752a8209e7a55d0900a9b0231222.zip
 [finish]: skills/agent-run-tracker/references/ingestion.md#finish-once
-[release]: https://github.com/illusion-tech/agent-run-tracker/releases/tag/v0.12.0
+[release]: https://github.com/illusion-tech/agent-run-tracker/releases/tag/v0.12.1
 [releases]: https://github.com/illusion-tech/agent-run-tracker/releases
 [claude]: skills/agent-run-tracker/references/sources/claude_code_transcript.md
 [recovery]: docs/cli-design.md#startup-and-failure-recovery

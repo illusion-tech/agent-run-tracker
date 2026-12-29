@@ -1,8 +1,10 @@
 # Compatibility and upgrades
 
 Use the [release notes](../CHANGELOG.md) for the changes in each version.
-This guide covers the upgrade to ART 0.12.0 and subsequent fixes,
-including records written by 0.11.0 and data collected with early T3 builds.
+This guide covers ART 0.12.1, including upgrades from 0.11.0 and early
+T3 builds. If you use 0.12.0, the update lets you select
+[later Codex turns after a T3 disconnect](sources/codex_desktop_jsonl.md#earlier-disconnects).
+It keeps the same record formats and cache layouts.
 
 ## Upgrades move forward
 
