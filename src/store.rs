@@ -425,7 +425,8 @@ pub struct TelemetryDb {
 // Layout 52 tracks unenumerated gaps and binds each Desktop usage revision.
 // Layout 53 binds registration times and cross-Run handoffs to the original Run starts.
 // Layout 54 tracks verified import receipts and samples canonical requests.
-const CACHE_SCHEMA_VERSION: u32 = 54;
+// Layout 55 refreshes request timing after Codex meter projection.
+const CACHE_SCHEMA_VERSION: u32 = 55;
 
 /// The fewest hexadecimal digits by which the cache resolves an abbreviated
 /// commit link: Git's shortest default abbreviation.

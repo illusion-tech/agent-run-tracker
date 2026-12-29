@@ -113,6 +113,12 @@ impl TelemetryDb {
                 self.store_projected_request(&fact, None)?;
             }
         }
+        // Meter projection replaces the complete local ledger, including
+        // Runs outside the incoming batch. Sample only after all launches
+        // have contributed their final request rows, also during rebuild.
+        for owner in owners {
+            self.refresh_timing(&owner)?;
+        }
         Ok(())
     }
 }

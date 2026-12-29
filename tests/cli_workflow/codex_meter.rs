@@ -253,6 +253,44 @@ fn r02_one_meter_for_the_native_and_exec_samples() {
 }
 
 #[test]
+fn late_meter_predecessor_keeps_the_successors_native_requests() {
+    use agent_run_tracker::store::TelemetryDb;
+
+    let w = Workspace::new("late-meter-timing");
+    let a = closed(&w, "one");
+    let b = closed(&w, "two");
+    let mut db = TelemetryDb::open(&w.root.join("incremental.db")).unwrap();
+    let import = |db: &mut TelemetryDb, run: &str| {
+        let file = fs::read_to_string(w.runs().join(format!("{run}.jsonl"))).unwrap();
+        let events: Vec<_> = file
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        db.ingest_events(&events).unwrap();
+    };
+    // B arrives before A. The late baseline changes B's CLI projection,
+    // but B's two native requests still lack source timestamps.
+    exec(&b, "private-B", resume(), &[(525, 175)]).append(&w);
+    let mut native = rollout(&w, &b, &[(200, 70, false), (25, 5, false)]);
+    native.proof["launch_id"] = json!("private-B");
+    native.append(&w);
+    import(&mut db, &b);
+    let before = db.list_runs(None, None).unwrap().remove(0).timing;
+    assert_eq!(before.observed_requests, 2);
+    assert_eq!(before.timed_requests, 0);
+    assert_eq!(before.observation_span_ms, None);
+
+    exec(&a, "private-A", fresh(), &[(300, 100)]).append(&w);
+    import(&mut db, &a);
+    let runs = db.list_runs(None, None).unwrap();
+    let timing = |id: &str| &runs.iter().find(|r| r.run_id == id).unwrap().timing;
+    assert_eq!(timing(&a).observed_requests, 0);
+    assert_eq!(timing(&b), &before);
+    success(command(&w, &["sync", "rebuild"]));
+    assert_eq!(amount(&w, "two", 300)["runs"][0]["timing"], json!(before));
+}
+
+#[test]
 fn a04_one_primary_source_in_both_orders() {
     for primary in [CLI, NATIVE] {
         let w = Workspace::new("codex-meter-pair");
@@ -263,8 +301,31 @@ fn a04_one_primary_source_in_both_orders() {
         x.primary = primary;
         let (first, second) = if primary == CLI { (&x, &n) } else { (&n, &x) };
         reject(second.call(&w, None), "missing_primary_source");
+        // Feed the public incremental API the exact batches written by the CLI.
+        // A turn summary is not a request. A native rollout names a request
+        // without disclosing any source time.
+        let mut db =
+            agent_run_tracker::store::TelemetryDb::open(&w.root.join("incremental.db")).unwrap();
+        let mut offset = 0;
+        let mut check = |report: &Value, expected: usize| {
+            let file = fs::read_to_string(w.runs().join(format!("{a}.jsonl"))).unwrap();
+            let batch: Vec<_> = file[offset..]
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+            offset = file.len();
+            db.ingest_events(&batch).unwrap();
+            let timing = db.list_runs(None, None).unwrap().remove(0).timing;
+            assert_eq!(timing.observed_requests, expected);
+            assert_eq!(timing.timed_requests, 0);
+            assert_eq!(timing.first_observed_at_ms, None);
+            assert_eq!(timing.last_observed_at_ms, None);
+            assert_eq!(timing.observation_span_ms, None);
+            assert_eq!(report["runs"][0]["timing"], json!(timing));
+        };
         first.append(&w);
         let r = amount(&w, "one", 400);
+        check(&r, usize::from(primary == NATIVE));
         if primary == CLI {
             assert!(r["request_coverage"]["exact_request_count"].is_null());
         }
@@ -274,6 +335,9 @@ fn a04_one_primary_source_in_both_orders() {
         assert_eq!(r["total_tokens"], 400, "{r}");
         assert_eq!(r["request_coverage"]["exact_request_count"], 1, "{r}");
         assert_eq!(r["request_coverage"]["observed_request_count"], 1);
+        check(&r, 1);
+        success(command(&w, &["sync", "rebuild"]));
+        assert_eq!(task(&w, "one")["runs"][0]["timing"], r["runs"][0]["timing"]);
         let b = closed(&w, "two");
         let mut other = exec(&b, "private-A", fresh(), &[(300, 100)]);
         other.primary = primary;
@@ -1091,6 +1155,10 @@ fn meter_inventory_waits_for_the_other_launch() {
             native.append(&w);
             success(command(&w, &["sync", "rebuild"]));
             let result = amount(&w, "one", 400 * (i + 1) as u64);
+            let timing = &result["runs"][0]["timing"];
+            assert_eq!(timing["observed_requests"], i + 1);
+            assert_eq!(timing["timed_requests"], 0);
+            assert!(timing["observation_span_ms"].is_null());
             for view in [&result, &result["member_work"]] {
                 assert_eq!(
                     view["total_tokens"],

@@ -37,7 +37,7 @@ An older writer can ignore a private pending ticket. Finish any interrupted
 transfer with the same build and evidence before switching builds.
 Earlier readers can reject the additive v3 `execution_evidence` variants
 `run_registration` and `backfill_import`. Publish a predecessor first or
-include it with the successor. Run `art sync rebuild` for SQLite layout 54.
+include it with the successor. Run `art sync rebuild` for SQLite layout 55.
 No source logs, private receipts or old cache are needed for replay.
 New Antigravity backfill imports reject a conversation directory that
 disagrees with the registered session. Rebuilding cannot recover a private
@@ -48,7 +48,11 @@ rewriting their starts or assigning earlier work a retrospective identity.
 Legacy files retain their original lifecycle and metric values. Rebuilding
 can change observation counts, spans and late-registration diagnostics.
 Direct Claude Code transcript requests now count. A later Desktop metadata
-revision leaves the request count unchanged. A retrospective Run reports
+revision leaves the request count unchanged. Earlier caches could omit
+native Codex process meter requests from timing until another update.
+Layout 55 samples all affected Runs after meter reconciliation. Requests
+without source timestamps add no timed observations or duration.
+A retrospective Run reports
 registration elapsed time separately and omits administrative duration
 from work totals. Keep corrections in the original
 evidence stream. Baseline validation rejects a new registration on a
@@ -71,7 +75,7 @@ can reject the new fields or miss their meaning. Skip publication until all
 consumers can read and validate them. Event IDs and the schema version are
 unchanged. No other event is required to end a Run.
 
-Rebuild the derived SQLite cache with `art sync rebuild` (layout 54). No raw
+Rebuild the derived SQLite cache with `art sync rebuild` (layout 55). No raw
 logs, pending files or earlier caches are needed for replay. Existing v3 files
 without the array remain valid. A historical `missing_response_records` can
 cover more than one kind of missing work. A later tool result cannot cancel
@@ -148,7 +152,7 @@ make that report `PartialEq` only.
 Version 0.11.0 cannot validate T3 Code Desktop or read the new
 `execution_evidence` event. Upgrade readers and validators, then move the
 data repository pin before publishing either change. Rebuild the local
-projection for layout 54. Writers refresh the derived claim catalog at
+projection for layout 55. Writers refresh the derived claim catalog at
 version 21. Released v3 events, their identities and v1 link
 bindings require no migration. A Run without an explicit root declaration
 keeps that field absent. Its models and file formats cannot establish the

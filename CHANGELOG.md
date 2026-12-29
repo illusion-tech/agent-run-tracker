@@ -27,8 +27,10 @@ are described on their GitHub Release pages.
   boundaries from tool activity and delivery. Retrospective administrative
   time is excluded from work totals. Timing includes individual Claude Code
   transcript requests. Updating a Codex Desktop request with new metadata
-  preserves its single observation. Rebuild to refresh counts, spans and
-  timing diagnostics on existing Runs.
+  preserves its single observation. Native Codex process meter requests
+  now count on first import and rebuild, even without source timestamps.
+  No duration is inferred. Rebuild to refresh counts, spans and timing
+  diagnostics on existing Runs.
 
 - **Check each metric separately** (#186). Task, Run, breakdown,
   comparison and doctor reports distinguish exact values, proven lower
@@ -162,12 +164,14 @@ are described on their GitHub Release pages.
   writers, readers, validators and the data repository pin before using
   v3 `run_registration` and `backfill_import` evidence. Older writers can
   ignore an interrupted ticket. Finish a pending transfer with the same
-  build. Run `art sync rebuild` for layout 54. No historical records need
-  rewriting. Rust callers should check the [API changes](docs/compatibility.md#run-handoff-and-retrospective-registration).
+  build. Run `art sync rebuild` for layout 55. Rebuilding updates timing and
+  leaves historical measurements intact. It cannot detect earlier imports
+  from a wrong Antigravity directory because private paths are never stored.
+  Rust callers should check the [API changes](docs/compatibility.md#run-handoff-and-retrospective-registration).
 - **Upgrade before publishing new coverage evidence** (#186). Upgrade
   readers, validators and the data repository's CI pin before publishing
   a v3 `run_ended` with `tool_gaps` or a `desktop_usage` revision with
-  `missing_compaction_responses`. Run `art sync rebuild` for layout 54.
+  `missing_compaction_responses`. Run `art sync rebuild` for layout 55.
   When calling `TelemetryDb::ingest_events`, include the original call
   and its source bindings in the same batch or an earlier committed batch.
   An orphan result, a conflicting root runtime or a Codex CLI meter
@@ -230,7 +234,7 @@ are described on their GitHub Release pages.
   projection with `art sync rebuild`. Existing Run files and links stay as
   written. Older Runs have no declared root runtime. Historical default
   statuses do not count as confirmation in the new outcome report.
-  Refresh the projection to layout 54. For member changes and work results,
+  Refresh the projection to layout 55. For member changes and work results,
   review the files and dependencies with `publish --dry-run` and confirm
   with `--expect-scope`. Keep the original cohort and acceptance snapshot.
   Compare the new member totals separately from historical Run labels.
