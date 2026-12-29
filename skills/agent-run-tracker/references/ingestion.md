@@ -545,9 +545,10 @@ separate worktrees. Reserve parent links for actual delegation.
    On a mismatch stop and check the original file. Do not broaden the
    selection. Check `timing.backfill_coverage.unverified_records` before
    attributing all measured usage to the historical interval.
-   Check registration and observation
-   times separately in `report runs`. Report any gaps. Do not infer
-   effort or delivery from an administrative interval.
+   Check registration and observation times separately in `report runs`.
+   Count each direct request once, including an individual Claude transcript
+   request. A metadata update or a summary adds no request. Report any gaps.
+   Do not infer effort or delivery from an administrative interval.
 
 ## Finish once
 

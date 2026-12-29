@@ -817,9 +817,9 @@ The registered interval cannot establish the attribution of those records.
 Do not claim a fully verified historical total while any remain unverified.
 
 Keeping the original receipt and selected bytes gives a repeatable result
-even after closure. Conflicting evidence IDs
-and overlapping backfills of the same stream fail. Correct existing published
-evidence through the corresponding append-only evidence path.
+even after closure. Conflicting evidence IDs and overlapping backfills of
+the same stream fail. Correct existing published evidence through the
+corresponding append-only evidence path.
 
 #### Start a Run
 
@@ -3668,8 +3668,12 @@ Run rows include a `timing` object. Look at each clock separately.
 
 - `registered_at_ms`, `closed_at_ms` and `registration_elapsed_ms` describe
   the administrative interval. Original lifecycle fields stay available.
-- `observed_requests` and `timed_requests` describe the sample of direct
-  request records. `first_observed_at_ms` and `last_observed_at_ms` bound
+- `observed_requests` counts distinct direct requests in the usage
+  projection. `timed_requests` counts those with usable source timestamps.
+  This includes individual Claude Code transcript requests marked
+  `run_self`. A Codex Desktop metadata revision updates one request.
+  Summaries, cumulative snapshots, turn totals and descendant records do
+  not add observations. `first_observed_at_ms` and `last_observed_at_ms` bound
   available source evidence. `observation_span_ms` needs at least two timed
   requests on one source clock. A single early event has no diagnostic.
   Check `all_observed_requests_before_registration` and `base_matches_output`

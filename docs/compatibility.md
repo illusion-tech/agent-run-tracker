@@ -36,21 +36,25 @@ data-repository version before using `run handoff` or `run backfill`.
 An older writer can ignore a private pending ticket. Finish any interrupted
 transfer with the same build and evidence before switching builds.
 Earlier readers can reject the additive v3 `execution_evidence` variants
-`run_registration` and `backfill_import`. Publish a predecessor first or include it with the
-successor. Run `art sync rebuild` for SQLite layout 54. No source logs,
-private receipts or old cache are needed for replay.
+`run_registration` and `backfill_import`. Publish a predecessor first or
+include it with the successor. Run `art sync rebuild` for SQLite layout 54.
+No source logs, private receipts or old cache are needed for replay.
 
 A reader can add timing fields and diagnostics to existing Runs without
 rewriting their starts or assigning earlier work a retrospective identity.
-Legacy files retain their original lifecycle and metric values. A new
-retrospective Run exposes registration elapsed time separately and omits
-administrative duration from work totals. Keep corrections in the original
+Legacy files retain their original lifecycle and metric values. Rebuilding
+can change observation counts, spans and late-registration diagnostics.
+Direct Claude Code transcript requests now count. A later Desktop metadata
+revision leaves the request count unchanged. A retrospective Run reports
+registration elapsed time separately and omits administrative duration
+from work totals. Keep corrections in the original
 evidence stream. Baseline validation rejects a new registration on a
 published Run. Incremental Rust callers must send the registration with
 its new start, task and any output link. Include its predecessor in that
 batch or commit it first. Rust callers constructing `RunListRow` must
 supply `timing` and exhaustive matches on `ExecutionFact` must handle
-`RunRegistration` and `BackfillImport`. A bound import follows the exact
+`RunRegistration` and `BackfillImport`. Check `Timing::backfill_coverage`
+for verified and unverified record counts. A bound import follows the exact
 measurements it covers in the same Run. Existing evidence without a
 receipt stays readable as unverified. No private source is needed to
 rebuild. To collect new log data, present the original registered lines.
