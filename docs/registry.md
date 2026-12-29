@@ -39,6 +39,7 @@ price reaches a consumer through the next ART release that the consumer adopts.
 | `codex_meter` | A verified direct `openai/codex/cli` process running `openai/codex` 0.179.0 | Both native formats can describe one process. Its primary source establishes neither a different entry surface nor a provider model. |
 | `codex_sampling` | Configuration and client selection on a bound Codex 0.179.0 or 0.180.0 request | Resolve each layer independently. A missing selection stays unknown even if the adapter found a turn model. |
 | `member_change` | Independent evidence for a fixed request or tool attempt | Check the original owner, target Run and declared dataset. Reassignment never substitutes an engine, provider model or commit identity. |
+| `backfill_import` | Verified JSONL import | Receipt and record digests bind measurements to one retrospective registration. They declare no model or amount. |
 | `work_result` | Independent observation of an output or handoff | Resolve the original members and any other endpoint in the declared dataset. A verdict cannot change the executing agent or establish a provider model. |
 | `gemini_response` | A GenerateContent response matched to one Antigravity planner step | Resolve `modelVersion` through the embedded registry. Retain disagreements and withhold the disputed estimate. |
 | `planner_usage` | Later usage for a bound Antigravity step | Check the subject and any predecessor. A usage revision cannot establish a model or change the runtime. |

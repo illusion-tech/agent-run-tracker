@@ -277,3 +277,6 @@ help-run-backfill = Preview or confirm a retrospective Run for previously unregi
 arg-run-backfill-evidence-file = Private session, work item and source interval receipt. Specify --repo and --data-repo.
 arg-run-backfill-file = Private JSONL source covered by this receipt.
 arg-run-backfill-expect-selection = Confirm the backfill scope from a read-only preview.
+backfill-source-mismatch = Check the original JSONL bytes, line endings and session for this backfill
+backfill-position-mismatch = Use original Codex ordinals within the registered lines
+backfill-jsonl-required = Supply the original JSONL file for this backfill

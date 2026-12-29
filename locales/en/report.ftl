@@ -293,6 +293,7 @@ label-tool-active-ms = Tool busy ms
 label-predecessor = Predecessor
 label-backfill = Backfill rows
 label-run-diagnostic = Diagnostic
+run-unverified-backfill-usage = Some imported records are not verified against the registered backfill interval.
 run-incomparable-source-times = No common clock for the sample.
 run-all-observed-requests-before-registration = All observed requests preceded registration.
 run-base-matches-output = The base commit is also a linked output. Verify its provenance.

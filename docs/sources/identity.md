@@ -42,8 +42,11 @@ The [registration receipt](../cli-design.md#run-identity-and-clocks) binds
 control or a historical selection. It leaves native request keys,
 initiating tools, attribution and cumulative counter baselines unchanged.
 Use the original Run and original range when a result arrives late.
-Backfill uses physical JSONL lines for the private byte digest. Translate
-them to the reader's own bounds for explicit collection.
+Backfill uses inclusive physical JSONL lines for the private byte digest.
+For ordinary collection the same verified bytes go to the reader. Its own
+selection can further restrict that input. Keep explicit original ordinals
+for a numbered suffix. A backfill import receipt links the registration to
+the exact public measurements added by that import.
 
 ## Notes by source
 

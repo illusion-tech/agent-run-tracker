@@ -36,6 +36,139 @@ fn verify_commit(cli: &GlobalOpts, cwd: &Path, oid: &str) -> Result<(), CliError
     Ok(())
 }
 
+/// Read only the selected physical lines. No adapter gets the surrounding
+/// file, including a tail that arrived after the preview.
+fn visit_lines(
+    file: &Path,
+    first: u64,
+    last: u64,
+    cli: &GlobalOpts,
+    mut line: impl FnMut(&[u8]) -> Result<(), CliError>,
+) -> Result<(), CliError> {
+    let invalid = || error(cli, "invalid_backfill_interval");
+    let input = fs::File::open(file).map_err(|_| error(cli, "unreadable_backfill_source"))?;
+    if first == 0 || first > last || !input.metadata().is_ok_and(|m| m.is_file()) {
+        return Err(invalid());
+    }
+    let mut reader = std::io::BufReader::new(input);
+    for _ in 1..first {
+        if reader.skip_until(b'\n').map_err(|_| invalid())? == 0 {
+            return Err(invalid());
+        }
+    }
+    let mut buf = Vec::new();
+    for _ in first..=last {
+        buf.clear();
+        if reader.read_until(b'\n', &mut buf).map_err(|_| invalid())? == 0 {
+            return Err(invalid());
+        }
+        line(&buf)?;
+    }
+    Ok(())
+}
+
+pub(crate) struct Input {
+    pub registration: Registration,
+    pub text: String,
+}
+
+impl Input {
+    /// Registration checks the task and session on these exact bytes.
+    /// A filename, the adapter's ordinal or an external anchor cannot
+    /// substitute for their digest. Compare the receipt again under lock.
+    pub fn read(
+        target: &RunTarget,
+        log: &SourceLog<'_>,
+        snapshot: Option<&str>,
+        cli: &GlobalOpts,
+    ) -> Result<Option<Self>, CliError> {
+        // Backfill never installs an active pointer.
+        if target.active.is_some() {
+            return Ok(None);
+        }
+        let Some(registration) = target.contents()?.lines().find_map(|line| {
+            if !line.contains("run_registration") {
+                return None;
+            }
+            let e: EventEnvelope = serde_json::from_str(line).ok()?;
+            registration::fact(&e)
+                .filter(|r| matches!(r.origin, Origin::Backfill { .. }))
+                .cloned()
+        }) else {
+            return Ok(None);
+        };
+        if snapshot.is_some()
+            || matches!(
+                log.adapter,
+                CliAdapterKind::Zcode | CliAdapterKind::Opencode
+            )
+        {
+            return Err(error(cli, "backfill_requires_jsonl"));
+        }
+        if log
+            .source_anchor
+            .is_some_and(|s| session(s) != registration.session)
+        {
+            return Err(error(cli, "backfill_session_mismatch"));
+        }
+        let text = read_interval(&registration, log.file, cli)?;
+        // A numbered slice retains its original positions. An unnumbered
+        // suffix would cause the Desktop reader to start numbering at zero.
+        if matches!(log.adapter, CliAdapterKind::Codex)
+            && matches!(&registration.origin, Origin::Backfill { interval, .. } if interval.first > 1)
+            && !text
+                .lines()
+                .next()
+                .and_then(|l| serde_json::from_str::<Value>(l).ok())
+                .is_some_and(|row| row["ordinal"].is_u64())
+        {
+            return Err(error(cli, "unverified_backfill_positions"));
+        }
+        Ok(Some(Self { registration, text }))
+    }
+
+    pub fn check_selection(
+        &self,
+        sel: &Selection,
+        diag: &codex::Diagnostics,
+        cli: &GlobalOpts,
+    ) -> Result<(), CliError> {
+        if sel.from_ordinal.into_iter().chain(sel.to_ordinal).any(|n| {
+            !diag
+                .first_ordinal
+                .zip(diag.last_ordinal)
+                .is_some_and(|(lo, hi)| (lo..=hi).contains(&n))
+        }) {
+            return Err(error(cli, "backfill_selection_outside_interval"));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn read_interval(
+    registration: &Registration,
+    file: &Path,
+    cli: &GlobalOpts,
+) -> Result<String, CliError> {
+    let Origin::Backfill {
+        interval,
+        source_digest,
+        ..
+    } = &registration.origin
+    else {
+        return Err(error(cli, "invalid_backfill_interval"));
+    };
+    let mut bytes = Vec::new();
+    visit_lines(file, interval.first, interval.last, cli, |line| {
+        bytes.extend_from_slice(line);
+        Ok(())
+    })?;
+    if &PublicAnchor::derive("art-backfill-content-v1", &bytes_digest(&bytes)) != source_digest {
+        return Err(error(cli, "unverified_backfill_source"));
+    }
+    String::from_utf8(bytes).map_err(|_| error(cli, "invalid_backfill_interval"))
+}
+
 impl Request<History> {
     fn verify(&self, cwd: &Path, cli: &GlobalOpts, file: &Path) -> Result<Origin, CliError> {
         use sha2::{Digest, Sha256};
@@ -47,29 +180,13 @@ impl Request<History> {
         for oid in h.base_oid.iter().chain(&h.output_oid) {
             verify_commit(cli, cwd, oid)?
         }
-        let input = fs::File::open(file).map_err(|_| error(cli, "unreadable_backfill_source"))?;
-        if !input.metadata().is_ok_and(|m| m.is_file()) {
-            return Err(invalid());
-        }
-        let mut reader = std::io::BufReader::new(input);
         let mut hash = Sha256::new();
-        let mut line = Vec::new();
         let mut identified = false;
         let mut produced = false;
         let target = self.input.target.session_id.as_str();
-        for index in 1..=h.last {
-            if index < h.first {
-                if reader.skip_until(b'\n').map_err(|_| invalid())? == 0 {
-                    return Err(invalid());
-                }
-                continue;
-            }
-            line.clear();
-            if reader.read_until(b'\n', &mut line).map_err(|_| invalid())? == 0 {
-                return Err(invalid());
-            }
-            hash.update(&line);
-            let row: Value = serde_json::from_slice(&line).map_err(|_| invalid())?;
+        visit_lines(file, h.first, h.last, cli, |line| {
+            hash.update(line);
+            let row: Value = serde_json::from_slice(line).map_err(|_| invalid())?;
             if !row.is_object() {
                 return Err(invalid());
             }
@@ -104,7 +221,8 @@ impl Request<History> {
             {
                 produced = true;
             }
-        }
+            Ok(())
+        })?;
         if !identified || format!("{:x}", hash.finalize()) != h.sha256 {
             return Err(error(cli, "unverified_backfill_source"));
         }

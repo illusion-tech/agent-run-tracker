@@ -342,6 +342,51 @@ impl<'r> RunTxn<'r> {
         self.run.record(id)
     }
 
+    /// Prepare a receipt for the records this log import would actually add.
+    /// The adapter must have parsed exactly the selected bytes validated
+    /// against `registration`. Recheck that registration under the writer lock.
+    ///
+    /// # Errors
+    /// Refuses a changed registration or a conflicting replay.
+    pub fn backfill_import(
+        &self,
+        registration: Option<&crate::registration::Registration>,
+        events: &[EventEnvelope],
+        at: i64,
+    ) -> Result<Option<EventEnvelope>, WriteError> {
+        use crate::execution::record_digest;
+        use crate::registration::{BackfillImport, Origin, fact, measurement};
+        let held = self.run.all().find_map(|event| {
+            fact(event)
+                .filter(|r| matches!(r.origin, Origin::Backfill { .. }))
+                .map(|r| (event, r))
+        });
+        if held.map(|(_, r)| r) != registration {
+            return Err(WriteError::Validation(
+                "backfill_registration_changed".into(),
+            ));
+        }
+        let Some((original, _)) = held else {
+            return Ok(None);
+        };
+        // Coverage markers can be omitted on first import. A later replay
+        // may also add anchor evidence. Bind only newly persisted measurements.
+        let (fresh, _) = replay(&self.run, events)?;
+        let mut records: Vec<_> = fresh
+            .iter()
+            .filter(|e| measurement(e))
+            .map(record_digest)
+            .collect();
+        records.sort_unstable();
+        Ok((!records.is_empty()).then(|| {
+            crate::schema::ExecutionFact::BackfillImport(BackfillImport {
+                registration: record_digest(original),
+                records,
+            })
+            .event(&self.run.run_id, at)
+        }))
+    }
+
     /// Confirm that the Run file still holds the content read under its lock.
     ///
     /// # Errors

@@ -162,6 +162,80 @@ impl Registration {
     }
 }
 
+/// A public receipt for a batch parsed from the bytes held by one
+/// retrospective registration. Record digests are independent of producer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackfillImport {
+    pub registration: PublicAnchor,
+    pub records: Vec<PublicAnchor>,
+}
+
+impl BackfillImport {
+    pub(crate) fn valid(&self) -> bool {
+        !self.records.is_empty() && self.records.windows(2).all(|w| w[0] < w[1])
+    }
+}
+
+/// Count persisted measurement records, independently of request counts
+/// and token completeness. Unbound records never inherit a later receipt.
+#[derive(Default, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BackfillCoverage {
+    pub verified_records: usize,
+    pub unverified_records: usize,
+}
+
+#[derive(Default, Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Imports {
+    registration: Option<PublicAnchor>,
+    outstanding: BTreeSet<PublicAnchor>,
+    coverage: BackfillCoverage,
+}
+
+pub(crate) fn measurement(e: &EventEnvelope) -> bool {
+    matches!(
+        &e.payload,
+        EventPayload::RequestCompleted { .. }
+            | EventPayload::ToolCallCompleted { .. }
+            | EventPayload::DesktopUsage { .. }
+            | EventPayload::CopilotFieldEvidence { .. }
+            | EventPayload::ExecutionEvidence {
+                fact: ExecutionFact::CodexMeter(_)
+                    | ExecutionFact::OpenaiResponse(_)
+                    | ExecutionFact::PlannerUsage(_)
+                    | ExecutionFact::GeminiResponse(_)
+            }
+    )
+}
+
+impl Imports {
+    pub(crate) fn observe(&mut self, e: &EventEnvelope) -> Result<(), &'static str> {
+        use crate::execution::record_digest;
+        if let EventPayload::ExecutionEvidence {
+            fact: ExecutionFact::BackfillImport(f),
+        } = &e.payload
+        {
+            if !f.valid()
+                || Some(&f.registration) != self.registration.as_ref()
+                || !f.records.iter().all(|d| self.outstanding.remove(d))
+            {
+                return Err("invalid_backfill_import");
+            }
+            self.coverage.verified_records += f.records.len();
+            self.coverage.unverified_records -= f.records.len();
+        } else if fact(e).is_some_and(|r| matches!(r.origin, Origin::Backfill { .. })) {
+            self.registration = Some(record_digest(e));
+        } else if measurement(e) {
+            // An out-of-order or pre-receipt measurement remains unverified.
+            self.coverage.unverified_records += 1;
+            if self.registration.is_some() {
+                self.outstanding.insert(record_digest(e));
+            }
+        }
+        Ok(())
+    }
+}
+
 pub fn fact(e: &EventEnvelope) -> Option<&Registration> {
     match &e.payload {
         EventPayload::ExecutionEvidence {
@@ -379,6 +453,8 @@ pub struct Timing {
     pub work_elapsed_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub registration: Option<Box<Registration>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backfill_coverage: Option<BackfillCoverage>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub diagnostics: Vec<String>,
 }
@@ -397,6 +473,17 @@ impl Timing {
             };
         let s = &h.sample;
         let mut diagnostics = vec![];
+        let backfill_coverage = h
+            .imports
+            .registration
+            .as_ref()
+            .map(|_| h.imports.coverage.clone());
+        if backfill_coverage
+            .as_ref()
+            .is_some_and(|c| c.unverified_records > 0)
+        {
+            diagnostics.push("unverified_backfill_usage".into());
+        }
         let (first, last) = if s.incompatible {
             diagnostics.push("incomparable_source_times".into());
             (None, None)
@@ -438,6 +525,7 @@ impl Timing {
             work_ended_at_ms,
             work_elapsed_ms: elapsed(work_started_at_ms, work_ended_at_ms),
             diagnostics,
+            backfill_coverage,
             registration,
         }
     }

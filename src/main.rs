@@ -3244,7 +3244,13 @@ fn read_source(
                     cutoff: None,
                 },
                 &text,
-                claude_code::native_transcript(log.file).as_deref(),
+                // A confirmed backfill cannot authorize adjacent compaction logs.
+                if snapshot.is_some() && publishing.is_some() {
+                    None
+                } else {
+                    claude_code::native_transcript(log.file)
+                }
+                .as_deref(),
                 publishing.map_or(&nothing, |known| &known.coverage),
             )
             .map_err(CliError::Validation)?;
@@ -3482,6 +3488,7 @@ fn ingest_log_inner(
             "T3 原生导入缺少选区与归属证据 (unverified_host_selection)",
         )));
     }
+    let bound = run_registration::backfill::Input::read(&target, &log, snapshot, cli)?;
     let (effective_producer_id, should_persist_producer) = match producer_id {
         Some(explicit) => (explicit, false),
         None => resolve_or_prepare_producer_id(run_id, name, log.file)?,
@@ -3519,10 +3526,13 @@ fn ingest_log_inner(
         run_id,
         &effective_producer_id,
         CodexUsage::Defer,
-        snapshot,
+        bound.as_ref().map(|b| b.text.as_str()).or(snapshot),
         Some(&known),
         copilot,
     )?;
+    if let (Some(input), Some(diag)) = (&bound, &codex) {
+        input.check_selection(&log.selection, diag, cli)?;
+    }
     let filter = log.selection.desktop();
     // What this import leaves pending is recorded for `art run end` in two
     // steps around the commit, both under the Run's write lock
@@ -3616,6 +3626,11 @@ fn ingest_log_inner(
                     }
                 }
             }
+            if let Some(receipt) =
+                txn.backfill_import(bound.as_ref().map(|b| &b.registration), &events, now_ms())?
+            {
+                events.push(receipt);
+            }
             Ok(Cow::Owned(events))
         },
         || {
@@ -3628,9 +3643,19 @@ fn ingest_log_inner(
                 // The file was read before the lock: an import that read
                 // earlier content may commit after one that read later
                 // content, so the content is checked again here.
-                let current = fs::read(log.file)
-                    .map(|bytes| bytes_digest(&bytes))
-                    .map_err(|err| format!("读取 {} 失败: {err}", log.file.display()))?;
+                let current = if let Some(input) = &bound {
+                    let selected = run_registration::backfill::read_interval(
+                        &input.registration,
+                        log.file,
+                        cli,
+                    )
+                    .map_err(|_| "unverified_backfill_source".to_owned())?;
+                    bytes_digest(selected.as_bytes())
+                } else {
+                    fs::read(log.file)
+                        .map(|bytes| bytes_digest(&bytes))
+                        .map_err(|err| format!("读取 {} 失败: {err}", log.file.display()))?
+                };
                 if current == *digest {
                     mark.set(Some(pending_state::begin(
                         dir,

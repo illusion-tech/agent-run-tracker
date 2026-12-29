@@ -540,7 +540,12 @@ separate worktrees. Reserve parent links for actual delegation.
    Verify the successor ID before using its pointer.
 5. Use explicit Run IDs and months to collect and close old or
    retrospective Runs. Registration itself adds no usage. Keep late
-   results with the initiating Run. Check registration and observation
+   results with the initiating Run. For backfills present the same JSONL
+   lines at their original positions and only narrow the adapter selection.
+   On a mismatch stop and check the original file. Do not broaden the
+   selection. Check `timing.backfill_coverage.unverified_records` before
+   attributing all measured usage to the historical interval.
+   Check registration and observation
    times separately in `report runs`. Report any gaps. Do not infer
    effort or delivery from an administrative interval.
 

@@ -257,6 +257,7 @@ label-tool-active-ms = 工具活跃 ms
 label-predecessor = 交接来源
 label-backfill = 补录行范围
 label-run-diagnostic = 运行诊断
+run-unverified-backfill-usage = 部分导入记录尚未核实是否属于登记的补录区间。
 run-incomparable-source-times = 样本缺少可比较的时钟。
 run-all-observed-requests-before-registration = 观测到的请求均早于登记。
 run-base-matches-output = 基准提交与已关联产出相同，请核对来源。
