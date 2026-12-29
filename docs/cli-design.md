@@ -801,8 +801,10 @@ Ordinary log import checks the original physical lines, including line
 endings, against the registered digest. It passes only those bytes to the
 adapter. Keep the original file and line positions. Changes outside the
 interval do not extend it. A change inside it, another session or a conflicting
-explicit source anchor fails before append. An adapter filter may narrow the
-selection further. Codex Desktop ordinal bounds must lie within the selected
+explicit source anchor fails before append. For Antigravity the conversation
+ID inferred from the directory must also match the registered session, even
+when the bytes are identical. An adapter filter may narrow the selection
+further. Codex Desktop ordinal bounds must lie within the selected
 source ordinals. A slice starting after line one needs explicit original
 ordinals to avoid renumbering. Rotated watcher snapshots and database files
 cannot serve as registered JSONL. Handoff ranges do not limit late evidence.

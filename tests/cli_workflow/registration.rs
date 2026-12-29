@@ -659,3 +659,77 @@ fn backfill_preserves_native_ordinals_without_reading_an_unrelated_prefix_or_tai
     success(read(&w, &["validate"]));
     assert!(!w.pointer().exists());
 }
+
+#[test]
+fn backfill_checks_the_antigravity_conversation_that_names_the_request() {
+    let w = Workspace::new("backfill-antigravity");
+    w.commit();
+    success(w.start(&w.tree, "one"));
+    let pointer = fs::read(w.pointer()).unwrap();
+    let planner = json!({"session_id":"conv-a","step_index":1,"source":"MODEL",
+        "type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-04T02:39:30Z",
+        "model":"gemini-4-neon-medium","input_tokens":10,"output_tokens":2});
+    let bytes = format!("{planner}\n");
+    let mut proof = history(&w, &bytes);
+    proof["target"]["session_id"] = json!("conv-a");
+    proof["target"]["harness_id"] = json!("google/antigravity/desktop");
+    save(&w, "history.json", &proof);
+    let preview = success(backfill(&w, None));
+    let run = success(backfill(&w, preview["selection"].as_str()));
+    let id = run["run_id"].as_str().unwrap();
+    let month = run["year_month"].as_str().unwrap();
+    let destination =
+        agent_run_tracker::write::resolve_run_file(&w.data, "demo", month, id).unwrap();
+    let source = crate::antigravity_transcript(&w.tree, "conv-a");
+    let wrong = crate::antigravity_transcript(&w.tree, "conv-b");
+    let copy = crate::antigravity_transcript(&w.tree.join("backup"), "conv-a");
+    for path in [&source, &wrong, &copy] {
+        fs::write(path, &bytes).unwrap();
+    }
+    let import = |path: &Path, anchor: Option<&str>| {
+        let mut args = vec![
+            "ingest",
+            "antigravity",
+            "--file",
+            path.to_str().unwrap(),
+            "--run",
+            id,
+            "--year-month",
+            month,
+        ];
+        if let Some(anchor) = anchor {
+            args.extend(["--source-anchor", anchor]);
+        }
+        read(&w, &args)
+    };
+    assert!(
+        success(import(&source, None))["events_written"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    let written = fs::read(&destination).unwrap();
+    assert_eq!(refused(import(&wrong, None)), "backfill_session_mismatch");
+    assert_eq!(success(import(&copy, None))["events_written"], 0);
+    assert_eq!(
+        success(import(Path::new("past.jsonl"), Some("conv-a")))["events_written"],
+        0
+    );
+    assert_eq!(fs::read(&destination).unwrap(), written);
+    let detail = || {
+        success(read(
+            &w,
+            &["report", "runs", &work_item("task"), "--run", id],
+        ))["runs"][0]
+            .clone()
+    };
+    let row = detail();
+    assert_eq!(row["metric_coverage"]["total_tokens"]["value"], 12);
+    assert_eq!(row["timing"]["observed_requests"], 1);
+    assert_eq!(row["timing"]["backfill_coverage"]["verified_records"], 1);
+    assert_eq!(row["timing"]["backfill_coverage"]["unverified_records"], 0);
+    success(read(&w, &["validate"]));
+    success(read(&w, &["sync", "rebuild"]));
+    assert_eq!(detail(), row);
+    assert_eq!(fs::read(w.pointer()).unwrap(), pointer);
+}

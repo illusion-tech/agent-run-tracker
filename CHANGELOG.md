@@ -16,8 +16,10 @@ are described on their GitHub Release pages.
   without moving the active pointer or changing Git history. Both commands
   require explicit evidence. Import usage separately. Start receipts now
   include registration time and month. Ordinary backfill imports use only
-  the original verified JSONL lines. Reports flag historical measurements
-  without a matching import receipt.
+  the original verified JSONL lines. Antigravity also checks the resolved
+  conversation ID to prevent double counting a copy in another session's
+  directory. Reports flag historical measurements without a matching import
+  receipt.
 - **Read historical times separately** (#187). Existing reports can now
   flag a sample entirely before registration or a base commit also linked
   as output. The original records, roles and charges stay intact. Reports

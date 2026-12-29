@@ -129,10 +129,25 @@ impl Input {
 
     pub fn check_selection(
         &self,
-        sel: &Selection,
-        diag: &codex::Diagnostics,
+        log: &SourceLog<'_>,
+        source: &SourceOutput,
         cli: &GlobalOpts,
     ) -> Result<(), CliError> {
+        // The same bytes under another brain/<conversation> directory would
+        // otherwise acquire a fresh request key and another verified receipt.
+        // Check the exact anchor used by the parser without resolving the path again.
+        if matches!(log.adapter, CliAdapterKind::Antigravity)
+            && source
+                .antigravity_anchor
+                .as_deref()
+                .is_none_or(|id| session(id) != self.registration.session)
+        {
+            return Err(error(cli, "backfill_session_mismatch"));
+        }
+        let Some(diag) = &source.codex else {
+            return Ok(());
+        };
+        let sel = &log.selection;
         if sel.from_ordinal.into_iter().chain(sel.to_ordinal).any(|n| {
             !diag
                 .first_ordinal
