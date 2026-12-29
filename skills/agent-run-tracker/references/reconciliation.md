@@ -181,6 +181,9 @@ field, report the corrected sample as unavailable. Use
 and `excluded` reasons for the same scope as the investment. Use
 only confirmed outcomes with a verified model for model success rates.
 Keep measured failures and unattributed work in the investment totals.
+Read `member_work.assigned` as a subtotal. If `member_work.total_tokens`
+is null, check both per-acceptance rates for `lower_bound` before quoting
+a group total or comparing costs.
 
 ### Compare parts of a work item
 

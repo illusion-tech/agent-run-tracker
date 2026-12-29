@@ -177,6 +177,13 @@ pub struct CostEvidence {
 }
 
 impl CostEvidence {
+    pub(crate) fn withhold_exact(&mut self) {
+        self.estimated_cost_usd = None;
+        for cost in self.cost_by_basis.values_mut() {
+            cost.estimated_cost_usd = None;
+        }
+    }
+
     pub fn has_amounts(&self) -> bool {
         self.estimated_cost_usd.is_some()
             || self.observed_estimated_cost_usd.is_some()

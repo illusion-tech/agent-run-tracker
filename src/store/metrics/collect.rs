@@ -204,27 +204,33 @@ impl Evidence {
                     Some(code),
                 )
             {
-                self.field(Field::Usage).reason(code, 1);
-                self.field(Field::Requests).reason(code, 1);
+                // A declaration without identifiable objects counts once.
+                let affected = match code {
+                    "missing_compaction_response" => run.missing_compactions.max(1),
+                    _ => 1,
+                };
+                self.field(Field::Usage).reason(code, affected);
+                self.field(Field::Requests).reason(code, affected);
             }
-            if code == crate::pending_state::UNRESOLVED_TOOL_RESULTS
-                && row
-                    .end_declaration
-                    .as_ref()
-                    .is_some_and(|d| d.tool_gaps.is_empty())
-            {
-                self.field(Field::ToolResult).reason("unscoped_tool_gap", 1);
-                self.field(Field::ToolTime).reason("unscoped_tool_gap", 1);
+            // Only declarations can add a Run-wide gap. Reasons inferred from
+            // individual attempts are already counted on their own evidence.
+            if !crate::pending_state::names(run.declared_reason.as_deref(), code) {
+                continue;
             }
-            if code == crate::pending_state::PENDING_TOOL_RESULT
-                && row
-                    .end_declaration
-                    .as_ref()
-                    .is_some_and(|d| crate::pending_state::names(d.gap_reason.as_deref(), code))
-            {
-                self.field(Field::ToolResult).reason(code, 1);
-                self.field(Field::ToolTime).reason(code, 1);
-            }
+            let reason = match code {
+                crate::pending_state::UNRESOLVED_TOOL_RESULTS
+                    if row
+                        .end_declaration
+                        .as_ref()
+                        .is_none_or(|d| d.tool_gaps.is_empty()) =>
+                {
+                    "unscoped_tool_gap"
+                }
+                crate::pending_state::PENDING_TOOL_RESULT => code,
+                _ => continue,
+            };
+            self.field(Field::ToolResult).reason(reason, 1);
+            self.field(Field::ToolTime).reason(reason, 1);
         }
         self.field(Field::Usage)
             .reason("unmeasured_requests", proof.unmeasured_requests);

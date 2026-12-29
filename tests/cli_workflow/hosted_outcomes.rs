@@ -739,24 +739,30 @@ fn a06_keyed_status_revisions_in_an_appended_tail_are_one_attempt() {
     assert_eq!(final_state["total_tokens"], 600);
 }
 
-#[test]
-fn scoped_tool_results_require_their_source_in_incremental_batches() {
-    use agent_run_tracker::{
-        outcomes::{Fact, fact},
-        schema::{EventEnvelope, EventPayload, ExecutionFact},
-        store::TelemetryDb,
-    };
-    let (w, id) = started("incremental-tool-owner");
+use agent_run_tracker::{
+    outcomes::{Fact, fact},
+    schema::{EventEnvelope, EventPayload, ExecutionFact},
+    store::TelemetryDb,
+};
+
+fn scoped_events(label: &str) -> (Workspace, String, Vec<EventEnvelope>) {
+    let (w, id) = started(label);
     ingest(&w, &id, CX);
     let call = |state| tool("scoped-call", "scoped-attempt", None, state);
     append(&w, &id, &call(None));
     partial_end(&w);
     submit(&w, &id, &call(Some("success")), 1);
-    let mut rows: Vec<EventEnvelope> = fs::read_to_string(w.runs().join(format!("{id}.jsonl")))
+    let rows = fs::read_to_string(w.runs().join(format!("{id}.jsonl")))
         .unwrap()
         .lines()
         .map(|s| serde_json::from_str(s).unwrap())
         .collect();
+    (w, id, rows)
+}
+
+#[test]
+fn scoped_tool_results_require_their_source_in_incremental_batches() {
+    let (w, _, mut rows) = scoped_events("incremental-tool-owner");
     let result = rows.pop().unwrap();
     assert!(matches!(fact(&result), Some(Fact::ToolResult { .. })));
     let result = std::slice::from_ref(&result);
@@ -800,4 +806,141 @@ fn scoped_tool_results_require_their_source_in_incremental_batches() {
     let after = db.task_summary(&task).unwrap();
     assert_eq!(after.metric_coverage.tool_results.sample.measured, 1);
     assert_eq!(after, cold.task_summary(&task).unwrap());
+}
+
+fn reject_source(w: &Workspace, id: &str, events: &[EventEnvelope], code: &str) {
+    let file = w.runs().join(format!("{id}.jsonl"));
+    let lines: String = events
+        .iter()
+        .map(|e| serde_json::to_string(e).unwrap() + "\n")
+        .collect();
+    fs::write(file, lines).unwrap();
+    let mut cold = TelemetryDb::open_in_memory().unwrap();
+    let err = cold
+        .load_repo_dir(&w.data.join("data/v1/repos/demo"))
+        .unwrap_err();
+    assert!(err.contains(code), "{err}");
+    let mut db = TelemetryDb::open_in_memory().unwrap();
+    let (update, before) = events.split_last().unwrap();
+    for batch in [events, before] {
+        let err = db.ingest_events(batch).unwrap_err();
+        assert!(err.contains(code), "{err}");
+        assert_eq!(db.task_summary(&work_item("one")).unwrap().total_runs, 0);
+        assert!(db.ingest_events(std::slice::from_ref(update)).is_err());
+    }
+}
+
+#[test]
+fn a_tool_source_must_agree_with_the_declared_root_in_any_batch() {
+    use agent_run_tracker::schema::RootRuntime;
+    let (w, id, mut rows) = scoped_events("mismatched-root");
+    let pos = rows
+        .iter()
+        .position(|e| {
+            matches!(
+                e.payload,
+                EventPayload::ExecutionEvidence {
+                    fact: ExecutionFact::RootRuntimeDeclared(_)
+                }
+            )
+        })
+        .unwrap();
+    let original = rows.remove(pos);
+    let wrong = ExecutionFact::RootRuntimeDeclared(RootRuntime {
+        runtime_id: AG.to_owned(),
+        runtime_version: None,
+    })
+    .event(&id, original.recorded_at_ms.unwrap());
+    rows.insert(pos, wrong.clone());
+    reject_source(&w, &id, &rows, "root_runtime_mismatch");
+
+    // A later declaration cannot invalidate a previously admitted source.
+    rows.remove(pos);
+    let result = rows.pop().unwrap();
+    let mut db = TelemetryDb::open_in_memory().unwrap();
+    assert_eq!(db.ingest_events(&rows).unwrap(), rows.len());
+    let err = db.ingest_events(&[wrong]).unwrap_err();
+    assert!(err.contains("root_runtime_mismatch"), "{err}");
+    assert_eq!(db.ingest_events(&[result, original]).unwrap(), 2);
+}
+
+#[test]
+fn a_codex_meter_cannot_establish_a_hosted_tool_at_a_different_entry() {
+    use agent_run_tracker::{
+        codex_meter::{self, Primary, Reading, Scope},
+        identity::PublicAnchor,
+    };
+    let (w, id, mut rows) = scoped_events("wrong-meter-entry");
+    rows.retain(|e| {
+        !matches!(
+            &e.payload,
+            EventPayload::RequestCompleted { .. }
+                | EventPayload::ExecutionEvidence {
+                    fact: ExecutionFact::HostedMember(_) | ExecutionFact::CodexSampling(_)
+                }
+        )
+    });
+    let scope = Scope::root("private-openai", SESSION, Primary::Native);
+    let meter = ExecutionFact::CodexMeter(Box::new(codex_meter::Fact {
+        launch: scope.launch("process"),
+        scope,
+        reading: Reading::Rollout {
+            requests: vec![codex_meter::Request {
+                ordinal: 1,
+                response: PublicAnchor::derive("fixture", "request"),
+                fields: [Some(0); agent_run_tracker::usage::FIELDS],
+                remote_compaction: false,
+            }],
+        },
+    }))
+    .event(&id, rows[0].recorded_at_ms.unwrap());
+    rows.insert(3, meter);
+    reject_source(&w, &id, &rows, "invalid_codex_entry");
+    let EventPayload::RunStarted { harness_id, .. } = &mut rows[0].payload else {
+        panic!()
+    };
+    *harness_id = codex_meter::HARNESS.to_owned();
+    let mut db = TelemetryDb::open_in_memory().unwrap();
+    rows.reverse();
+    assert_eq!(db.ingest_events(&rows).unwrap(), rows.len());
+    assert_eq!(
+        db.task_summary(&work_item("one"))
+            .unwrap()
+            .metric_coverage
+            .tool_results
+            .sample
+            .measured,
+        1
+    );
+}
+
+#[test]
+fn open_tool_declarations_limit_only_the_tool_metrics() {
+    use agent_run_tracker::schema::Completeness;
+    let (_w, _, mut events) = scoped_events("open-start-tool");
+    events.retain(|e| !matches!(e.payload, EventPayload::RunEnded { .. }));
+    for (reason, code) in [
+        ("pending_tool_result", "pending_tool_result"),
+        ("unresolved_tool_results", "unscoped_tool_gap"),
+    ] {
+        let EventPayload::RunStarted { provenance, .. } = &mut events[0].payload else {
+            panic!("expected the Run start");
+        };
+        provenance.completeness = Completeness::Partial;
+        provenance.gap_reason = Some(reason.into());
+        let mut db = TelemetryDb::open_in_memory().unwrap();
+        db.ingest_events(&events).unwrap();
+        let summary = serde_json::to_value(db.task_summary(&work_item("one")).unwrap()).unwrap();
+        for (field, value) in [
+            ("tool_results", 1),
+            ("tool_cumulative_time_ms", 10),
+            ("tool_active_time_ms", 10),
+        ] {
+            let metric = &summary["metric_coverage"][field];
+            assert_eq!(metric["state"], "lower_bound", "{reason} {field}: {metric}");
+            assert_eq!(metric["reasons"], json!({(code):1}));
+            assert_eq!(metric["value"], value);
+        }
+        assert_eq!(summary["total_tokens"], 400);
+    }
 }

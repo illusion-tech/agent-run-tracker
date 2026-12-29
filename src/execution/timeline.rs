@@ -1,7 +1,7 @@
 //! An ART Run owns one T3 root engine. Neighboring Runs on the same
 //! task share a coverage interval, never an execution identity.
-use super::{ANTIGRAVITY_RUNTIME, CLAUDE, CODEX, EventEnvelope, PublicAnchor, member};
-use crate::outcomes::{Fact, fact};
+use super::{ANTIGRAVITY_RUNTIME, CLAUDE, CODEX, HostedMember, PublicAnchor};
+use crate::outcomes::Fact;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -54,9 +54,10 @@ const INVALID: &str = "invalid_t3_timeline";
 
 /// Validate the union, including earlier prefixes and subsequently filled
 /// gaps. Never let an observation move a request to another T3 launch.
-pub(super) fn validate(
-    records: &HashMap<String, EventEnvelope>,
-) -> Result<Timeline<'_>, &'static str> {
+pub(super) fn validate<'a>(
+    hosts: impl Iterator<Item = &'a HostedMember>,
+    facts: impl Iterator<Item = &'a Fact> + Clone,
+) -> Result<Timeline<'a>, &'static str> {
     let mut timeline = Timeline::default();
     let mut runs = BTreeMap::new();
     let mut ordinals = HashMap::new();
@@ -64,21 +65,18 @@ pub(super) fn validate(
 
     let mut snapshots = HashSet::new();
     let mut launches = HashSet::new();
-    let mut requests = HashMap::new();
-    for event in records.values() {
-        if let Some(m) = member(event) {
-            requests.insert(m.subject(), m);
-        }
-        if let Some(Fact::CodexTurn {
+    let requests: HashMap<_, _> = hosts.map(|m| (m.subject(), m)).collect();
+    for fact in facts.clone() {
+        if let Fact::CodexTurn {
             host_run, members, ..
-        }) = fact(event)
+        } = fact
         {
             let mut ids = members.clone();
             ids.sort();
             snapshots.insert((host_run, ids));
         }
     }
-    for row in records.values().filter_map(fact) {
+    for row in facts {
         let Fact::T3Run(r) = row else { continue };
         if !r.valid()
             || timeline

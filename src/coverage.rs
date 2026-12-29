@@ -852,11 +852,12 @@ fn weigh<M: Measure>(
 }
 
 /// Visit each Run after its parent. Allocation and coverage must cut the
-/// same edge if malformed parent links form a cycle.
+/// same edge if malformed parent links form a cycle. The last visitor
+/// argument reports whether an ancestor has already stated this subtree.
 pub(crate) fn walk_forest(
     runs: &[RunNode<'_>],
-    usage: &HashMap<&str, RunUsage>,
-    mut visit: impl FnMut(usize, Option<usize>),
+    covers_tree: impl Fn(usize) -> bool,
+    mut visit: impl FnMut(usize, Option<usize>, bool),
 ) {
     let ids: HashMap<_, _> = runs
         .iter()
@@ -885,10 +886,7 @@ pub(crate) fn walk_forest(
                 return path[start..]
                     .iter()
                     .copied()
-                    .min_by_key(|&j| {
-                        let id = runs[j].run_id;
-                        (!usage.get(id).is_some_and(RunUsage::covers_tree), id)
-                    })
+                    .min_by_key(|&j| (!covers_tree(j), runs[j].run_id))
                     .unwrap_or(i);
             }
             path.push(i);
@@ -907,13 +905,18 @@ pub(crate) fn walk_forest(
         } else {
             i
         };
-        queue.push_back((root, None));
-        while let Some((node, from)) = queue.pop_front() {
+        queue.push_back((root, None, false));
+        while let Some((node, from, covered)) = queue.pop_front() {
             if std::mem::replace(&mut visited[node], true) {
                 continue;
             }
-            visit(node, from);
-            queue.extend(children[node].iter().map(|&child| (child, Some(node))));
+            visit(node, from, covered);
+            let subtree = covered || covers_tree(node);
+            queue.extend(
+                children[node]
+                    .iter()
+                    .map(|&child| (child, Some(node), subtree)),
+            );
         }
     }
 }
@@ -923,22 +926,35 @@ pub(crate) fn cover<'a>(runs: &[RunNode<'a>], usage: &HashMap<&'a str, RunUsage>
     let mut roots = Vec::new();
     let mut order = Vec::with_capacity(runs.len());
     let mut tree_children: HashMap<&str, Vec<&str>> = HashMap::new();
-    walk_forest(runs, usage, |i, parent| {
-        let id = runs[i].run_id;
-        order.push(id);
-        if let Some(p) = parent {
-            tree_children.entry(runs[p].run_id).or_default().push(id);
-        } else {
-            roots.push(id);
-        }
-    });
+    let empty = RunUsage::default();
+    let usage_of = |id: &str| usage.get(id).unwrap_or(&empty);
+    let mut token_runs = Vec::new();
+    let mut unmeasured_runs = HashSet::new();
+    walk_forest(
+        runs,
+        |i| usage_of(runs[i].run_id).covers_tree(),
+        |i, parent, covered| {
+            let id = runs[i].run_id;
+            if !covered {
+                if usage_of(id).has_usage() {
+                    token_runs.push(id);
+                } else {
+                    unmeasured_runs.insert(id);
+                }
+            }
+            order.push(id);
+            if let Some(p) = parent {
+                tree_children.entry(runs[p].run_id).or_default().push(id);
+            } else {
+                roots.push(id);
+            }
+        },
+    );
     let missing: HashSet<&str> = runs
         .iter()
         .filter(|r| r.missing_usage)
         .map(|r| r.run_id)
         .collect();
-    let empty = RunUsage::default();
-    let usage_of = |id: &str| usage.get(id).unwrap_or(&empty);
 
     // Children before parents: the value of each Run tree.
     let mut subtree: HashMap<&str, Subtree> = HashMap::new();
@@ -990,24 +1006,6 @@ pub(crate) fn cover<'a>(runs: &[RunNode<'a>], usage: &HashMap<&'a str, RunUsage>
                 cost,
             },
         );
-    }
-
-    // Parents before children: Runs whose tokens no ancestor states.
-    let mut covered: HashSet<&str> = HashSet::new();
-    let mut token_runs = Vec::new();
-    let mut unmeasured_runs = HashSet::new();
-    for &id in &order {
-        let records = usage_of(id);
-        if !covered.contains(id) {
-            if records.has_usage() {
-                token_runs.push(id);
-            } else {
-                unmeasured_runs.insert(id);
-            }
-        }
-        if covered.contains(id) || records.covers_tree() {
-            covered.extend(tree_children.get(id).into_iter().flatten().copied());
-        }
     }
 
     let tokens = roots

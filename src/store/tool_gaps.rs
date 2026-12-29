@@ -136,13 +136,69 @@ impl TelemetryDb {
     ) -> Result<(), String> {
         let facts = self.observations(owner, false)?;
         let meters = self.meter_facts(Some(owner))?;
+        let outcomes = facts.iter().filter_map(|fact| match fact {
+            crate::schema::ExecutionFact::Outcome(outcome) => Some(outcome.as_ref()),
+            _ => None,
+        });
+        let runtime = scope.header.runtime.as_deref();
+        if !meters.is_empty() {
+            use rusqlite::OptionalExtension;
+            let entry = self
+                .conn
+                .query_row(
+                    "SELECT harness_id, root_runtime_version FROM runs WHERE run_id=?1",
+                    [owner],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            crate::codex_meter::check_entry(
+                entry.as_ref().map(|e| e.0.as_str()),
+                runtime,
+                entry.as_ref().and_then(|e| e.1.as_deref()),
+            )?;
+        }
+
+        // The immutable seed authenticates the record. Use the stored native
+        // source and anchor for the same host checks as a full file replay.
+        let mut native = self
+            .conn
+            .prepare_cached(
+                "SELECT source_anchor, source, scope FROM requests
+             WHERE request_id=?1 AND run_id=?2 AND metric_mode='delta'",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut hosts = Vec::new();
+        for host in scope.bound_hosts()? {
+            let (anchor, source, kind) = native
+                .query_row(params![format!("{owner}:{}", host.record_id), owner], |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            let anchor = anchor.ok_or("missing_hosted_anchor")?;
+            if host
+                .native_source(Some(&anchor))
+                .is_none_or(|(s, k)| s != source || super::scope_str(k) != kind)
+            {
+                return Err("invalid_hosted_member".into());
+            }
+            hosts.push((host, anchor));
+        }
+        if !hosts.is_empty() {
+            crate::execution::check_host_sources(
+                runtime,
+                hosts.iter().map(|(m, anchor)| (*m, anchor.as_str())),
+                outcomes.clone(),
+            )?;
+        }
         crate::outcomes::check_bindings(
-            scope.bound_hosts()?,
+            hosts.iter().map(|(m, _)| *m),
             meters.iter().map(|(_, meter)| meter),
-            facts.iter().filter_map(|fact| match fact {
-                crate::schema::ExecutionFact::Outcome(outcome) => Some(outcome.as_ref()),
-                _ => None,
-            }),
+            outcomes,
         )
         .map_err(str::to_owned)
     }

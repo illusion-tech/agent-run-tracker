@@ -1222,6 +1222,11 @@ An explicit shared request contributes once to each recipient and once
 to a union. A pool contributes only when the selection contains all
 candidates. Comparison groups keep cross-boundary work separate. The
 original Run view, request keys and v1 rework bindings stay intact.
+For the current member total, walk the parent links of the owners still
+in scope. A Run without a reading leaves the total open unless an ancestor
+covers it or an agreed empty inventory proves the empty member set.
+This check leaves the assigned subtotal intact. It cannot restore the
+historical charge of an owner whose members have all moved away.
 See [member attribution](cli-design.md#member-attribution-and-corrections).
 
 #### Work analysis
@@ -1443,7 +1448,11 @@ can repeat, so timestamps alone cannot identify later receipts.
 The unordered incremental API requires the named initiations and evidence
 for each stated gap in the batch or the previous projection. Check the
 merged Run's tool graph against the verified hosting records and request
-digests or the corresponding meter scope before settling a gap. Reject a
+digests or the corresponding meter scope before settling a gap. Both
+readers check the native source, request scope, thread and root runtime
+against the same hosted graph. A delegated child can use another runtime.
+Check Codex meters against the CLI entry and any declared engine version.
+Recheck existing attempts when a later declaration arrives. Reject a
 contradiction in the same transaction. Recompute current reasons from
 the merged attempts on every update. Remove the scoped declaration only
 after all its members resolve. A later conflict restores that gap. Retain

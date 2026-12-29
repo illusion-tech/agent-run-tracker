@@ -166,7 +166,10 @@ impl Row {
 
     pub fn analysis_cost(&self) -> &CostEvidence {
         if self.member_work.revised {
-            &self.member_work.assigned.cost
+            self.member_work
+                .cost_lower_bound
+                .as_ref()
+                .unwrap_or(&self.member_work.assigned.cost)
         } else {
             &self.included.cost
         }
@@ -222,6 +225,13 @@ impl Row {
                 self.member_work.exact_request_count = None;
                 self.member_work.request_count_known = false;
             }
+            if self.member_work.total_tokens.is_none()
+                && self.member_work.assigned.cost.has_amounts()
+            {
+                let mut cost = self.member_work.assigned.cost.clone();
+                cost.withhold_exact();
+                self.member_work.cost_lower_bound = Some(cost);
+            }
             if self.member_work.boundary.requests > 0 {
                 self.warnings.insert("member_scope_boundary");
             }
@@ -264,7 +274,6 @@ impl Row {
             self.p50_ms = Some(self.delivery_ms[self.accepted.div_ceil(2) - 1]);
             self.p90_ms = Some(self.delivery_ms[self.accepted - self.accepted / 10 - 1]);
         }
-        let work = &self.member_work;
         let a = self.analysis_amount();
         self.per_accepted = a.tokens.or(a.observed_tokens).map(|n| Rate {
             numerator: n,
@@ -279,8 +288,7 @@ impl Row {
             self.per_accepted_cost = Some(CostRate {
                 numerator_usd: usd,
                 denominator: self.accepted,
-                lower_bound: c.estimated_cost_usd.is_none()
-                    || (work.revised && work.total_tokens.is_none()),
+                lower_bound: c.estimated_cost_usd.is_none(),
             });
         }
     }

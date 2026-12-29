@@ -227,17 +227,25 @@ impl<'a> Population<'a> {
         let nodes: Vec<_> = self.runs.iter().map(node).collect();
         let mut descendants = vec![None; nodes.len()];
         let mut blocks = Vec::new();
-        walk_forest(&nodes, &self.usage, |i, parent| {
-            let inherited = parent.and_then(|p| descendants[p]);
-            let block = inherited.unwrap_or_else(|| {
-                blocks.push(Vec::new());
-                blocks.len() - 1
-            });
-            blocks[block].push(i);
-            if inherited.is_some() || self.trees.contains_key(nodes[i].run_id) {
-                descendants[i] = Some(block);
-            }
-        });
+        walk_forest(
+            &nodes,
+            |i| {
+                self.usage
+                    .get(nodes[i].run_id)
+                    .is_some_and(RunUsage::covers_tree)
+            },
+            |i, parent, _| {
+                let inherited = parent.and_then(|p| descendants[p]);
+                let block = inherited.unwrap_or_else(|| {
+                    blocks.push(Vec::new());
+                    blocks.len() - 1
+                });
+                blocks[block].push(i);
+                if inherited.is_some() || self.trees.contains_key(nodes[i].run_id) {
+                    descendants[i] = Some(block);
+                }
+            },
+        );
         blocks
     }
 
@@ -381,10 +389,7 @@ impl<'a> Population<'a> {
             }
         }
         if !runs.is_empty() && partial {
-            totals.cost.estimated_cost_usd = None;
-            for basis_cost in totals.cost.cost_by_basis.values_mut() {
-                basis_cost.estimated_cost_usd = None;
-            }
+            totals.cost.withhold_exact();
         }
         row.included = totals;
         let subset = |select: &dyn Fn(&RunInfo) -> bool| {

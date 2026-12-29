@@ -2147,8 +2147,11 @@ All items must name the same repository.
   a matching independent inventory for the same population. A narrower
   slice cannot inherit a Run's proof. `total_tokens` stays null when an
   unresolved allocation or an out-of-scope measurement prevents a total.
-  A known subtotal can still be zero. Summaries, tree coverage and process
-  counters have no selectable request identities.
+  A known subtotal can still be zero. A Run without a reading can leave
+  `assigned.tokens` and its price known while `total_tokens` is null.
+  An agreed empty inventory can prove that no requests need assigning.
+  Summaries, tree coverage and process counters have no selectable
+  request identities.
 - `report runs X --run P` and `report breakdown X --by agent` show the
   storing Run and the effective executor. An agent is scoped to its Run.
   The executor's declared role and the observed phase are separate.
@@ -3006,6 +3009,14 @@ without a known list counts once per affected Run. Reasons can overlap.
 Each Run with an agreed inventory contributes its own missing and unexpected
 members, even if another Run has no usable inventory. A repeated claim
 for the same absent member counts once. Tree overlap counts affected parents.
+For `missing_compaction_response`, count distinct missing responses per Run.
+Two snapshots naming the same response contribute one gap. A later receipt
+removes only the matching gap.
+
+The older `request_coverage.gaps` describes the union of selected Runs.
+It can report `unexpected_members` only with a consistent inventory for
+every Run. If one Run lacks an inventory, inspect
+`metric_coverage.requests.reasons` for differences proven in other Runs.
 
 | Metric | Evidence and unit |
 | --- | --- |
@@ -3018,7 +3029,11 @@ for the same absent member counts once. Tree overlap counts affected parents.
 | `run_api_duration_ms`, `reported_wall_ms`, `reported_wait_ms` | API coverage, declared wall time and explicitly reported known wait, in milliseconds. Do not infer waiting time from gaps between Runs. |
 | `harness`, `runtime`, `model`, `provider_model` | Identified Runs, measurements with known runtime, attributable measurements and hosted records with provider-reported model. |
 
-The current `gap_reason` lists a code once. For an ended Run,
+The current `gap_reason` lists a code once. A start declaration of
+`pending_tool_result` or `unresolved_tool_results` limits tool results
+and times while the Run is open, even when every observed tool has a
+result. The latter appears as `unscoped_tool_gap` in the metrics.
+For an ended Run,
 `end_declaration` retains its end time, completeness, original reasons and
 any scoped tool counts. Doctor lists scoped originals in `end_declarations`.
 A matching later result can discharge one named attempt. The umbrella
@@ -3406,8 +3421,12 @@ When `member_scope` appears, all groups use the same member policy for
 the per-acceptance numerator, pricing and model outcome sample. A failed
 request moved from one group to another moves its sample with its cost.
 A shared request enters the union once. An item without Run evidence
-prevents an exact rate. Mixed token bases suppress aggregate token
-amounts without discarding independently priced USD evidence.
+prevents an exact rate. If a Run lacks both a usage reading and a
+covering tree, the assigned subtotal can remain exact while the group
+and union show lower bounds for tokens and USD per acceptance. Use
+`member_work.total_tokens` and each rate's `lower_bound` flag to tell
+them apart. Mixed token bases suppress aggregate token amounts without
+discarding independently priced USD evidence.
 Review `member_work.boundary`,
 unassigned work and `analysis.mixed_runtime` separately. The original
 `included` and label comparisons remain available. Evidence appended

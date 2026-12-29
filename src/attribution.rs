@@ -303,7 +303,7 @@ pub(crate) struct Header {
     pub start: Option<PublicAnchor>,
     pub(crate) parent: Option<String>,
     t3: bool,
-    runtime: Option<String>,
+    pub(crate) runtime: Option<String>,
     root: Option<PublicAnchor>,
 }
 
@@ -391,6 +391,10 @@ impl Run {
             }
         }
         Ok(self.hosts.values())
+    }
+
+    pub(crate) fn has_native_attempts(&self) -> bool {
+        !self.native_attempts.is_empty()
     }
 
     pub(crate) fn host(&self, id: &str) -> Option<&HostedMember> {

@@ -218,11 +218,29 @@ pub fn fact(event: &EventEnvelope) -> Option<&Fact> {
     }
 }
 
+/// A meter is a Codex CLI source even if a T3 launch uses the same provider.
+pub(crate) fn check_entry(
+    harness: Option<&str>,
+    runtime: Option<&str>,
+    version: Option<&str>,
+) -> Result<(), &'static str> {
+    if harness != Some(HARNESS) {
+        return Err("invalid_codex_entry");
+    }
+    if runtime.is_some_and(|r| r != crate::execution::CODEX)
+        || version.is_some_and(|v| v != VERSION)
+    {
+        return Err("conflicting_codex_meter");
+    }
+    Ok(())
+}
+
 pub(crate) fn check_run(records: &HashMap<String, EventEnvelope>) -> Result<(), &'static str> {
     if !records.values().any(|e| fact(e).is_some()) {
         return Ok(());
     }
-    let mut cli = false;
+    let mut harness = None;
+    let mut declaration = None;
     let mut start = None;
     let mut end = None;
     let mut cutoffs = vec![];
@@ -234,7 +252,7 @@ pub(crate) fn check_run(records: &HashMap<String, EventEnvelope>) -> Result<(), 
                 started_at_ms,
                 ..
             } => {
-                cli = harness_id == HARNESS;
+                harness = Some(harness_id.as_str());
                 start = Some(*started_at_ms);
             }
             EventPayload::RunEnded { ended_at_ms, .. } => end = Some(*ended_at_ms),
@@ -259,17 +277,18 @@ pub(crate) fn check_run(records: &HashMap<String, EventEnvelope>) -> Result<(), 
             } => (),
             EventPayload::ExecutionEvidence {
                 fact: ExecutionFact::RootRuntimeDeclared(root),
-            } if root.runtime_id == crate::execution::CODEX
-                && root.runtime_version.as_deref().is_none_or(|v| v == VERSION) => {}
+            } => declaration = Some(root),
             EventPayload::RequestCompleted { .. }
             | EventPayload::DesktopUsage { .. }
             | EventPayload::ExecutionEvidence { .. } => return Err("conflicting_codex_meter"),
             _ => (),
         }
     }
-    if !cli {
-        return Err("invalid_codex_entry");
-    }
+    check_entry(
+        harness,
+        declaration.map(|r| r.runtime_id.as_str()),
+        declaration.and_then(|r| r.runtime_version.as_deref()),
+    )?;
     if cutoffs.iter().any(|t| Some(*t) != start.zip(end)) {
         return Err("invalid_inventory_scope");
     }

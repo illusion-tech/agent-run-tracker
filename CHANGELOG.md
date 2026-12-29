@@ -33,12 +33,15 @@ are described on their GitHub Release pages.
   gap while preserving the original declaration. Use `pending_tool_result`
   for confirmed transcript ranges that have only pending tools.
 - **Read historical totals as bounds where evidence is incomplete** (#186).
-  Open Runs respect gaps declared at the start. An independent Run with
-  no usage reading can leave task and breakdown token and cost totals
-  null, with the observed amounts preserved. A parent tree summary can
-  still cover an empty child. Missing Run API readings and incomplete
-  comparison selections also limit duration totals. Affected counts now
-  distinguish missing requests and separate affected parent Runs.
+  Open Runs respect tool and usage gaps declared at the start. An independent
+  Run with no usage reading can leave task and breakdown token and cost
+  totals null. Comparisons can retain an exact assigned subtotal while
+  reporting tokens and cost per acceptance as lower bounds. A parent tree
+  summary can still cover an empty child. Missing Run API readings and
+  incomplete comparison selections also limit duration totals. Affected
+  counts distinguish missing requests, distinct missing compaction
+  responses and affected parent Runs. Repeated snapshots of one missing
+  response count once per Run.
 - **Keep open Codex Desktop calls** (#185). Direct imports now save each
   tool attempt as soon as it starts. Preview, import and task reports
   distinguish pending calls, outputs of unknown status and confirmed
@@ -131,8 +134,9 @@ are described on their GitHub Release pages.
   `run_ended` with `tool_gaps`. Run `art sync rebuild` for layout 50.
   When calling `TelemetryDb::ingest_events`, include the original call
   and its source bindings in the same batch or an earlier committed batch.
-  An orphan result or an inconsistent binding rejects the batch. File
-  replay checks scoped declarations at their position in the file.
+  An orphan result, a conflicting root runtime or a Codex CLI meter
+  used as evidence for a T3 tool rejects the batch. File replay checks
+  scoped declarations at their position in the file.
   Update Rust literals for `RunEnded`, transcript `Pending` and reports.
   See [compatibility](docs/compatibility.md#metric-coverage-and-end-declarations)
   for the new fields.
