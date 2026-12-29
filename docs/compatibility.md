@@ -224,7 +224,7 @@ is `request_coverage`, where `exact_request_count` is null and the nested
 surface missing assignments and unknown agents on historical members.
 Rebuilding preserves the native readings and cannot infer these links.
 
-The development reader accepts three additional v3 `execution_evidence`
+ART 0.12.0 accepts three additional v3 `execution_evidence`
 facts for T3 Runs. They are `run_inventory`, `codex_sampling` and
 `openai_response`. Rebuild earlier development caches even if no new
 facts have arrived. The reader never upgrades `raw_model_id` to provider
@@ -234,7 +234,7 @@ remains in legacy cohort comparisons. Direct imports keep their prior
 pricing rules. The documented [independent evidence procedure](cli-design.md#independent-request-evidence)
 requires a compatible writer, reader and validator.
 
-The development reader also accepts v3 `outcome` facts. Upgrade the
+ART 0.12.0 also accepts v3 `outcome` facts. Upgrade the
 writer, validator and reporting tools together before appending them.
 The private Antigravity launch schema version 2 leaves version 1
 request-only imports intact. Older status defaults stay on disk.
@@ -253,7 +253,7 @@ revert evidence. Code Mode result decoding still requires 0.180.0.
 Existing observations retain their meaning. Re-preview the source
 before adding newly supported evidence. Require
 `guarded_import.native_tools = "scoped_attempts"` on the Codex source. The member projection stores verified thread and position
-references. Layout 52 stores admission claims for shared prefixes,
+references. The cache stores admission claims for shared prefixes,
 direct and guarded tools, and planner evidence alongside per-task launch
 coverage. Rebuild even if you used an earlier development layout.
 Direct Desktop imports keep their ordinal keys. An existing ordinal
@@ -296,10 +296,10 @@ views propagate the same usage gaps. Rebuilding can clear a gap between
 two imports if a measured launch on another task explains it. An
 explicitly selected missing turn remains a gap. Neither operation
 changes the recorded requests. New hosted Claude message
-records use opaque IDs. Catalog 16 also reserves the corresponding
+records use opaque IDs. The claim catalog also reserves the corresponding
 digest when indexing direct transcript imports.
 
-The unreleased `codex_turn` format requires ordered `members`.
+The `codex_turn` format in 0.12.0 requires ordered `members`.
 New non-reverted turns also carry `prefix` pairs of blinded position and
 response evidence. Antigravity timeline receipts add optional `planner`
 witnesses. Upgrade all readers together. Rebuilding cannot recover the
@@ -391,8 +391,8 @@ Guarded Codex locators can now include the optional digest described above.
 Rust callers using `TelemetryDb::ingest_events` must supply the original
 call before or in the same batch as any update. A T3 locator with a
 Desktop digest also requires its native attempt in that batch or a
-previous one. Rebuild development caches from layouts 43 through 52
-before importing updates. Layout 52 retains the original direct
+previous one. Rebuild older caches before importing updates.
+The cache retains the original direct
 evidence, T3 call and attempt owners, verified rollback positions
 and the scope and digest of each identified native attempt. An orphan,
 a conflicting update or a second owner rejects the whole batch, even after

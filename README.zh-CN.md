@@ -14,7 +14,7 @@ ART 是一个命令行工具，从编程助手的本地日志中整理出答案�
 </picture>
 </p>
 
-ART 自己的开发也用 ART 记录。下面是 [#135][issue135] 的真实报告，这个 issue 为 ART 加上了“会话结束后再收尾 Run”的功能。图中省略了价格来源等 5 行，完整内容见图下的文字版。
+ART 自己的开发也用 ART 记录。下面是 [#135][issue135] 的真实报告，这个 issue 为 ART 加上了“会话结束后再收尾 Run”的功能。图中展示摘要。展开图下的文字版可查看完整报告，包括 429 条已观测请求的各项指标覆盖情况。
 
 <p align="center">
 <img src="docs/images/zh-CN/report.svg" alt="终端中的 ART 报告：issue #135 有两次 Run，都成功但记录有缺口；Token 总量未知，已观测输入 108,959,823、输出 415,511；估算费用已观测 35.4727098 美元；PR 返工 6 轮。">
@@ -28,6 +28,9 @@ ART  /  工作项  gh:illusion-tech/agent-run-tracker#135   [覆盖情况不确�
 记录覆盖        2 次 Run 中有 0 次记录完整  ·  0 次失败或取消
 Token 数        总量 未知
 已观测          输入 108,959,823 Token  ·  输出 415,511 Token
+指标完整度      请求数下界  ·  Token 下界  ·  费用下界  ·  已观测样本中，工具结果 426/426，请求延迟 404/429，模型归属 429/429
+按成员归属      gh:illusion-tech/agent-run-tracker#135  ·  已归属 ≥109,375,334 Token  ·  共享 0  ·  组内待分配 0  ·  未归属 0  ·  工具尝试 426
+归属缺口        待分配成员 0  ·  主体未知 855  ·  范围外记录 0
 
 运行 ──────── 显示 2/2   ·   告警显示 2/2
 ! run_01ma8vcbf2rcxby4d6x7cas3mv  research        succeeded / partial
@@ -36,16 +39,17 @@ Token 数        总量 未知
   └─ missing_response_records,missing_response,transcript_unrecorded_calls
 
 活动 ──────── 1 次 Run 未关联提交
-请求            总数 未知  ·  单次请求延迟未知
+请求            已见 429  ·  总数 未知  ·  单次请求延迟未知
 记录            429 条单次请求  ·  0 份快照  ·  0 条整轮用量  ·  0 条运行级记录
 估算费用        合计 未知 USD  ·  已观测 35.4727098 USD
 费用口径        pricelist_recomputed  ·  2026-12-23
-价格表          anthropic/claude-opus-5-5 @ 2026-12-03（standard_5m_cache）  ·  核对 2026-12-23  ·  注册表 0.11.0
+价格表          anthropic/claude-opus-5-5 @ 2026-12-03（standard_5m_cache）  ·  核对 2026-12-23  ·  注册表 0.12.0
 定价缺口        incomplete_usage
 模型            anthropic/claude-opus-5-5[xhigh]  ·  411 条记录
 模型            anthropic/claude-opus-5-5[high]  ·  18 条记录
 工具            426 次调用  ·  426 次尝试  ·  累计 1,704,018 ms
                 活动区间并集 1,699,798 ms
+请求结果        暂无已确认结果  ·  待定 0  ·  未知 429  ·  冲突 0
 PR 返工         0 个无返工  ·  1 个有返工  ·  0 个未知  ·  已观测 6 轮
 ```
 
@@ -57,27 +61,27 @@ PR 返工         0 个无返工  ·  1 个有返工  ·  0 个未知  ·  已�
 - **用了多少**：至少 1.09 亿个 Token，其中约 99% 是重复读取的缓存。按公开 API 价格估算，至少 35.47 美元，这不是实际账单。
 - **有多可信**：两次运行的日志都有缺口，所以总量写“未知”，只给出能核实的下限。每个缺口的原因列在对应的 Run 下面。
 
-支持 [Claude Code、Codex、GitHub Copilot、Antigravity、MiniMax Code、ZCode 和 OpenCode](#支持的工具)。ART 只核对记录，不评价代码质量。
+支持 [T3 Code 桌面端、Claude Code、Codex、GitHub Copilot、Antigravity、MiniMax Code、ZCode 和 OpenCode](#支持的工具)。ART 只核对记录，不评价代码质量。
 
 [安装](#安装) · [试用示例](#试用示例) · [用到自己的项目](#用到自己的项目) · [支持的工具](#支持的工具) · [数据与隐私](#数据与隐私)
 
 ## 安装
 
-**下载可执行文件。** [v0.11.0 发布页][release]提供 Windows（`x86_64`）和 Linux（`x86_64`、`aarch64`，glibc 2.35 或更高版本）的程序，解压后放到 `PATH` 中的目录即可。发行说明介绍了如何验证下载的文件。
+**下载可执行文件。** [v0.12.0 发布页][release]提供 Windows（`x86_64`）和 Linux（`x86_64`、`aarch64`，glibc 2.35 或更高版本）的程序，解压后放到 `PATH` 中的目录即可。发行说明介绍了如何验证下载的文件。
 
 **用 cargo-binstall 安装同一份程序：**
 
 ```sh
-cargo binstall --strategies crate-meta-data agent-run-tracker@0.11.0
+cargo binstall --strategies crate-meta-data agent-run-tracker@0.12.0
 ```
 
 **从源码安装，适用于 macOS 和其他系统。** 需要 Rust 1.100.0 或更高版本，以及 C 编译器和链接器：
 
 ```sh
-cargo install agent-run-tracker --version 0.11.0 --locked
+cargo install agent-run-tracker --version 0.12.0 --locked
 ```
 
-运行 `art --version`，输出以 `art 0.11.0` 开头就说明安装好了。
+运行 `art --version`，输出以 `art 0.12.0` 开头就说明安装好了。
 
 ## 试用示例
 
@@ -89,7 +93,7 @@ git -C laneflow-agent-runs switch --detach 3ab8b05dc3e64a6ed220f5bfb900636e795d7
 art --lang zh-CN --repo agent-run-tracker --data-repo laneflow-agent-runs report task 'gh:illusion-tech/agent-run-tracker#135'
 ```
 
-数据固定在这个提交，价格表随 `art 0.11.0` 固定，所以数字应与上面完全一致。要看最新记录，运行 `git -C laneflow-agent-runs switch main`。
+数据固定在这个提交，价格表随 `art 0.12.0` 固定，所以数字应与上面完全一致。要看最新记录，运行 `git -C laneflow-agent-runs switch main`。
 
 这个仓库使用 SHA-256 格式，旧版 Git 无法克隆。可以改为下载[同一提交的 ZIP][snapshot]，解压后把 `--data-repo` 的值换成解压出的目录 `laneflow-agent-runs-3ab8b05dc3e64a6ed220f5bfb900636e795d752a8209e7a55d0900a9b0231222`。准备好数据后，生成报告不需要联网，也不会读取你的日志。
 
@@ -183,6 +187,7 @@ art init --data-repo /path/to/agent-runs --repo widget
 
 | 工具 | 读取的日志 | 导入命令 |
 | --- | --- | --- |
+| T3 Code 桌面端 | 工作项时间线和已授权的 Codex、Claude Code 或 Antigravity 原生日志 | [`art ingest t3`](docs/cli-design.md#collect-a-t3-task-across-engines) |
 | Claude Code | 会话记录 | [`art ingest claude-code`](docs/sources/claude_code_transcript.md) |
 | Claude Code | OpenTelemetry 日志，与会话记录二选一 | [`art ingest claude-code-otel`](docs/sources/claude_code_otlp.md) |
 | Claude Code 云端会话，例如 Claude 项目线程 | 会话事件，在会话内读取 | [`art ingest claude-code-events`](docs/sources/claude_code_session_events.md) |
@@ -200,26 +205,25 @@ art init --data-repo /path/to/agent-runs --repo widget
 art registry lookup --harness "Codex"
 ```
 
-提供 `registry check --runtime` 的开发版可以记录根主体的引擎声明，并预览 T3 Code 桌面会话。
-读取文件前先[核对入口、引擎与来源](docs/cli-design.md#log-ingestion-art-ingest)。
-使用 Codex 0.180.0 时，可通过一条能与原生日志唯一匹配的 T3 活动记录[选定根会话中的一轮](docs/cli-design.md#select-a-codex-turn-from-t3)，
-直接预览已观测的 token 分项。进行中可先采集到已完成的条目，轮次结束后再补齐，重复导入不会重复统计。
-其他启动证据仍可按[预览复核流程](docs/cli-design.md#guarded-t3-imports)导入。
-在 T3 中[切换执行引擎](docs/cli-design.md#collect-a-t3-task-across-engines)时，可用 `ingest t3` 将 Codex、Claude Code、Antigravity 各段用量归入同一工作项。
-仅切换模型或从评审转为修复时，沿用已核实的原会话。根引擎、提供方实例或原生会话发生变化时，新建一个 ART Run。
-原主体已经交出控制权但日志仍在写入时，Agent 可凭证据预览并确认 `run handoff`。晚到的结果仍归原 Run。
-漏记的历史工作可用 `run backfill` 登记后再单独导入用量。提供已授权的完整转录和 ACP 服务端日志后，ART 会自动关联 Antigravity 的响应。
-Codex 中断前已核实的用量仍会保留，漏采时总量保持未知。Agent 可以在早期轮次移出窗口前[分批采集](skills/agent-run-tracker/references/ingestion.md#long-t3-threads)，无需用户在每次切换时手动登记。ART 不会在后台自动读取日志。
-用 `report breakdown --by runtime` 或 `--by agent` 查看各引擎或执行主体的投入。
-已有上游独立清单或 OpenAI 响应回执时，可[预览补证结果](docs/cli-design.md#independent-request-evidence)，
-核对请求是否收齐，以及提供方实报的执行模型。回执可以补齐用量，同一请求仍只计一次。
-Antigravity 启动证据 v2 还可保留等待结果的工具尝试。用 `report task` 查看[请求结果和重试](docs/cli-design.md#request-outcomes-and-retries)。
-成功率只统计已确认终态的请求。证据不全时报告会标明样本范围，并单列未决尝试。
-用 `report task 工作项ID --members` 分开查看保存记录的 Run、实际执行者和每笔工作的归属。
-可[预览并更正归属](docs/cli-design.md#member-attribution-and-corrections)，原始请求保持不变。
-[沿交接记录追踪产出](docs/cli-design.md#work-results-and-handoffs)，分别核对谁交付、是否采用、谁独立验收。
-按提供方实报计算的估价与配置、请求情景的假设估价分列。
-发布前请核对整份文件涉及的工作项。0.11.0 尚未登记该入口。
+### 在 T3 中跨引擎跟踪同一工作项
+
+用 [`art ingest t3`](docs/cli-design.md#collect-a-t3-task-across-engines) 预览 T3 Code 桌面端的工作项，再导入每段已核实的记录。
+引擎、提供方实例或原生会话发生变化时，新建一个 Run。仅切换模型或工作阶段时，可以沿用已核实的原会话。
+Agent 可以在早期轮次移出 T3 历史窗口前[分批采集](skills/agent-run-tracker/references/ingestion.md#long-t3-threads)。ART 不会在后台自动读取日志。
+
+读取日志前先[核对入口、引擎与来源](docs/cli-design.md#log-ingestion-art-ingest)。
+使用 Codex 0.180.0 时，可用匹配的 T3 活动记录[选定根会话中的一轮](docs/cli-design.md#select-a-codex-turn-from-t3)，
+先采集到已完成的条目，轮次结束后再补齐。中断前已观测的用量仍会保留。
+提供已授权的完整转录和 ACP 服务端日志后，ART 可自动关联 Antigravity 的响应。其他启动记录见[预览复核流程](docs/cli-design.md#guarded-t3-imports)。
+
+原执行者交出控制权后，可预览并确认 `run handoff`。晚到的结果仍归原 Run。
+漏记的工作可先用 `run backfill` 登记历史区间，再单独导入用量。
+
+用 `report breakdown --by runtime` 或 `--by agent` 比较各引擎或执行主体的投入。
+[独立证据](docs/cli-design.md#independent-request-evidence)可以帮助发现漏记的请求，或补齐用量而不重复计数。
+用 `report task` 查看[请求结果和重试](docs/cli-design.md#request-outcomes-and-retries)，成功率只统计已确认的结果。
+用 `report task 工作项ID --members` [核对工作归属](docs/cli-design.md#member-attribution-and-corrections)，
+[跟踪交付与审阅](docs/cli-design.md#work-results-and-handoffs)。发布前请核对整份文件涉及的工作项。
 
 ## 数据与隐私
 
@@ -263,7 +267,7 @@ Antigravity 启动证据 v2 还可保留等待结果的工具尝试。用 `repor
 [runs]: https://github.com/illusion-tech/laneflow-agent-runs
 [snapshot]: https://github.com/illusion-tech/laneflow-agent-runs/archive/3ab8b05dc3e64a6ed220f5bfb900636e795d752a8209e7a55d0900a9b0231222.zip
 [finish]: skills/agent-run-tracker/references/ingestion.md#finish-once
-[release]: https://github.com/illusion-tech/agent-run-tracker/releases/tag/v0.11.0
+[release]: https://github.com/illusion-tech/agent-run-tracker/releases/tag/v0.12.0
 [releases]: https://github.com/illusion-tech/agent-run-tracker/releases
 [claude]: skills/agent-run-tracker/references/sources/claude_code_transcript.md
 [recovery]: docs/cli-design.md#startup-and-failure-recovery

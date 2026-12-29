@@ -21,8 +21,8 @@ filling the gap with an estimate.
 
 We track the development of ART with ART. This is the real report for
 [#135][issue135], the issue that added a way to finish a Run after its session
-has ended. The picture leaves out 5 lines, such as the price source; the text
-version below it is complete.
+has ended. Expand the text below the picture for the complete report,
+including coverage of the 429 observed requests.
 
 <p align="center">
 <img src="docs/images/en/report.svg" alt="ART report in a terminal: issue #135 has two Runs, both succeeded with gaps in their records. The token total is unknown; 108,959,823 input and 415,511 output tokens were observed, with an estimated cost of 35.4727098 USD and 6 rework rounds.">
@@ -36,6 +36,9 @@ ART  /  TASK  gh:illusion-tech/agent-run-tracker#135   [UNCERTAIN]
 Coverage        0 / 2 runs complete  ·  0 failed or cancelled
 Tokens          unknown total
 Observed        108,959,823 input tokens  ·  415,511 output tokens
+Metrics         Requests lower bound  ·  Tokens lower bound  ·  Cost lower bound  ·  Observed coverage for tool results 426/426, latency 404/429, model 429/429
+Member work     gh:illusion-tech/agent-run-tracker#135  ·  ≥109,375,334 tokens  ·  0 shared  ·  0 pending allocation  ·  0 unassigned  ·  Tool attempts 426
+Member gaps     Pending allocation 0  ·  Unknown agent 855  ·  Outside member scope 0
 
 RUNS ──────── 2/2 shown   ·   warnings 2/2 shown
 ! run_01ma8vcbf2rcxby4d6x7cas3mv  research        succeeded / partial
@@ -44,16 +47,17 @@ RUNS ──────── 2/2 shown   ·   warnings 2/2 shown
   └─ missing_response_records,missing_response,transcript_unrecorded_calls
 
 ACTIVITY ──────── 1 run without commits
-Requests        unknown total  ·  per-request latency unknown
+Requests        429 observed  ·  unknown total  ·  per-request latency unknown
 Records         429 single-request  ·  0 snapshots  ·  0 turn records  ·  0 run-level
 Estimated cost  unknown USD total  ·  35.4727098 USD observed
 Cost basis      pricelist_recomputed  ·  2026-12-23
-Pricelist       anthropic/claude-opus-5-5 @ 2026-12-03 (standard_5m_cache)  ·  checked 2026-12-23  ·  registry 0.11.0
+Pricelist       anthropic/claude-opus-5-5 @ 2026-12-03 (standard_5m_cache)  ·  checked 2026-12-23  ·  registry 0.12.0
 Pricing gaps    incomplete_usage
 Model           anthropic/claude-opus-5-5[xhigh]  ·  411 records
 Model           anthropic/claude-opus-5-5[high]  ·  18 records
 Tools           426 calls  ·  426 attempts  ·  1,704,018 ms cumulative
                 1,699,798 ms active union
+Request results No confirmed results  ·  0 pending  ·  429 unknown  ·  0 conflicting
 PR rework       0 zero rounds  ·  1 reworked  ·  0 unknown  ·  6 observed rounds
 ```
 
@@ -70,14 +74,14 @@ What it tells you:
   "unknown" and the report gives only the lower bound it can verify. The reasons
   are listed under each run.
 
-ART supports [Claude Code, Codex, GitHub Copilot, Antigravity, MiniMax Code, ZCode and OpenCode](#supported-tools).
+ART supports [T3 Code Desktop, Claude Code, Codex, GitHub Copilot, Antigravity, MiniMax Code, ZCode and OpenCode](#supported-tools).
 It checks records and does not judge code quality.
 
 [Install](#install) · [Try it](#try-it) · [Use it in your project](#use-it-in-your-project) · [Supported tools](#supported-tools) · [Data and privacy](#data-and-privacy)
 
 ## Install
 
-**Download a binary.** The [v0.11.0 release][release] has executables for
+**Download a binary.** The [v0.12.0 release][release] has executables for
 Windows (`x86_64`) and Linux (`x86_64` and `aarch64`, glibc 2.35 or later).
 Extract one into a directory on your `PATH`. The release notes show how to
 verify the download.
@@ -85,17 +89,17 @@ verify the download.
 **Install the same binary with cargo-binstall:**
 
 ```sh
-cargo binstall --strategies crate-meta-data agent-run-tracker@0.11.0
+cargo binstall --strategies crate-meta-data agent-run-tracker@0.12.0
 ```
 
 **Build from source, on macOS and other systems.** You need Rust 1.100.0 or
 later, a C compiler and a linker:
 
 ```sh
-cargo install agent-run-tracker --version 0.11.0 --locked
+cargo install agent-run-tracker --version 0.12.0 --locked
 ```
 
-ART is ready when `art --version` prints a line that starts with `art 0.11.0`.
+ART is ready when `art --version` prints a line that starts with `art 0.12.0`.
 
 ## Try it
 
@@ -109,7 +113,7 @@ git -C laneflow-agent-runs switch --detach 3ab8b05dc3e64a6ed220f5bfb900636e795d7
 art --lang en --repo agent-run-tracker --data-repo laneflow-agent-runs report task 'gh:illusion-tech/agent-run-tracker#135'
 ```
 
-This commit fixes the data and `art 0.11.0` fixes the price list, so your numbers
+This commit fixes the data and `art 0.12.0` fixes the price list, so your numbers
 should match the report exactly. For the latest records, run
 `git -C laneflow-agent-runs switch main`.
 
@@ -236,6 +240,7 @@ itself.
 
 | Tool | Log | Import command |
 | --- | --- | --- |
+| T3 Code Desktop | Task timeline and authorized native logs from Codex, Claude Code or Antigravity | [`art ingest t3`](docs/cli-design.md#collect-a-t3-task-across-engines) |
 | Claude Code | Session transcript | [`art ingest claude-code`](docs/sources/claude_code_transcript.md) |
 | Claude Code | OpenTelemetry logs, instead of the transcript | [`art ingest claude-code-otel`](docs/sources/claude_code_otlp.md) |
 | Claude Code in the cloud, such as a Claude project thread | Session events, read in the session | [`art ingest claude-code-events`](docs/sources/claude_code_session_events.md) |
@@ -254,43 +259,36 @@ your tool before you import. To find the identifier for `--harness`:
 art registry lookup --harness "Codex"
 ```
 
-Development builds with `registry check --runtime` can also record a
-root engine declaration and preview a T3 Code Desktop session. Check
-[the host and source combination](docs/cli-design.md#log-ingestion-art-ingest)
-before reading a file. With Codex 0.180.0, a matching T3 activity item can
+### Follow one task across engines in T3
+
+Use [`art ingest t3`](docs/cli-design.md#collect-a-t3-task-across-engines)
+to preview a T3 Code Desktop task, then import each verified segment.
+Start a new Run when the engine, provider instance or native session
+changes. A model or phase change alone can stay in the same verified
+session. Your agent can [collect in batches](skills/agent-run-tracker/references/ingestion.md#long-t3-threads)
+before launches leave the T3 history window. ART runs no background service.
+
+Check [the host, engine and source](docs/cli-design.md#log-ingestion-art-ingest)
+before reading logs. On Codex 0.180.0, a matching T3 activity item can
 [select one root turn](docs/cli-design.md#select-a-codex-turn-from-t3).
-Preview the observed token counts, collect a running turn through a
-completed item and import the remainder once the turn ends. See
-[guarded T3 imports](docs/cli-design.md#guarded-t3-imports) for other
-launch records. Antigravity version 2 evidence also covers pending tools.
-When you [switch engines in T3](docs/cli-design.md#collect-a-t3-task-across-engines),
-use `ingest t3` to collect Codex, Claude Code and Antigravity segments
-under one task. Start a new ART Run when the engine, provider instance
-or native session changes. Keep a verified session when only the model or
-the phase changes. Once control is released, the agent can preview and
-confirm `run handoff` while the old log is still being written. Keep late
-results with the original Run. For missed work, register the historical
-interval with `run backfill` before importing usage separately.
-ART can match Antigravity steps automatically
-from an authorized full transcript and ACP server log. Interrupted Codex
-turns retain observed usage. Missing turns keep the total unknown.
-The agent can [collect in batches](skills/agent-run-tracker/references/ingestion.md#long-t3-threads)
-before older launches leave the host window. No background service runs.
-Compare the work with `report breakdown --by runtime` or `--by agent`.
-If an independent upstream inventory or an OpenAI response receipt is
-available, [preview the evidence](docs/cli-design.md#independent-request-evidence)
-to check whether any requests are still missing and which model the provider
-reported. The receipt can fill missing usage without counting another call.
-Use `report task` to check [request outcomes and retries](docs/cli-design.md#request-outcomes-and-retries).
-The success rate covers confirmed results only. The report flags incomplete
-coverage and counts unresolved attempts separately.
-Use `report task TASK_ID --members` to distinguish the storing Run from
-the executor. [Review and correct individual assignments](docs/cli-design.md#member-attribution-and-corrections)
-without copying requests. [Follow an output through a handoff](docs/cli-design.md#work-results-and-handoffs)
-to see who delivered it, whether it was adopted and who reviewed it.
-Compare provider-based estimates separately from configuration scenarios.
-Check the whole publication scope before sharing.
-Version 0.11.0 lacks this entry surface.
+Collect through a completed item, then import the rest after the turn
+ends. ART retains observed usage after an interruption. For Antigravity,
+an authorized full transcript and ACP server log can identify responses
+automatically. See [guarded imports](docs/cli-design.md#guarded-t3-imports)
+for other launch records.
+
+After the old executor releases control, preview and confirm `run handoff`.
+Late results stay with the original Run. For missed work, use `run backfill`
+to register the historical interval, then import usage separately.
+
+Use `report breakdown --by runtime` or `--by agent` to compare effort.
+[Independent evidence](docs/cli-design.md#independent-request-evidence)
+can identify missing requests or fill in usage without counting a request
+twice. Check [outcomes and retries](docs/cli-design.md#request-outcomes-and-retries)
+in `report task`. Success rates cover confirmed results only.
+Use `report task TASK_ID --members` to [verify who did the work](docs/cli-design.md#member-attribution-and-corrections)
+and [follow a delivery through review](docs/cli-design.md#work-results-and-handoffs).
+Review the full publication scope before sharing.
 
 ## Data and privacy
 
@@ -343,7 +341,7 @@ credentials out of it.
 [runs]: https://github.com/illusion-tech/laneflow-agent-runs
 [snapshot]: https://github.com/illusion-tech/laneflow-agent-runs/archive/3ab8b05dc3e64a6ed220f5bfb900636e795d752a8209e7a55d0900a9b0231222.zip
 [finish]: skills/agent-run-tracker/references/ingestion.md#finish-once
-[release]: https://github.com/illusion-tech/agent-run-tracker/releases/tag/v0.11.0
+[release]: https://github.com/illusion-tech/agent-run-tracker/releases/tag/v0.12.0
 [releases]: https://github.com/illusion-tech/agent-run-tracker/releases
 [claude]: skills/agent-run-tracker/references/sources/claude_code_transcript.md
 [recovery]: docs/cli-design.md#startup-and-failure-recovery
