@@ -1145,6 +1145,9 @@ pub fn parse(
         anchor: &anchor,
     };
     let mut parsed = Parsed::default();
+    if !stretches.is_empty() {
+        parsed.preview.observe_session(&session);
+    }
     for stretch in &stretches {
         let split = split(&stretch.events);
         parsed.diagnostics.interrupted_turns += split

@@ -59,12 +59,15 @@ impl AnchorResolver {
         Ok(())
     }
 
-    pub(crate) fn alias(&self, source: &str) -> Option<PublicAnchor> {
+    pub(crate) fn selected(&self) -> Option<&str> {
         self.native
             .as_deref()
             .or(self.explicit.as_deref())
             .filter(|v| !v.is_empty())
-            .map(|v| PublicAnchor::derive(source, v))
+    }
+
+    pub(crate) fn alias(&self, source: &str) -> Option<PublicAnchor> {
+        self.selected().map(|v| PublicAnchor::derive(source, v))
     }
 
     /// Public anchor for identities and counter streams.
@@ -72,14 +75,9 @@ impl AnchorResolver {
     /// # Errors
     /// Fails when neither the log nor the command supplies an anchor.
     pub(crate) fn public(&self) -> Result<PublicAnchor, String> {
-        self.native
-            .as_deref()
-            .or(self.explicit.as_deref())
-            .filter(|anchor| !anchor.is_empty())
-            .map(|anchor| PublicAnchor::derive(self.source, anchor))
-            .ok_or_else(|| {
-                "日志未提供上游会话 ID，请使用 --source-anchor 指定 (missing_source_anchor)".into()
-            })
+        self.alias(self.source).ok_or_else(|| {
+            "日志未提供上游会话 ID，请使用 --source-anchor 指定 (missing_source_anchor)".into()
+        })
     }
 }
 

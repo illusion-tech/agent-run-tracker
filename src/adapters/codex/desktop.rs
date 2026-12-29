@@ -1031,6 +1031,9 @@ impl<'a> Rollout<'a> {
         if let Some(native) = self.session.as_ref().or(self.native_session.as_ref()) {
             self.anchor.observe(native)?;
         }
+        if let Some(id) = self.anchor.selected() {
+            self.preview.observe_session(id);
+        }
         match self.anchor.public() {
             Ok(anchor) => {
                 diag.source_anchor = Some(anchor.to_string());

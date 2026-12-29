@@ -7,6 +7,12 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// The session identity shared by registration and the selected source.
+/// Request keys keep their own adapter-specific anchor namespaces.
+pub fn session_anchor(native: &str) -> PublicAnchor {
+    PublicAnchor::derive("art-session-v1", native)
+}
+
 /// Inclusive interval in a named upstream stream. Both references are
 /// opaque. The source is stable across snapshots of the same stream.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -79,6 +79,7 @@ impl Input {
     pub fn read(
         target: &RunTarget,
         log: &SourceLog<'_>,
+        session_selector: Option<&str>,
         snapshot: Option<&str>,
         cli: &GlobalOpts,
     ) -> Result<Option<Self>, CliError> {
@@ -105,9 +106,12 @@ impl Input {
         {
             return Err(error(cli, "backfill_requires_jsonl"));
         }
+        // Selectors can narrow a registered log, never change its session.
         if log
             .source_anchor
-            .is_some_and(|s| session(s) != registration.session)
+            .into_iter()
+            .chain(session_selector)
+            .any(|s| session_anchor(s) != registration.session)
         {
             return Err(error(cli, "backfill_session_mismatch"));
         }
@@ -129,25 +133,23 @@ impl Input {
 
     pub fn check_selection(
         &self,
-        log: &SourceLog<'_>,
+        sel: &Selection,
         source: &SourceOutput,
         cli: &GlobalOpts,
     ) -> Result<(), CliError> {
-        // The same bytes under another brain/<conversation> directory would
-        // otherwise acquire a fresh request key and another verified receipt.
-        // Check the exact anchor used by the parser without resolving the path again.
-        if matches!(log.adapter, CliAdapterKind::Antigravity)
-            && source
-                .antigravity_anchor
-                .as_deref()
-                .is_none_or(|id| session(id) != self.registration.session)
-        {
-            return Err(error(cli, "backfill_session_mismatch"));
+        use agent_run_tracker::adapters::preview::Session;
+        // Only the adapter knows which native session its records belong to.
+        // Neither a matching digest nor a supplied selector proves that fact.
+        match &source.preview.session {
+            Session::One(id) if id == &self.registration.session => {}
+            Session::One(_) => return Err(error(cli, "backfill_session_mismatch")),
+            Session::Missing | Session::Multiple => {
+                return Err(error(cli, "unverified_backfill_session"));
+            }
         }
         let Some(diag) = &source.codex else {
             return Ok(());
         };
-        let sel = &log.selection;
         if sel.from_ordinal.into_iter().chain(sel.to_ordinal).any(|n| {
             !diag
                 .first_ordinal

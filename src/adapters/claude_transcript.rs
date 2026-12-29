@@ -825,6 +825,9 @@ pub fn parse_with_logs(
         requests_after |= after(attempt.at_ms);
     }
     let mut preview = super::preview::Evidence::default();
+    for session in anchors.keys() {
+        preview.observe_session(session);
+    }
     let version_at = |position: usize| records[position].get("version").and_then(Value::as_str);
     let mut out: Vec<(usize, EventEnvelope)> = Vec::new();
     let mut pending = Pending::default();

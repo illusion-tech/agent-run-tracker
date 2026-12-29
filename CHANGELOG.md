@@ -16,10 +16,11 @@ are described on their GitHub Release pages.
   without moving the active pointer or changing Git history. Both commands
   require explicit evidence. Import usage separately. Start receipts now
   include registration time and month. Ordinary backfill imports use only
-  the original verified JSONL lines. Antigravity also checks the resolved
-  conversation ID to prevent double counting a copy in another session's
-  directory. Reports flag historical measurements without a matching import
-  receipt.
+  the original verified JSONL lines. The adapter must identify exactly
+  the registered session. This prevents double counting a copy in another
+  Antigravity conversation directory or a different Copilot conversation
+  selected from a shared export. Reports flag historical measurements
+  without a matching import receipt.
 - **Read historical times separately** (#187). Existing reports can now
   flag a sample entirely before registration or a base commit also linked
   as output. The original records, roles and charges stay intact. Reports
@@ -165,8 +166,8 @@ are described on their GitHub Release pages.
   v3 `run_registration` and `backfill_import` evidence. Older writers can
   ignore an interrupted ticket. Finish a pending transfer with the same
   build. Run `art sync rebuild` for layout 55. Rebuilding updates timing and
-  leaves historical measurements intact. It cannot detect earlier imports
-  from a wrong Antigravity directory because private paths are never stored.
+  leaves historical measurements intact. It cannot detect a wrong directory
+  or session selection in earlier imports from the stored receipts alone.
   Rust callers should check the [API changes](docs/compatibility.md#run-handoff-and-retrospective-registration).
 - **Upgrade before publishing new coverage evidence** (#186). Upgrade
   readers, validators and the data repository's CI pin before publishing
