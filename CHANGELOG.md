@@ -5,6 +5,15 @@ the notes of that version's GitHub Release; the release workflow adds the
 installation steps and the commit it published from. Releases before 0.3.3
 are described on their GitHub Release pages.
 
+## Unreleased
+
+- **Collect later Codex turns after a T3 disconnect** (#194). ART 0.12.0
+  could reject every later turn in the same session when an earlier
+  turn lacked an end event. Both T3 import paths can now select a later
+  turn once a separate, fully verified turn has closed in between.
+  Preview the original authorized log again. Existing Runs and gaps
+  stay unchanged until you import additional evidence.
+
 ## 0.12.0
 
 ### Highlights

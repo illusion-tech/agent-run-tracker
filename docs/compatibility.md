@@ -1,8 +1,8 @@
 # Compatibility and upgrades
 
 Use the [release notes](../CHANGELOG.md) for the changes in each version.
-This guide covers the upgrade to ART 0.12.0, including records written
-by 0.11.0 and data collected with early T3 builds.
+This guide covers the upgrade to ART 0.12.0 and subsequent fixes,
+including records written by 0.11.0 and data collected with early T3 builds.
 
 ## Upgrades move forward
 
@@ -85,6 +85,7 @@ fields can still contain zero when no timing was measured.
 | A call, compaction marker or identity was never recorded | Preview the original authorized file and range. Append verified evidence to the original Run where supported. |
 | A caller selected the wrong backfill session | Check the original session and selection. The public receipt alone cannot reconstruct the private selection. |
 | Owners, revisions or response identities disagree | Reconcile the source copies before combining them. Validation and rebuild cannot safely choose a winner by file order. |
+| ART 0.12.0 rejected a later Codex turn after a T3 disconnect | [Check for an intervening closed root](sources/codex_desktop_jsonl.md#earlier-disconnects) and preview the original authorized session again. A rebuild cannot add the missing requests or change an end declaration. |
 | An early T3 trial lacks required members or merges disconnected segments | Recollect authorized sources in a fresh trial data root. Use one Run per verified segment. |
 
 ### Run handoff and retrospective registration

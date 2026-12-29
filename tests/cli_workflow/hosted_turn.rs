@@ -1023,3 +1023,188 @@ fn compaction_reasons_count_distinct_missing_responses_across_snapshots() {
         );
     }
 }
+
+fn turns_after_disconnect() -> Vec<Value> {
+    let mut log = rows();
+    log.splice(
+        1..1,
+        [
+            event(1, "task_started", "private-lost"),
+            usage(2, "private-lost", "private-lost-response"),
+        ],
+    );
+    for (n, row) in log.iter_mut().enumerate() {
+        row["ordinal"] = json!(n);
+    }
+    log
+}
+
+// A historical disconnect is followed by a complete, unrelated Codex turn.
+// The same target must be selected by the single-turn and timeline paths.
+#[test]
+fn historical_disconnect_before_a_closed_neighbor_does_not_hide_a_later_turn() {
+    let (w, id) = started("historical-disconnect");
+    let mut log = turns_after_disconnect();
+    for row in &mut log {
+        // Codex can omit thread_id on root start/end events.
+        if matches!(
+            row["payload"]["type"].as_str(),
+            Some("task_started" | "task_complete")
+        ) {
+            row["payload"].as_object_mut().unwrap().remove("thread_id");
+        }
+    }
+    source(&w, &log);
+    let p = proof(&id, true);
+    let file = w.runs().join(format!("{id}.jsonl"));
+    let before = fs::read(&file).unwrap();
+    let dry = success(read(&w, &id, &p, None, &[]));
+    assert_eq!(
+        dry["binding"]["codex_turn"],
+        json!({"from":6,"to":10,"active_prefix":false})
+    );
+    assert_eq!(dry["requests"], 2);
+    let mut launch = p["run"].clone();
+    launch["providerInstanceId"] = json!("codex");
+    launch["fileIndex"] = json!(0);
+    let evidence = json!({
+        "schema_version":5,"run_id":id,
+        "thread":{"threadId":ROOT,"activeRunId":null,"runCount":7},
+        "fromOrdinal":7,"toOrdinal":7,"recentRuns":[launch],"items":[p["item"]]
+    });
+    let timeline = |key| {
+        super::super::timeline::ingest(&w, std::slice::from_ref(&id), &evidence, &["cx.jsonl"], key)
+    };
+    let planned = success(timeline(None));
+    assert_eq!(planned["turns"][0]["requests"], 2);
+    assert_eq!(fs::read(&file).unwrap(), before);
+
+    // A new reference to the interrupted turn invalidates both write paths.
+    let key = Some(planned["selection"].as_str().unwrap());
+    let selection = Some(dry["selection"].as_str().unwrap());
+    log.push(event(14, "item_started", "private-lost"));
+    source(&w, &log);
+    reject(read(&w, &id, &p, selection, &[]), "unverified_codex_turn");
+    reject(timeline(key), "unverified_codex_turn");
+    assert_eq!(fs::read(&file).unwrap(), before);
+
+    log.pop();
+    source(&w, &log);
+    success(timeline(key));
+    assert_eq!(success(timeline(key))["events_written"], 0);
+    assert_eq!(task(&w)["request_coverage"]["observed_request_count"], 2);
+}
+
+#[test]
+fn historical_disconnect_keeps_active_prefix_and_settles_only_the_selected_turn() {
+    let (w, id) = started("historical-prefix");
+    let mut log = turns_after_disconnect();
+    log[5] = event(5, "turn_aborted", "prior");
+    source(&w, &log[..10]);
+    let running = proof(&id, false);
+    let dry = success(read(&w, &id, &running, None, &[]));
+    assert_eq!(
+        dry["binding"]["codex_turn"],
+        json!({"from":6,"to":8,"active_prefix":true})
+    );
+    assert_eq!(dry["requests"], 1);
+    let key = Some(dry["selection"].as_str().unwrap());
+    success(read(&w, &id, &running, key, &[]));
+
+    source(&w, &log);
+    let closed = proof(&id, true);
+    reject(read(&w, &id, &closed, key, &[]), "stale_selection");
+    let full = success(read(&w, &id, &closed, None, &[]));
+    let key = Some(full["selection"].as_str().unwrap());
+    success(read(&w, &id, &closed, key, &[]));
+    assert_eq!(
+        success(read(&w, &id, &closed, key, &[]))["events_written"],
+        0
+    );
+    close(&w);
+    rebuild(&w);
+    assert_eq!(task(&w)["total_tokens"], 800);
+}
+
+#[test]
+fn historical_disconnect_needs_an_independent_contiguous_root() {
+    let (w, id) = started("historical-identity");
+    let p = proof(&id, true);
+    let file = w.runs().join(format!("{id}.jsonl"));
+    let before = fs::read(&file).unwrap();
+    let rejects = |log: &[Value]| {
+        source(&w, log);
+        reject(read(&w, &id, &p, None, &[]), "unverified_codex_turn");
+    };
+    for (i, field, value) in [
+        (1, "root_turn_id", "another"),
+        (2, "thread_id", "other"),
+        (3, "thread_id", "other"),
+        (4, "session_id", "other"),
+        (4, "root_turn_id", "another"),
+        (5, "root_turn_id", "another"),
+        (11, "root_turn_id", "private-lost"),
+        (12, "root_turn_id", "private-lost"),
+    ] {
+        let mut log = turns_after_disconnect();
+        log[i]["payload"][field] = json!(value);
+        rejects(&log);
+    }
+    let mut log = turns_after_disconnect();
+    log.remove(4); // Hole between the intermediate start and terminal.
+    rejects(&log);
+    log.drain(3..5); // No intermediate turn at all.
+    rejects(&log);
+    assert_eq!(fs::read(&file).unwrap(), before);
+}
+
+#[test]
+fn historical_disconnect_cannot_mask_overlap_or_duplicate_ownership() {
+    let (w, id) = started("historical-overlap");
+    let p = proof(&id, true);
+    let file = w.runs().join(format!("{id}.jsonl"));
+    let before = fs::read(&file).unwrap();
+    for (i, row, reason) in [
+        (
+            5,
+            usage(5, "prior", "private-late-neighbor"),
+            "unverified_codex_turn",
+        ),
+        (
+            5,
+            event(5, "task_complete", "wrong"),
+            "unverified_codex_turn",
+        ),
+        (
+            4,
+            usage(4, "private-lost", "private-reappears"),
+            "unverified_codex_turn",
+        ),
+        (
+            3,
+            event(3, "task_started", "private-lost"),
+            "unverified_codex_turn",
+        ),
+        (
+            12,
+            usage(12, "private-lost", "private-after"),
+            "unverified_codex_turn",
+        ),
+        (
+            12,
+            json!({"ordinal":12,"type":"turn_context","payload":{"turn_id":"private-lost"}}),
+            "unverified_codex_turn",
+        ),
+        (
+            7,
+            usage(7, TURN, "private-lost-response"),
+            "evidence_response_mismatch",
+        ),
+    ] {
+        let mut log = turns_after_disconnect();
+        log[i] = row;
+        source(&w, &log);
+        reject(read(&w, &id, &p, None, &[]), reason);
+    }
+    assert_eq!(fs::read(&file).unwrap(), before);
+}
