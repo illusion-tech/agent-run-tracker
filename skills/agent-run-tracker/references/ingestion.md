@@ -8,7 +8,9 @@ IDs and local diagnostics private.
 
 ## Choose a reader
 
-Use the [checked harness ID](../SKILL.md#check-identity-offline).
+Use the [checked harness ID](../SKILL.md#check-identity-offline). For
+T3 Code Desktop, go directly to [hosted requests](#hosted-t3-requests).
+The table below is for direct imports.
 
 ```sh
 art --json ingest capabilities --harness "$harness"
@@ -49,20 +51,34 @@ until the primary has been registered.
 
 ## Hosted T3 requests
 
-Check the release and data pin first. Use an explicit verified Run,
-`--repo` and `--data-repo` with both commands. For an older month also
-pass `--year-month`. Get permission to read the full file including the
-prefix and any later records used to correlate results. T3 enables no
-automatic directory search.
+Verify the installed release and the data repository pin. Check the
+actual engine for each segment. This example uses Codex.
+
+```sh
+art --json ingest capabilities --harness t3tools/t3code/desktop --runtime openai/codex
+```
+
+- Use [the task timeline](#collect-a-t3-task-across-engines) for a sequence
+  of launches or a Claude Code segment. For Claude Code use the main
+  transcript. For Antigravity, match planner tool IDs or supply the
+  authorized full transcript and ACP server log.
+- For one Codex turn, [match a completed item](#collect-a-t3-codex-turn).
+  For independent launch or delegation evidence, use
+  [the guarded procedure](#other-hosted-launches).
+
+Keep `--repo`, `--data-repo` and all verified Run IDs the same for preview
+and confirmation. Specify `--year-month` for earlier months. T3 has no
+automatic directory search. Get permission to read the full file,
+including the prefix and any later records used to correlate results.
 
 ### Collect a T3 task across engines
 
-Check for `timeline.schema_version = 5` in the T3 capabilities. Use the
-normal ART lifecycle on the same verified work item. Keep the Run when
+Check `sources[].timeline.schema_version = 5` for each engine. Use the
+same verified work item throughout the task. Keep the Run when
 only the model changes in the same session. When the root engine,
-provider instance or native session changes, use a new Run. After
-release, [transfer control](#transfer-control-or-register-missed-work)
-when the predecessor still owns the pointer.
+provider instance or native session changes, use a new Run. If the previous executor
+has released control but still owns the active pointer, [hand off the
+worktree](#transfer-control-or-register-missed-work).
 Returning to Codex after Claude Code is another segment. If an ordinal
 is missing or an intermediate file has never been verified, start a new
 ART Run for the next verified segment. Even identical session IDs on
@@ -438,7 +454,7 @@ the dependency is available.
 
 ## Work results
 
-On builds with work results, use the same two-step evidence command
+Use the same two-step evidence command
 and a private v1 export. Verify the **storing** Run and item in
 `report task TASK_ID --members`. For `source: work_result`, specify
 `dataset`, `task_id`, a unique `evidence_id`, a fixed `output_id`,

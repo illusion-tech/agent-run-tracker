@@ -1,266 +1,35 @@
 # Execution attribution acceptance
 
-This record covers [issue 188](https://github.com/illusion-tech/agent-run-tracker/issues/188)
-and its review. For ongoing reader behavior and version limits see
-[CLI design](cli-design.md#collect-a-t3-task-across-engines) and
-[compatibility](compatibility.md).
-The automated cases use synthetic, explicitly supplied records. No live T3
-database, user conversation, account, provider receipt or public data
-repository is required. Private launch and revision evidence is a reader
-contract. The tests cannot establish that a particular host exports it.
+Use this page to find the regression tests for
+[issue #188](https://github.com/illusion-tech/agent-run-tracker/issues/188).
+For supported inputs see the [adapter guide](adapters.md#hosting-a-native-engine).
+For existing data see the [upgrade guide](compatibility.md).
 
 ## Reproduce
 
-Use the checked-out workspace with its lockfile. On Windows the acceptance
-run used Rust and Cargo 1.100.0, Git 2.56.1.windows.2, the registry from
-the checkout and the crates.io ART 0.11.0 executable for the legacy check.
-Use separate temporary work and data roots. The development binary used for
-that run also reported 0.11.0. Check capabilities before using a build.
+The tests use synthetic inputs and isolated worktrees. They need no private
+logs, accounts or running T3 instance. They check how ART reads evidence.
+They cannot establish what a particular host exports.
 
 ```sh
-cargo test --locked --test cli_workflow -- hosted:: registry:: t3_file_context validate_base::
+cargo test --locked --test cli_workflow -- hosted:: registry:: t3_file_context validate_base:: registration::
 cargo test --locked --test request_coverage
-cargo fmt --all -- --check
-cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
-cargo test --locked --workspace --no-fail-fast -- --test-threads=8
-RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps
-bash .github/scripts/release_test.sh
-bash -c 'source .github/scripts/release.sh && VERSION=0.12.0 release_notes < CHANGELOG.md'
-cargo test --locked --release --jobs 4 --test cli_workflow -- hosted:: --test-threads=6
-cargo test --locked --release --jobs 4 --test context --test counter_projection -- --ignored --test-threads=1
 ```
 
-The case IDs below follow section 5 of the issue in order. The table gives
-test name fragments for `cargo test --locked --test cli_workflow -- <fragment>`.
-Use `--test request_coverage` for the S-series aggregate checks. Several
-assertions share a fixture. The 33 rows count scenarios, not test functions.
+Use a test filter from the tables to narrow either command. The A and R
+cases use `cli_workflow`. The S cases use `request_coverage` unless marked
+CLI. Several cases share a fixture.
 
 ## Verification record
 
-The initial Windows workspace run on 2026-12-27 passed 1,189 tests,
-including 552 CLI workflow tests. The 115 hosted cases are part of that
-total and also passed in release mode. Both opt-in timing comparisons
-passed separately in release mode. Formatting, Clippy and Rustdoc with
-warnings denied, the release note tests and generation of the Unreleased
-section passed.
-The follow-up review increased the hosted suite to 125 cases. All passed
-in release mode, along with both timing checks. The [PR](https://github.com/illusion-tech/agent-run-tracker/pull/189)
-records the complete workspace result for its revision. These checks
-do not publish a release or any telemetry.
-
-### Evidence rejections
-
-`launch_errors_match_in_preview_and_write` exercises 14 invalid launch
-observations. Both paths identify the same failed check, redact private
-values and preserve the original Run. `evidence_messages_localize` checks
-a malformed supplement in English and Simplified Chinese. The remaining
-hosted rejection cases check the specific code or existing diagnostic,
-including claims held by another Run, stale corrections and retry cycles.
-See [evidence rejection codes](cli-design.md#evidence-rejection-codes).
-
-### T3 launch evidence
-
-For Codex 0.180.0 a [T3 activity observation](cli-design.md#select-a-codex-turn-from-t3)
-can establish the missing host-to-turn link. T3 supplies the host Run
-and provider instance. The [timeline item](https://github.com/pingdotgg/t3code/blob/v0.1.18/packages/contracts/src/orchestratorMcp.ts#L629-L655)
-belongs to that Run. The [Codex adapter](https://github.com/pingdotgg/t3code/blob/v0.1.18/apps/server/src/orchestration-v2/Adapters/CodexAdapter.ts#L705-L710)
-marks a native item reference as strong. Match the item ID and kind to
-one [native completion](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/protocol/src/protocol.rs#L2269-L2277).
-Its thread and turn identify the [usage records](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/protocol/src/protocol.rs#L2499-L2507)
-to check against the root lifecycle. Version 4 builds the ordered
-request witnesses from this independently selected turn. The caller
-still verifies the host observation and which task the work served.
-
-A read-only preview of an interrupted host attempt retained all matched
-Codex requests. Their input and output sums agreed with independent
-native readings. The missing compaction response remained a gap.
-Synthetic cases exercise aborts, missing terminal records, 0.180.0
-sampling, history and overlapping Desktop claims. The 0.180.1 and
-0.181.0 inputs are synthetic compatibility checks for numbered usage
-only. They cannot verify the behavior of another release.
-
-Other launch formats need their own ordered positions and response
-identities. A delegation requires separate evidence. The following
-signals alone cannot establish the join.
-
-- **Host.** The [T3 0.1.18 Run view](https://github.com/pingdotgg/t3code/blob/v0.1.18/packages/contracts/src/orchestratorMcp.ts#L629-L663)
-  exposes attempts and their provider. The [Codex adapter](https://github.com/pingdotgg/t3code/blob/v0.1.18/apps/server/src/orchestration-v2/Adapters/CodexAdapter.ts#L2014-L2019)
-  sets a [thread variable](https://github.com/pingdotgg/t3code/blob/v0.1.18/apps/server/src/preview/PortScanner.ts#L101)
-  in per-thread shell configuration. [Codex](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/exec_env.rs#L30-L47)
-  also identifies the native thread and session. The authorized read-only
-  check confirmed the pair for a command. The pair spanned multiple turns.
-  It supplies no bounds for the requests attributable to one attempt.
-- **Notifications.** The adapter handles [turn usage](https://github.com/pingdotgg/t3code/blob/v0.1.18/apps/server/src/orchestration-v2/Adapters/CodexAdapter.ts#L6493-L6528)
-  and [hook notices](https://github.com/pingdotgg/t3code/blob/v0.1.18/apps/server/src/orchestration-v2/Adapters/CodexAdapter.ts#L6594-L6618).
-  Neither exposed a response ID in the fixture below. Codex 0.180.0
-  marks [raw response completion](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/app-server-protocol/src/protocol/common.rs#L2214-L2217)
-  internal. Its [payload](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/app-server/src/bespoke_event_handling.rs#L1245-L1255)
-  lacks the rollout position. The generated experimental server
-  notification union omitted it. Raw completions in the authorized
-  sample did not identify the selected primary responses.
-- **Native observer.** The Codex 0.180.0 [post-request event](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/hooks/src/events/model_request.rs#L22-L35)
-  can include `response_id`. The [hook input](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/hooks/src/events/model_request.rs#L118-L143)
-  also names the generation, attempt number, session, thread and turn.
-  The ID can be [absent on failure or cancellation](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/hooks/src/events/model_request.rs#L63-L99).
-  A hook observes native activity. It has no rollout ordinal or T3
-  attempt identity.
-
-To reproduce the observer check, use an empty temporary `CODEX_HOME`,
-an isolated working directory and a loopback Responses fixture. Register
-only a local `PostModelRequest` command in that home. Verify its declaration
-with `hooks/list`. Start an app-server thread with the adapter's
-`shell_environment_policy.set.T3CODE_THREAD_ID` override. Supply two
-completed responses around a synthetic dynamic tool reply in the first
-turn and one response in the next. Capture only the fields above and
-compare with `token_usage_record` in that fixture's rollout.
-
-All three distinct response IDs joined uniquely by native session, thread,
-turn and response ID. Repeating an ID within the first turn left only one
-unique join across the two turns. The hook saw a parent-process control
-variable in all three calls and the per-thread shell value in none.
-This check used a simulated client and fixed responses, without a T3
-launch or a live model. No hook was installed in the user's profile.
-
-The fixture's call began before the first usage record. Starting the
-read at that record yielded three requests and zero attempts. Starting
-at the verified turn boundary yielded the same requests and one attempt.
-The duplicate-ID fixture failed native validation.
-
-The activity route works without a hook or access to a T3 database.
-It requires a unique item and a supported root lifecycle. Unobserved
-attempts, unsupported versions, branches, children and missing response
-IDs cannot be reconstructed by matching a time window. A confirmed
-turn boundary supplies no evidence that every request was metered.
-
-### Guarded Codex ranges
-
-The nine [native tool tests](../tests/cli_workflow/hosted_codex_tools.rs)
-use synthetic launches and exercise the CLI through publication to local
-Run files, validation and rebuild. They cover missing or contradictory
-evidence, replay, partial ends, stale previews, late updates, concurrent
-writers, position ownership across direct and guarded imports, reverts
-and the same call ID on different child threads. A mixed range with two
-requests and three tools retains 800 tokens. Its three attempts remain
-unlinked to individual requests. Late results resolve those same attempts
-without adding requests.
-
-The nine [turn tests](../tests/cli_workflow/hosted_turn.rs) use synthetic
-projections of a T3 read. They cover stdin and private files, adjacent
-turns, duplicate host and response identities, changing usage after
-preview, script result headers, conflicting cells, intermediate polls
-and lookalike output. An active prefix reports 300 input and 100 output
-tokens with an unknown total. The closed turn reaches 800 tokens after
-replay and rebuild. A missing compaction response leaves a lower bound.
-Its matching late measurement resolves the gap even after the Run ends.
-
-A second synthetic CLI check used the [portable Skill](../skills/agent-run-tracker/references/ingestion.md#collect-a-t3-codex-turn)
-from Run start through two imports, validation and a cold rebuild.
-Replaying either selection added zero events. In a separate two-task
-fixture, two adjacent turns retained 400 and 521 tokens respectively.
-Reusing the same host Run for the second task failed with
-`conflicting_host_claim` before any write.
-
-A separate authorized read-only check used the CLI preview against
-completed T3 Runs and a growing Run in a native session. Assistant
-messages, commands and dynamic tools each identified a root turn.
-The selection's observed input, output, cache reads, cache writes and
-reasoning matched independent sums of the selected response deltas.
-The previews left the isolated target Run unchanged. All writes used
-synthetic evidence. No user session, identifiers or private observations
-are in the fixtures.
-
-In the initial reading, matched Code Mode outputs lacked a structured
-success flag. The [runtime header](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/tools/code_mode/output.rs#L20-L70)
-and [script result mapping](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/tools/code_mode/mod.rs#L325-L338)
-supply the state on the pinned runtime. Only a matching cell within
-one turn connects a later wait to an earlier yield. A wait returning
-a live cell is a separate observation. No nested command status or
-script output body was used to establish the outer result.
-
-### Engine switches on one task
-
-The `hosted::timeline` tests use explicit synthetic T3 launches and
-native files. Codex, Claude Code, Antigravity and a second Codex
-session use four ART Runs. Each session starts its own native positions.
-The task observes 1,200 input and 350 output tokens. Its three runtime
-groups and four root agents each conserve 1,550 tokens. A continuing
-Codex session can change model in one Run. Switching provider instances
-or starting a new native session on the same instance requires another
-target. A missing ordinal or unverified middle file also separates
-two sessions, including a return to the same native session. The
-late-switch test records two Codex turns, inserts a Claude Code turn
-between them and replays the full selection. The three requests retain
-700 input and 250 output tokens after a rebuild, with no further writes.
-
-The tests omit an intermediate launch, omit its file, truncate the
-metadata window and provide later observations. A missing turn blocks
-a total even between separate imports. Replay, opposite import orders,
-direct Claude overlap, stale selections and the privacy of the ledger
-are checked after rebuilding the projection. A whole-task preview checks
-all targets together before writes. Conflicting Desktop summary and
-reconnect owners are rejected in either incremental order and on
-offline rebuild. `offline_revert_suffix` also rejects an unbound ordinal
-that could duplicate a hosted response. `timelines_preflight_all` checks a
-changed amount, a newly disclosed output and a matching short prefix.
-The first two leave every target untouched. `filling_a_same_session_gap`
-replays three Codex turns on their original two targets after backfill.
-Interrupted writes recover per Run. Member
-and comparison reports preserve missing usage. An interleaved task can
-explain a measured ordinal between batches without transferring tokens.
-The Claude tests distinguish terminal messages from a pending tail and
-match server web search IDs.
-
-A separate read-only preview followed a real switch from Codex to
-Claude Code and back. It assigned the three consecutive segments to
-distinct synthetic Run targets. Input and output amounts for each
-segment agreed with independent sums of native usage. The preview
-left the target files unchanged. The observed Claude messages establish
-a lower bound without proving complete coverage.
-
-- **Claude Code.** T3's [streaming block identity](https://github.com/pingdotgg/t3code/blob/v0.1.18/apps/server/src/orchestration-v2/Adapters/ClaudeAdapter.ts#L13885-L13904)
-  and [tool identifiers](https://github.com/pingdotgg/t3code/blob/v0.1.18/apps/server/src/orchestration-v2/Adapters/ClaudeAdapter.ts#L14873-L14908)
-  pass through the [item ID allocator](https://github.com/pingdotgg/t3code/blob/v0.1.18/packages/provider-core/src/server/IdAllocator.ts#L203-L206).
-  The reader folds repeated blocks by message ID, consistent with the
-  [SDK usage guidance](https://code.claude.com/docs/en/agent-sdk/cost-tracking).
-  An authorized read-only preview on Claude Code 2.1.358 matched the
-  independent native input and output sums both per turn and in one
-  batch. The isolated data directory stayed unchanged.
-- **Antigravity.** The [ACP adapter](https://github.com/pingdotgg/t3code/blob/v0.1.18/packages/provider-acp/src/server/adapter.ts#L6773-L6818)
-  scopes tool activity to a provider session. The tests accept only a
-  unique matching planner call or an independent position and timestamp
-  witness in the same session. An additional path verifies a T3 message
-  step against a full transcript and ordered response IDs in an explicit
-  ACP server log. A read-only Codex → Antigravity → Codex preview found
-  no shared tool IDs. Using the server log without manual step selection
-  reproduced the independent native usage sums on two previews. Writes,
-  duplicate IDs, wrong sessions and changed logs use synthetic fixtures.
-  This confirms the observed responses only. The two
-  `respects_message_intervals` tests check that tool and explicit
-  selections count only the witnessed request. Inserting a user input
-  between it and a mapped message blocks preview and write and leaves
-  all Run files byte-identical. `late_response_id_on_an_unselected_step`
-  keeps 600 tokens from becoming 1,200 in either order.
-  `a_full_transcript_rechecks` rejects a newly visible intervening user
-  input across tool, explicit and ACP selections.
-- **Coverage.** The [T3 Run view](https://github.com/pingdotgg/t3code/blob/v0.1.18/packages/contracts/src/orchestratorMcp.ts#L629-L672)
-  lists at most 50 recent Runs. Older activity pages cannot recover all
-  missing Run metadata. Neither model/day totals nor context occupancy
-  can assign usage to a skipped launch. The CLI test
-  `overlapping_host_windows_keep_early_turns_when_they_roll_out_of_view`
-  imports 1–35 and 31–60. A rebuild returns 60 requests and 24,000 tokens.
-  A separate check of the [agent example](../skills/agent-run-tracker/references/ingestion.md#long-t3-threads)
-  combined three overlapping windows of 50 synthetic launches into 100
-  unique entries, rejected inconsistent identities and omitted a stale
-  running entry.
-
-### Other reader limits
-
-- **Codex process metering.** `a23_known_codex_work` keeps all 400 tokens
-  unassigned by model even after attaching a verified rollout and binding
-  the root agent. Both estimates are null. A model receipt is rejected
-  with `conflicting_codex_meter`. This scope is specific to the optional
-  0.179.0 process meter. The [Codex 0.180.0 protocol](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/protocol/src/protocol.rs#L2499-L2507)
-  also describes the native label as the sampling choice.
+The [original verification record](https://github.com/illusion-tech/agent-run-tracker/blob/4961e4e07bf38fa4861480d12fb49d615e1b835f8c88f5cf3a17b1bff296e011/docs/acceptance-188.md#verification-record)
+preserves the versions, counts and observations at the merge of
+[PR #189](https://github.com/illusion-tech/agent-run-tracker/pull/189).
+For the evidence and limits of each route, see the original checks for
+[launch identity](https://github.com/illusion-tech/agent-run-tracker/blob/4961e4e07bf38fa4861480d12fb49d615e1b835f8c88f5cf3a17b1bff296e011/docs/acceptance-188.md#t3-launch-evidence),
+[guarded Codex ranges](https://github.com/illusion-tech/agent-run-tracker/blob/4961e4e07bf38fa4861480d12fb49d615e1b835f8c88f5cf3a17b1bff296e011/docs/acceptance-188.md#guarded-codex-ranges)
+and [engine switches](https://github.com/illusion-tech/agent-run-tracker/blob/4961e4e07bf38fa4861480d12fb49d615e1b835f8c88f5cf3a17b1bff296e011/docs/acceptance-188.md#engine-switches-on-one-task).
+Use the tables below to test the current checkout.
 
 ## Request, attribution and result checks
 
@@ -325,41 +94,13 @@ earlier snapshot independently.
 
 ## Shared contracts with related issues
 
-- [185](https://github.com/illusion-tech/agent-run-tracker/issues/185).
-  `pending_or_ambiguous_native` checks the complete-end guard.
-  `joint_tool_results` uses an explicit Codex attempt receipt and a
-  native Antigravity planner snapshot. Two pending attempts resolve to
-  one failure and one success with 20 ms cumulative time. Each result
-  stays on the Run where the attempt began. The [guarded Codex cases](#guarded-codex-ranges)
-  also cover native calls inside verified request ranges. Reconstruction of
-  missing historical Codex initiations is outside this check.
-- [186](https://github.com/illusion-tech/agent-run-tracker/issues/186).
-  The two partial ends retain 1,000 tokens and two observed requests.
-  Exact request coverage stays open. Result confirmation cannot supply
-  missing membership, latency, pricing or an independent review.
-- [187](https://github.com/illusion-tech/agent-run-tracker/issues/187).
-  `joint_return_to_the_first_engine` records Antigravity, Codex and
-  Antigravity in three Runs with two directed handoffs. The patch and
-  review have distinct output identities. `joint_tool_results` requires
-  explicit reviewer evidence. `a_verdict_reached_before` keeps a review
-  independent when its reviewer repairs afterwards. The later recheck,
-  a tie and a verdict citing a record after the repair count as
-  self-checks. A repair record without a native time leaves the earlier
-  verdict unknown. `withdrawing_a_repair_label` checks the same ordering
-  after label withdrawal and a cold rebuild. `a_repair_link_precludes`
-  verifies a 300-token repair and a 400-token recheck on a shared Run.
-  The pooled variant retains 600 assigned tokens and 300 pooled tokens.
-  Moving the repair to another task restores independent acceptance.
-  `a_later_delegation_proves` covers split registrations and withdrawal
-  after the original unassigned import.
-  `a_delegated_planner_still` preserves the repairer's identity through
-  partial registration and withdrawal. `native_tool_times_bound` covers
-  the inclusive entry and exclusive cutoff. `moving_the_last_output_member`
-  checks the detached receipt and the remaining 400 tokens across reports.
-  Withdrawing a reviewer or contributor label cannot produce an
-  independent pass. These tests
-  exercise recorded handoffs. They leave the active worktree pointer
-  unchanged during a handoff.
+| Contract | What to verify | CLI test filters |
+| --- | --- | --- |
+| [Tool results](https://github.com/illusion-tech/agent-run-tracker/issues/185) | An unfinished call blocks complete closure. Late results stay with the initiating Run. | `pending_or_ambiguous_native`, `handoff_does_not_move`, `joint_tool_results` |
+| [Metric coverage](https://github.com/illusion-tech/agent-run-tracker/issues/186) | Settling tools keeps 1,000 observed tokens and two observed requests. It cannot establish the exact request count. | `joint_tool_results` |
+| [Work across executors](https://github.com/illusion-tech/agent-run-tracker/issues/187) | A return to the first engine preserves three Runs and two directed handoffs. For pointer changes see the [Run lifecycle](cli-design.md#hand-off-a-worktree). | `joint_return_to_the_first_engine`, `handoff_keeps_unfinished`, `competing_handoffs` |
+| Independent review | Preserve repair participation after a label withdrawal, later delegation or reassignment. Check verdict time against the first repair. | `a_verdict_reached_before`, `withdrawing_a_repair_label`, `a_repair_link_precludes`, `a_later_delegation_proves`, `a_delegated_planner_still` |
+| Comparison boundaries | Apply inclusive entry and exclusive cutoff. Keep detached evidence visible. | `native_tool_times_bound`, `moving_the_last_output_member` |
 
 ## Reconciliation across imports
 
@@ -382,37 +123,21 @@ earlier snapshot independently.
 
 ## Upgrade and privacy
 
-1. Query `art --json registry lookup --harness "T3 Code"` and
-   `art --json ingest capabilities --harness t3tools/t3code/desktop`.
-   The installed 0.11.0 returned an unknown lookup and exit 2 for
-   capabilities. The checkout advertises guarded Codex versions 1, 3 and 4
-   and Antigravity versions 1 and 2. All three engines, including Claude
-   Code, advertise the version 5 timeline. None offers automatic location.
-2. In an isolated data repository, use the released CLI to record a
-   synthetic Codex exec with 300 input and 100 output. Commit that data
-   as the local baseline. Rebuild with the checkout and compare the old
-   report. Both readings and the original JSONL were unchanged.
-   In a separate direct Desktop fixture, 37 responses of 300 input and
-   100 output tokens each yielded 14,800 tokens in both builds. The
-   original JSONL and all pre-existing task JSON fields were identical.
-   The default display changed from a total of 37 to 37 observed with
-   an unknown total. Compact `count=37` remained. Doctor reported 37
-   members with unknown agents. Both versions passed validation.
-3. Add a hosted request on a second task with 200 input and 50 output.
-   Replay wrote zero events. The new reader passed `validate` and
-   `validate --base <baseline>`. The old reader rejected the mixed
-   repository with exit 2. After copying just the public data to a clean
-   checkout, `sync rebuild` returned 250 tokens and one seen request
-   with no exact count. A whitespace rewrite of an old JSON line passed
-   structural validation and failed the baseline check with exit 2.
-4. A local `publish --via push --task <task> --dry-run` against a temporary
-   bare repository selected one file and left its ref unchanged.
-   The data contained no synthetic private marker, selection token or
-   input filename. The CLI fixtures also check both output streams and
-   rejected previews. No telemetry was published by this procedure.
+The [original mixed-data check](https://github.com/illusion-tech/agent-run-tracker/blob/4961e4e07bf38fa4861480d12fb49d615e1b835f8c88f5cf3a17b1bff296e011/docs/acceptance-188.md#upgrade-and-privacy) used
+ART 0.11.0 as its baseline. Repeat the following checks with synthetic
+data in an isolated repository when changing the reader.
 
-Upgrade readers and validators first. Update the data repository pin in
-a separately reviewed change after release. Keep existing links, entry
-declarations, attribution trailers and raw measurements. A legacy model
-label cannot become provider evidence during rebuild. See
-[compatibility](compatibility.md#hosted-execution-declarations).
+1. Check all three T3 runtimes with `ingest capabilities`. Verify the
+   timeline version, guarded launch support and lack of automatic location.
+2. Rebuild the unchanged baseline. Compare raw readings and v1 links
+   independently of current report totals. The direct Codex Desktop fixture
+   with 37 responses keeps 14,800 tokens. Its exact request count needs
+   independent evidence. See [historical reports](compatibility.md#what-changes-in-historical-reports).
+3. Append one hosted request with 200 input and 50 output tokens on a
+   second task. Check idempotent replay, `validate`, `validate --base`
+   and a clean rebuild from public files alone. Expect 250 tokens and one
+   observed request. A whitespace rewrite of a published JSONL line must
+   fail baseline validation even if structural validation passes.
+4. Preview publication against a temporary bare remote. Its ref must
+   remain unchanged. Check public files and diagnostics for private
+   markers, selection tokens and input filenames.

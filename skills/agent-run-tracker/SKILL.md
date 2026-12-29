@@ -1,6 +1,6 @@
 ---
 name: agent-run-tracker
-description: Use art to look up and check harness and model IDs offline, discover supported sources, inspect an approved log, track a coding agent run or diagnose a report. Record only when the user or an authorized repository policy requests tracking.
+description: Use art to check harness, runtime and model IDs offline, inspect an approved log, track work across T3 engines or diagnose a report. Record only when the user or an authorized repository policy requests tracking.
 ---
 
 # Agent Run Tracker
@@ -13,10 +13,12 @@ unclear, pause tracking and continue the underlying task.
 | Task | Where to go |
 | --- | --- |
 | Install this Skill | [Install the Agent Skill](references/installation.md) |
-| Look up or check a harness or model ID | [Check identity offline](#check-identity-offline), then stop |
+| Look up or check a harness, runtime or model ID | [Check identity offline](#check-identity-offline), then stop |
 | See the active Run | `art --json run status` |
 | Read a report | [Read a report](#read-a-report); no Run is needed |
-| Track a Run | [Discover a source](#discover-a-source-before-recording), then the sections after it |
+| Track a Run | [Discover a source](#discover-a-source-before-recording) and [start or resume](#start-or-resume) |
+| Track a T3 task | [Check the host and engine](#check-identity-offline), then [select the timeline](references/ingestion.md#collect-a-t3-task-across-engines) |
+| Change executor or recover missed work | [Handoff and backfill](references/ingestion.md#transfer-control-or-register-missed-work) |
 | Publish records | [Publish authorized records](references/reconciliation.md#publish-authorized-records) |
 
 For a person who asks for a language, add `--lang zh-CN` or `--lang en`.
@@ -148,99 +150,67 @@ Check that the installed binary is on `PATH` and reports the expected version.
 
 ## Check identity offline
 
-These commands need only the installed CLI: no tracking, Git worktree, data
-repository, session file or network. Use either option alone or both. Replace
-the MiniMax values with evidence from the actual session.
+Identify the surface where the user works, the engine executing the
+request and the model separately. The CLI needs no configuration,
+worktree, data repository, network or session files for these checks.
 
 ```sh
-art --json registry lookup --harness "MiniMax Code" --model MiniMax-M4
-art --json registry check --harness minimax/minimax-code/desktop --model minimax/MiniMax-M4
+art --json registry lookup --harness "T3 Code" --runtime Codex
+art --json registry check --harness t3tools/t3code/desktop --runtime openai/codex
+art --json registry check --model openai/gpt-6.3-astra
 ```
 
-1. Read `match` and `candidates` for each input. Narrow the query if `refine`
-   is present. Verify the main session's entry point and the model actually
-   used for the work, even for a single suggestion. Never infer a specific
-   model from a family name or a harness. Leave an ambiguous declaration
-   unresolved.
-2. Check only verified spellings. Require exit `0` and `valid: true` for each
-   ID. Exit `2` gives validation details on stderr, exit `1` a runtime
-   failure. This checks registration only. Compare `registry_version` with the
-   registry that the consuming project pins, and follow its commit checks.
-   Check again at commit time if the session changed models.
-3. For identity-only work, stop here.
+Replace the examples with identities supported by evidence from this
+session. Use any one flag or a combination.
+
+1. Read `match` and `candidates`. Narrow the query if `refine` is present.
+   Verify each candidate, even when there is only one. A model family
+   or entry point cannot establish a specific model.
+2. Require exit `0` and `valid: true` for every declared ID. Exit `2`
+   reports a validation error on stderr. Exit `1` signals a runtime error.
+   Compare `registry_version` with the project's pin. Recheck actual
+   identities at commit time if the session switched models.
+3. Stop here for identity-only work. Registration alone proves neither
+   execution nor permission to read a log.
 
 ## Discover a source before recording
 
+Query the actual entry point. For a T3 session, also supply its verified
+runtime. The examples show two independent queries.
+
 ```sh
 art --json ingest capabilities --harness minimax/minimax-code/desktop
+art --json ingest capabilities --harness t3tools/t3code/desktop --runtime openai/codex
 ```
 
-This query reads no logs. It lists the formats and flags that this build
-supports for a verified harness ID. An empty list or `supported: false` means
-that it has no matching reader. A listed reader does not show that a log
-exists on this machine.
+These queries read no logs. Check `supported` and the matching entry in
+`sources`. An empty list means there is no reader for that combination.
+Respect `inspect_only`. Report a gap if the installed CLI or pinned reader
+lacks a capability. Never record a hosted session as a direct launch.
 
-For a hosted engine, first check whether the installed release offers
-`registry check --runtime`. On builds that support it, verify the engine
-independently of the entry surface and model. For T3 Code Desktop check
-`--harness t3tools/t3code/desktop` and the actual runtime, then query the
-same combination with `ingest capabilities`. A release that lacks the
-surface cannot record that Run. Never substitute a direct entry point.
+| Work to collect | Procedure |
+| --- | --- |
+| A T3 task, including Claude Code or a change of engine | Check `timeline.schema_version = 5` and use the [task timeline](references/ingestion.md#collect-a-t3-task-across-engines). [Collect in batches](references/ingestion.md#long-t3-threads) while launch records remain available. |
+| A single T3 Codex turn | Check `guarded_import.turn_evidence` and [match a completed item](references/ingestion.md#collect-a-t3-codex-turn). Revisit a running prefix after the turn ends. |
+| A verified Codex or Antigravity launch in T3 | Check `guarded_import` and use [the matching launch version](references/ingestion.md#other-hosted-launches). |
+| A direct Codex CLI process with independent launch evidence | Check `process_meter` and [select the primary source](references/sources/codex_cli_jsonl.md#verified-process-metering) before importing either log. |
+| Another direct import | [Choose a reader](references/ingestion.md#choose-a-reader) and save the starting boundary. [Locate the session](references/locating.md) only when `locate.supported` is true and reading the candidate files is authorized. |
 
-For a direct Codex CLI Run, use [verified process metering](references/sources/codex_cli_jsonl.md#verified-process-metering)
-only if `process_meter` is advertised, the pin supports the facts and
-independent launch evidence is available. Keep one primary source per
-thread. A turn count cannot stand in for a request count.
+Get permission before reading private logs. Check the source, session
+and bounds before a write. Starting, importing and publishing each
+require authorization.
 
-Respect `inspect_only`. For T3, preview an authorized explicit native
-file and range with the same host and engine. When the source advertises
-`guarded_import`, follow the [hosted procedure](references/ingestion.md#hosted-t3-requests).
-When the task switches engines or uses Claude Code, check for
-`timeline.schema_version = 5` and [collect the T3 task across engines](references/ingestion.md#collect-a-t3-task-across-engines).
-Use a fresh ART Run on the same work item for each confirmed change of engine,
-provider instance or native session. For a released worktree or an earlier
-missed segment, follow [handoff and backfill](references/ingestion.md#transfer-control-or-register-missed-work). For long threads, [collect in
-overlapping intervals](references/ingestion.md#long-t3-threads) before
-earlier launch metadata leaves the recent window. Keep unmeasured
-launches visible in the selected interval.
-If `guarded_import.turn_evidence` is available, [collect the selected
-Codex turn](references/ingestion.md#collect-a-t3-codex-turn) using one
-T3 item and the original file. A running prefix can be extended after
-the turn completes. Keep the runtime version separate from the host
-version. Omit unknown
-declarations. Report observed requests separately and leave the total unknown when
-`request_coverage.exact_request_count` is null. Check the data repository
-pin before using any new event kind.
+For gaps or disputed results, use [independent evidence](references/ingestion.md#independent-evidence).
+Keep configured, requested and provider-reported models separate.
+Never construct a complete inventory from the log under review.
+A `nonterminal_poll` means the wait returned while the cell was running.
+Follow [the end rules](references/ingestion.md#finish-once) for pending,
+unknown or disputed attempts.
 
-If `ingest evidence --help` is available, [check independent evidence](references/ingestion.md#independent-evidence)
-for an authorized T3 Run. Where supported, outcome evidence can also
-refer to a verified direct Codex process. Keep pending, unknown and
-conflicting results separate. Never manufacture an inventory from the
-selected file. Keep the configured, requested and provider-reported
-models separate. Report a missing provider model as unknown.
-On builds supporting guarded corrections, check the [versioned import
-rules](references/ingestion.md#hosted-t3-requests) for a Codex revert
-or a revised planner measurement. A `nonterminal_poll` is a resolved
-wait that observed a running cell. If a tool attempt remains pending,
-unknown or disputed, obtain its result or declare the
-[tool gap](references/ingestion.md#finish-once).
-
-On releases with `report task --members`, [inspect assignments](references/ingestion.md#fixed-members)
-before attributing work to an agent or item. Keep the storing Run intact.
-For [work results](references/ingestion.md#work-results), check delivery,
-adoption and independent review separately. When publishing corrections
-or work results, review both ends and every affected file before
-confirming the exact scope.
-
-If the file is unknown, check `sources[].locate.supported` for the verified
-surface and format. [Locate the session](references/locating.md) only with
-independent evidence of the session and authorization to read the candidates in
-the chosen directory. Otherwise use a verified `--file` or record the gap.
-
-Read a private log only with permission and a verified session. Follow the
-[import guide](references/ingestion.md) to save the native starting position
-and preview the intended range, which works before a Run exists. Starting,
-importing and publishing each need their own authorization.
+Review [member assignments](references/ingestion.md#fixed-members)
+before attributing work to an agent. Check [delivery, adoption and
+independent review](references/ingestion.md#work-results) separately.
+Preview all affected files and endpoints before sharing any correction.
 
 ## Bind the worktree and destination
 
@@ -268,7 +238,8 @@ Set the quoted variables in each command to verified values.
 | Variable | Value |
 | --- | --- |
 | `$harness` | The exact checked entry point. |
-| `$version` | Add `--harness-version "$version"` only for a verified entry version. With T3, an observed `identity.runtime_version` belongs to the engine. Use it only with a verified `--runtime` and a release that accepts `--runtime-version`. Omit unknown versions. |
+| `$version` | Use `--harness-version` only for a verified entry version. Omit unknown versions. |
+| `$runtime` | For a hosted root, supply the verified engine via `--runtime`. Use `--runtime-version` for a known `identity.runtime_version`. |
 | `$role` | `implementation`, `review`, `research`, `verification` or `triage`. |
 | `$task` | A work item: a GitHub issue, or a pull request without one, written `gh:<owner>/<repo>#<number>`. |
 
@@ -303,8 +274,11 @@ Run.
      began it. A range selects whole turns.
    - **OpenCode**: the `seq` of the task's first message in the session store.
      A range selects whole messages by `seq`.
-4. Start once, and verify the returned ID and destination against the active
-   Run.
+4. Start once, then verify the ID and destination against the active
+   Run. The example below is a direct start. For T3, set `$harness` to
+   `t3tools/t3code/desktop` and add `--runtime "$runtime"` to `run start`.
+   Keep the task ID across switches. If a previous executor still owns
+   the pointer, follow [handoff](references/ingestion.md#transfer-control-or-register-missed-work).
 
 ```sh
 art --repo "$repo" --data-repo "$data" --json run start --task "$task" --role "$role" --harness "$harness"
