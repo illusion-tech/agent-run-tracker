@@ -42,8 +42,8 @@ Token 数        总量 未知
 请求            已见 429  ·  总数 未知  ·  单次请求延迟未知
 记录            429 条单次请求  ·  0 份快照  ·  0 条整轮用量  ·  0 条运行级记录
 估算费用        合计 未知 USD  ·  已观测 35.4727098 USD
-费用口径        pricelist_recomputed  ·  2026-12-23
-价格表          anthropic/claude-opus-5-5 @ 2026-12-03（standard_5m_cache）  ·  核对 2026-12-23  ·  注册表 0.12.0
+费用口径        pricelist_recomputed  ·  2026-12-29
+价格表          anthropic/claude-opus-5-5 @ 2026-12-03（standard_5m_cache）  ·  核对 2026-12-29  ·  注册表 0.12.0
 定价缺口        incomplete_usage
 模型            anthropic/claude-opus-5-5[xhigh]  ·  411 条记录
 模型            anthropic/claude-opus-5-5[high]  ·  18 条记录

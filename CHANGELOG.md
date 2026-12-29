@@ -56,6 +56,11 @@ are described on their GitHub Release pages.
   the active Run or rewriting Git history. Import usage separately from
   the registered session and range. Reports separate registration time,
   observed requests, tool activity, work and delivery.
+- **Two new model IDs.** The December 29 registry adds
+  `inclusionai/ling-3.3-flash` and `tencent/hy4.1-flash`. The latter has a
+  [Tencent Cloud list price](https://www.tencentcloud.com/document/product/1300/78937)
+  from December 24, 2026. The older `tencent/hy4-flash` keeps its own ID.
+  Ling has no verified first-party USD rate in this release.
 
 ### Upgrading
 
