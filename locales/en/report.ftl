@@ -285,3 +285,14 @@ work-unknown = unknown
 work-conflicting = conflicting
 work-pass = passed
 work-changes = changes requested
+
+label-registration-ms = Registered ms
+label-observations-ms = Observed ms
+label-work-bounds-ms = Work span ms
+label-tool-active-ms = Tool busy ms
+label-predecessor = Predecessor
+label-backfill = Backfill rows
+label-run-diagnostic = Diagnostic
+run-incomparable-source-times = No common clock for the sample.
+run-all-observed-requests-before-registration = All observed requests preceded registration.
+run-base-matches-output = The base commit is also a linked output. Verify its provenance.

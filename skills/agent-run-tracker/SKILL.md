@@ -198,8 +198,9 @@ file and range with the same host and engine. When the source advertises
 `guarded_import`, follow the [hosted procedure](references/ingestion.md#hosted-t3-requests).
 When the task switches engines or uses Claude Code, check for
 `timeline.schema_version = 5` and [collect the T3 task across engines](references/ingestion.md#collect-a-t3-task-across-engines).
-Start a new ART Run on the same work item for each change of engine,
-provider instance or native session. For long threads, [collect in
+Use a fresh ART Run on the same work item for each confirmed change of engine,
+provider instance or native session. For a released worktree or an earlier
+missed segment, follow [handoff and backfill](references/ingestion.md#transfer-control-or-register-missed-work). For long threads, [collect in
 overlapping intervals](references/ingestion.md#long-t3-threads) before
 earlier launch metadata leaves the recent window. Keep unmeasured
 launches visible in the selected interval.
@@ -283,7 +284,8 @@ Run.
 1. Run `art --json run status`. Start only if the command succeeds and `active`
    is `null`. Resume an existing Run only when its ID, work items (`task_ids`),
    harness, role, repository and data root match the intended work. On a
-   conflict, stop. Never end someone else's Run or edit
+   conflict, stop unless a confirmed release authorizes the explicit handoff
+   procedure. Never end someone else's Run or edit
    `<git-dir>/art/active-run.json`. If your Run already ended,
    [check the remaining pointer](references/reconciliation.md#clear-a-pointer-after-end).
 2. Use a separate worktree for each concurrent Run. ART refuses a second start

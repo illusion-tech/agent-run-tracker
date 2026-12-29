@@ -38,6 +38,7 @@ fn run(id: &str, status: &str, reason: Option<&str>) -> RunListRow {
         shared: false,
         commit_count: 0,
         wall_time_ms: None,
+        timing: Default::default(),
     }
 }
 

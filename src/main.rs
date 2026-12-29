@@ -403,20 +403,6 @@ enum CliAdapterKind {
 
 #[derive(Subcommand)]
 enum RunCommand {
-    Backfill {
-        #[arg(long)]
-        evidence_file: PathBuf,
-        #[arg(long)]
-        file: PathBuf,
-        #[arg(long)]
-        expect_selection: Option<String>,
-    },
-    Handoff {
-        #[arg(long)]
-        evidence_file: PathBuf,
-        #[arg(long)]
-        expect_selection: Option<String>,
-    },
     /// 在空闲 Git 工作树中写入 `run_started` 并激活新 Run，拒绝覆盖已有指针。
     Start {
         #[arg(long = "task", value_name = "TASK_ID")]
@@ -439,6 +425,24 @@ enum RunCommand {
 
     /// 查看当前 worktree 的活动 Run 上下文。
     Status,
+
+    /// 预览或确认已释放工作树的交接，保留原 Run 的待收尾证据。
+    Handoff {
+        #[arg(long)]
+        evidence_file: PathBuf,
+        #[arg(long)]
+        expect_selection: Option<String>,
+    },
+
+    /// 预览或确认历史漏记工作的追溯登记，保留活动指针。
+    Backfill {
+        #[arg(long)]
+        evidence_file: PathBuf,
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        expect_selection: Option<String>,
+    },
 
     /// 为当前（或指定）Run 追加关联工作项。只增不删：已关联的工作项不重复写入，Run 结束后拒绝新的关联。
     LinkTask {
@@ -1080,7 +1084,7 @@ fn private_report_action() -> Option<&'static str> {
 // Clap rejects duplicates at a single level, but a global option on both
 // sides of a subcommand can silently override the earlier one. After a
 // successful parse only the option names matter, never their values.
-fn repeated_report_option() -> bool {
+fn repeated_long_option() -> bool {
     let mut seen = std::collections::HashSet::new();
     env::args_os()
         .skip(1)
@@ -1105,6 +1109,19 @@ fn check_report_flags(mut cli: Cli) -> Result<Cli, clap::Error> {
         );
         err
     };
+    if matches!(
+        &cli.command,
+        Commands::Run {
+            action: RunCommand::Handoff { .. } | RunCommand::Backfill { .. }
+        }
+    ) && (repeated_long_option()
+        || cli
+            .data_repo
+            .as_ref()
+            .is_some_and(|p| p.as_os_str().is_empty()))
+    {
+        return Err(conflict("invalid_arguments", "parse-invalid"));
+    }
     if let Commands::Report {
         minify,
         pretty,
@@ -1140,7 +1157,7 @@ fn check_report_flags(mut cli: Cli) -> Result<Cli, clap::Error> {
                     .as_ref()
                     .is_some_and(|p| p.as_os_str().is_empty())
                 || db.as_ref().is_some_and(|p| p.as_os_str().is_empty())
-                || repeated_report_option())
+                || repeated_long_option())
         {
             return Err(conflict("invalid_arguments", "parse-invalid"));
         }
@@ -1192,6 +1209,22 @@ fn run() -> ExitCode {
     };
     let cli = match parse {
         Ok(cli) => cli,
+        Err(err)
+            if err.use_stderr()
+                && env::args_os()
+                    .skip_while(|arg| arg != "run")
+                    .any(|arg| arg == "handoff" || arg == "backfill") =>
+        {
+            if env::args_os().any(|arg| arg == "--json") {
+                eprintln!(
+                    "{}",
+                    json!({"ok":false,"kind":"validation","error":"invalid_arguments"})
+                );
+            } else {
+                eprintln!("invalid_arguments: art run --help");
+            }
+            return ExitCode::from(2);
+        }
         Err(err) if err.use_stderr() && private_sync_links() => {
             if env::args_os().any(|arg| arg == "--json") {
                 eprintln!(

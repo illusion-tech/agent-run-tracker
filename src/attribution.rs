@@ -303,6 +303,10 @@ pub(crate) struct Header {
     #[serde(default)]
     pub(crate) registered: Option<i64>,
     #[serde(default)]
+    pub(crate) closed_at_ms: Option<i64>,
+    #[serde(default)]
+    pub(crate) sample: crate::registration::Sample,
+    #[serde(default)]
     pub(crate) ended: bool,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub(crate) linked_commits: BTreeSet<String>,
@@ -376,10 +380,7 @@ impl Run {
     }
 
     pub fn changed(&self) -> bool {
-        self.header.registration.is_some()
-            || !self.evidence.is_empty()
-            || !self.results.is_empty()
-            || !self.responses.is_empty()
+        !self.evidence.is_empty() || !self.results.is_empty() || !self.responses.is_empty()
     }
 
     pub fn runtime_for(&self, id: &str) -> Option<String> {
@@ -616,6 +617,7 @@ impl Run {
     }
 
     pub fn observe(&mut self, e: &EventEnvelope) -> Result<()> {
+        self.header.sample.observe(e);
         let mut request = None;
         let mut attempt = None;
         let tool = match &e.payload {
@@ -623,11 +625,14 @@ impl Run {
                 parent_run_id,
                 base_oid,
                 started_at_ms,
+                provenance,
                 harness_id,
                 ..
             } => {
                 self.header.base_oid.clone_from(base_oid);
-                self.header.registered = e.recorded_at_ms.filter(|ms| ms == started_at_ms);
+                self.header.registered = e
+                    .recorded_at_ms
+                    .filter(|ms| ms == started_at_ms && provenance.source == "art_cli");
                 self.header.parent.clone_from(parent_run_id);
                 self.header.start = Some(record_digest(e));
                 self.header.t3 = harness_id == T3_DESKTOP;
@@ -637,7 +642,8 @@ impl Run {
                 self.header.linked_commits.insert(original_oid.clone());
                 return Ok(());
             }
-            EventPayload::RunEnded { .. } => {
+            EventPayload::RunEnded { ended_at_ms, .. } => {
+                self.header.closed_at_ms = Some(*ended_at_ms);
                 self.header.ended = true;
                 return Ok(());
             }

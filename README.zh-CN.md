@@ -106,7 +106,7 @@ art --lang zh-CN --repo agent-run-tracker --data-repo laneflow-agent-runs report
 
 先认识三个词：
 
-- **Run**：编程助手为某项工作运行的一次，从 `art run start` 到 `art run end`。
+- 一个 **Run** 记录同一执行主体的一段工作。确认交出控制权后，可以[交接工作树](docs/cli-design.md#hand-off-a-worktree)。历史漏记的工作可以[追溯登记](docs/cli-design.md#register-missed-work)。
 - **工作项**：Run 所做的事，即一个 GitHub issue 或 PR，写成 `gh:<owner>/<repo>#<编号>`。
 - **数据仓**：存放 Run 记录的目录，放在项目之外。只在本机使用时，普通目录就可以；要与团队共享，再把它建成 Git 仓库。
 
@@ -206,7 +206,9 @@ art registry lookup --harness "Codex"
 直接预览已观测的 token 分项。进行中可先采集到已完成的条目，轮次结束后再补齐，重复导入不会重复统计。
 其他启动证据仍可按[预览复核流程](docs/cli-design.md#guarded-t3-imports)导入。
 在 T3 中[切换执行引擎](docs/cli-design.md#collect-a-t3-task-across-engines)时，可用 `ingest t3` 将 Codex、Claude Code、Antigravity 各段用量归入同一工作项。
-根引擎、提供方实例或原生会话发生变化时，新建一个 ART Run。提供已授权的完整转录和 ACP 服务端日志后，ART 会自动关联 Antigravity 的响应。
+仅切换模型或从评审转为修复时，沿用已核实的原会话。根引擎、提供方实例或原生会话发生变化时，新建一个 ART Run。
+原主体已经交出控制权但日志仍在写入时，Agent 可凭证据预览并确认 `run handoff`。晚到的结果仍归原 Run。
+漏记的历史工作可用 `run backfill` 登记后再单独导入用量。提供已授权的完整转录和 ACP 服务端日志后，ART 会自动关联 Antigravity 的响应。
 Codex 中断前已核实的用量仍会保留，漏采时总量保持未知。Agent 可以在早期轮次移出窗口前[分批采集](skills/agent-run-tracker/references/ingestion.md#long-t3-threads)，无需用户在每次切换时手动登记。ART 不会在后台自动读取日志。
 用 `report breakdown --by runtime` 或 `--by agent` 查看各引擎或执行主体的投入。
 已有上游独立清单或 OpenAI 响应回执时，可[预览补证结果](docs/cli-design.md#independent-request-evidence)，

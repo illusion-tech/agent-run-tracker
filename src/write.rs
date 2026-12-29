@@ -387,15 +387,9 @@ impl<'r> RunTxn<'r> {
         }
         for (idx, event) in events.iter().enumerate() {
             let mut violations = record_violations(event);
-            if let Some(r) = crate::registration::fact(event)
-                && open
-                    .path
-                    .parent()
-                    .and_then(Path::file_name)
-                    .and_then(|s| s.to_str())
-                    != Some(&r.year_month)
-            {
-                return Err(WriteError::Validation("registration_month_mismatch".into()));
+            if let Some(r) = crate::registration::fact(event) {
+                r.check_location(&open.path)
+                    .map_err(|e| WriteError::Validation(e.into()))?;
             }
             if let EventPayload::TaskLinked { task_id } = &event.payload {
                 violations.extend(work_item_violation(datasets.as_ref(), &open.repo, task_id));

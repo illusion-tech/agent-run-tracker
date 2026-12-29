@@ -60,8 +60,9 @@ automatic directory search.
 Check for `timeline.schema_version = 5` in the T3 capabilities. Use the
 normal ART lifecycle on the same verified work item. Keep the Run when
 only the model changes in the same session. When the root engine,
-provider instance or native session changes, end the preceding Run and
-use a new one.
+provider instance or native session changes, use a new Run. After
+release, [transfer control](#transfer-control-or-register-missed-work)
+when the predecessor still owns the pointer.
 Returning to Codex after Claude Code is another segment. If an ordinal
 is missing or an intermediate file has never been verified, start a new
 ART Run for the next verified segment. Even identical session IDs on
@@ -500,6 +501,48 @@ options. Never widen or drop the bounds of a shared session: without this Run's
 upper bound, a range also selects the requests of the next Run, whose own import
 then fails with `record_owned_by_other_run`. That error means that a record
 already belongs to another Run. Do not import it twice, and stop on any conflict.
+
+## Transfer control or register missed work
+
+Check the installed subcommand help, data-repository pin and writer versions
+before using this procedure. Check the task, worktree, exact Run, storage
+month and both upstream sessions. Never assume release from inactivity, a
+model change or the host thread. Keep a verified continuation in place.
+Keep the initial role. Bind individual review, repair and verification
+members only with the corresponding evidence. Parallel work belongs in
+separate worktrees. Reserve parent links for actual delegation.
+
+1. Keep a private JSON receipt with `schema_version: 1`, a unique
+   `evidence_id`, `dataset`, `task_id`, `source` and `target`. The target
+   carries a stable provider-qualified `session_id`, exact `harness_id`,
+   `harness_version` (or `unknown`), initial `role` and optionally
+   `runtime` with `runtime_id` and any known `runtime_version`.
+2. For a confirmed release use `run handoff --evidence-file FILE`.
+   The source names `run_id`, `year_month`, `session_id` and
+   `released: true`. Add `range` with inclusive `first` and `last`
+   only when proven. An unreadable native source can leave the range
+   pending. Never widen access to obtain it. If the old executor is
+   still working, stop.
+3. For missed work without an earlier ID use
+   `run backfill --evidence-file FILE --file SOURCE.jsonl`. The source
+   specifies one-based inclusive `first` and `last` lines, and `sha256`
+   of exactly those bytes including line endings. Verify the session
+   identity in the selected JSON objects. Omit unsupported
+   `work_started_at_ms`, `work_ended_at_ms`, `base_oid` and `output_oid`.
+   Full local commit IDs are required. An output also requires a
+   `commit_created` row with matching `oid`, `session_id` and `task_id`.
+   Use `run restore` for a verified original identity.
+4. Give both commands explicit `--repo`, `--data-repo` and `--json`.
+   Check the preview, then repeat with `--expect-selection` and its
+   `selection`. Keep the receipt private and unchanged. An interrupted
+   handoff reports `handoff_pending` and `resume_selection` in
+   `run status`. Repeat the original operation with that selection.
+   Verify the successor ID before using its pointer.
+5. Use explicit Run IDs and months to collect and close old or
+   retrospective Runs. Registration itself adds no usage. Keep late
+   results with the initiating Run. Check registration and observation
+   times separately in `report runs`. Report any gaps. Do not infer
+   effort or delivery from an administrative interval.
 
 ## Finish once
 

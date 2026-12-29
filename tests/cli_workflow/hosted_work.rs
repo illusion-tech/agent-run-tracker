@@ -1690,3 +1690,56 @@ fn a_later_delegation_proves_the_executor_after_withdrawal_or_split_registration
         assert_eq!(result["member_work"]["assigned"]["tokens"], 900);
     }
 }
+
+#[test]
+fn registration_publication_checks_the_predecessor_even_before_work_is_attributed() {
+    let (w, a) = started("transfer-publish");
+    let _remote = baseline(&w);
+    let proof = json!({"schema_version":1,"evidence_id":"a-b","dataset":"demo","task_id":work_item("one"),
+        "source":{"session_id":"private-a","run_id":a,"year_month":MONTH,"released":true},
+        "target":{"session_id":"private-b","role":"review","harness_id":T3,"harness_version":"unknown"}});
+    fs::write(w.tree.join("release.json"), proof.to_string()).unwrap();
+    let mut args = vec!["handoff", "--evidence-file", "release.json"];
+    let dry = success(w.run(&w.tree, &args));
+    args.extend(["--expect-selection", dry["selection"].as_str().unwrap()]);
+    let b = success(w.run(&w.tree, &args));
+    close(&w);
+    success(w.run(
+        &w.tree,
+        &[
+            "end",
+            "--run",
+            &a,
+            "--year-month",
+            MONTH,
+            "--status",
+            "succeeded",
+        ],
+    ));
+    reject_other(
+        command(
+            &w,
+            &[
+                "publish",
+                "--run",
+                b["run_id"].as_str().unwrap(),
+                "--via",
+                "push",
+                "--dry-run",
+            ],
+        ),
+        "missing_member_endpoint",
+    );
+    let view = success(command(
+        &w,
+        &[
+            "publish",
+            "--via",
+            "push",
+            "--task",
+            &work_item("one"),
+            "--dry-run",
+        ],
+    ));
+    assert_eq!(view["member_scope"]["required_runs"], json!([a]));
+}

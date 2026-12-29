@@ -125,6 +125,7 @@ pub(crate) fn parse_pr_source(
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct RunListRow {
+    pub timing: Box<crate::registration::Timing>,
     pub run_id: String,
     /// Immutable end evidence. The flat completeness fields are current.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -691,7 +692,7 @@ impl TelemetryDb {
                     replay_digest TEXT
                 );
                 CREATE TABLE IF NOT EXISTS member_scopes (
-                    owner TEXT PRIMARY KEY, changed INTEGER NOT NULL, projection TEXT NOT NULL
+                    owner TEXT PRIMARY KEY, changed INTEGER NOT NULL, projection TEXT NOT NULL, timing TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS member_tasks (
                     task_id TEXT NOT NULL, owner TEXT NOT NULL, PRIMARY KEY(task_id,owner)
@@ -1997,6 +1998,7 @@ impl TelemetryDb {
         // Only the calls this batch touched need refinement. Scanning every
         // Copilot request on every batch is what made a rebuild quadratic.
         let mut affected = BTreeSet::new();
+        let mut new_starts = BTreeSet::new();
         // Register each Run before applying its ending and coverage fields.
         let starts =
             |event: &&EventEnvelope| matches!(event.payload, EventPayload::RunStarted { .. });
@@ -2007,6 +2009,13 @@ impl TelemetryDb {
         {
             if !self.register_event(event)? {
                 continue;
+            }
+            if starts(&event) {
+                new_starts.insert(event.run_id.as_str());
+            } else if crate::registration::fact(event).is_some()
+                && !new_starts.contains(event.run_id.as_str())
+            {
+                return Err("late_run_registration".into());
             }
             inserted += 1;
             match &event.payload {
@@ -3620,14 +3629,7 @@ impl TelemetryDb {
                     }
                     if let Some(r) = crate::registration::fact(e) {
                         r.check_dataset(dataset, datasets)?;
-                        if file
-                            .parent()
-                            .and_then(Path::file_name)
-                            .and_then(|s| s.to_str())
-                            != Some(&r.year_month)
-                        {
-                            return Err("registration_month_mismatch".into());
-                        }
+                        r.check_location(file)?;
                     }
                     if let Some(w) = crate::work::fact(e) {
                         w.check_dataset(dataset, datasets)?;

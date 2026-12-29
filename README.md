@@ -133,7 +133,9 @@ by what they used and whether they were accepted.
 
 Three terms first:
 
-- **Run**: one stretch of agent work, from `art run start` to `art run end`.
+- A **Run** records one executor's work. [Hand off a worktree](docs/cli-design.md#hand-off-a-worktree)
+  after a confirmed release or [register missed work](docs/cli-design.md#register-missed-work)
+  with a separate retrospective receipt.
 - **Work item**: what the Run works on, a GitHub issue or pull request, written
   `gh:<owner>/<repo>#<number>`.
 - **Data repository**: the directory that holds the records, outside your
@@ -264,7 +266,12 @@ launch records. Antigravity version 2 evidence also covers pending tools.
 When you [switch engines in T3](docs/cli-design.md#collect-a-t3-task-across-engines),
 use `ingest t3` to collect Codex, Claude Code and Antigravity segments
 under one task. Start a new ART Run when the engine, provider instance
-or native session changes. ART can match Antigravity steps automatically
+or native session changes. Keep a verified session when only the model or
+the phase changes. Once control is released, the agent can preview and
+confirm `run handoff` while the old log is still being written. Keep late
+results with the original Run. For missed work, register the historical
+interval with `run backfill` before importing usage separately.
+ART can match Antigravity steps automatically
 from an authorized full transcript and ACP server log. Interrupted Codex
 turns retain observed usage. Missing turns keep the total unknown.
 The agent can [collect in batches](skills/agent-run-tracker/references/ingestion.md#long-t3-threads)

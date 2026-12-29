@@ -303,7 +303,8 @@ pointer.
 Follow these rules when you work with a Run:
 
 - Check `art --json run status` before and after starting. If a Run is active,
-  verify who owns it, then resume it or use a separate worktree. Never end an
+  verify who owns it. Resume a proven continuation, use a separate worktree
+  for parallel work or [hand over control](#hand-off-a-worktree) after release. Never end an
   unrelated Run to free the pointer.
 - To import into a saved Run or link a commit to it, pass the original
   `--repo`, `--data-repo`, `--run` and `--year-month`. With an explicit
@@ -510,7 +511,7 @@ bypass a check.
 | --- | --- |
 | [Setup and validation](#top-level-setup--validation) | `init`, `new-id`, `validate`, `version` |
 | [`registry`](#registry) | `lookup`, `check`, `pricelist` |
-| [`run`](#run-lifecycle-art-run) | `start`, `status`, `link-task`, `link-commit`, `end`, `defer`, `finalize`, `deferred`, `clear-ended`, `restore`, `list` |
+| [`run`](#run-lifecycle-art-run) | `start`, `status`, `handoff`, `backfill`, `link-task`, `link-commit`, `end`, `defer`, `finalize`, `deferred`, `clear-ended`, `restore`, `list` |
 | [`ingest`](#log-ingestion-art-ingest) | `capabilities`, `locate`, `inspect`, `evidence`, `t3`, `codex`, `claude-code`, `claude-code-otel`, `claude-code-events`, `antigravity`, `mcode`, `zcode`, `opencode`, `copilot-otel`, `copilot-session` |
 | [`copilot`](#copilot-sources) | `watch`, `install-hooks` |
 | [`sync`](#synchronization-art-sync) | `pr`, `task`, `links`, `rebuild` |
@@ -694,6 +695,111 @@ replaces an executable.
 
 ### Run lifecycle (`art run`)
 
+#### Run identity and clocks
+
+One Git worktree has one active pointer. Keep it for a proven continuation of
+the same upstream execution, including model or effort changes, a wait, or a
+reviewer's subsequent repair. Keep the first role. Bind phases only to proved
+request or tool members, leaving the others unassigned. A host thread alone
+cannot prove continuity.
+
+- A different executor taking control of the same work item gets a fresh Run
+  and a directed predecessor link, even when returning to a previous executor.
+  This records control, without asserting delegation, independent review or
+  rework.
+- Concurrent work needs separate worktrees. Use a parent only for a proved
+  delegation. A fork has its own identity and needs separate evidence for any
+  ancestry.
+- Restore an existing identity only with its original records. An unregistered
+  historical segment needs a fresh retrospective identity.
+
+The JSON start receipt includes `registered_at_ms`, `started_at_ms` and
+`year_month`. The two times agree on a normal start. The storage month may be
+explicitly selected. Keep these separate from provider event times, attested
+working limits and administrative closure. A missing boundary stays unknown.
+First and last observations bound a sample only. Status and refused starts
+expose `pointer_state`, including `ended_pending_cleanup` for a terminal Run
+that still owns its pointer.
+
+#### Hand off a worktree
+
+Prepare a private JSON file from explicit release evidence. The source
+identifies the outgoing execution, the target identifies the incoming
+execution. ART checks this assertion against its own records. The host or
+operator must first establish that the executor has relinquished control. A
+source still flushing output is allowed. An executor still working cannot be
+released by this command.
+
+```json
+{"schema_version":1,"dataset":"demo","task_id":"gh:example/demo#187","evidence_id":"unique-release",
+ "source":{"run_id":"run_01m9t0761tqytddpqpf3y53tbg","year_month":"2026-11","session_id":"old-session","released":true,"range":{"first":1,"last":7}},
+ "target":{"session_id":"new-session","harness_id":"t3tools/t3code/desktop","harness_version":"unknown","role":"review","runtime":{"runtime_id":"anthropic/claude-code"}}}
+```
+
+```sh
+art --json --repo demo --data-repo DATA run handoff --evidence-file release.json
+art --json --repo demo --data-repo DATA run handoff --evidence-file release.json --expect-selection SELECTION
+```
+
+Preview reads the specified evidence and registered data without opening a
+native log. Use stable, provider-qualified session IDs. A known inclusive
+source range yields `sealed`. Omit the range for `range_pending` when the
+source is unavailable. A terminal predecessor still holding the pointer yields
+`ended`. Keep the private file through recovery. Only blinded anchors,
+approved metadata and the original bounds enter the new Run. The disposition
+describes the time of transfer. Later results stay with the original call. Use
+the old `--run` and `--year-month` for guarded imports and explicit closure.
+The normal finalization and publication checks still apply.
+
+Confirmation locks the worktree and data repository, records a private ticket
+in the old pointer, writes the successor, then replaces the pointer
+atomically. On interruption use `run status` and repeat with the same evidence
+and `resume_selection`. A pending ticket blocks ordinary pointer changes. A
+confirmed retry after publication writes zero additional records. A changed
+selection before confirmation requires another preview.
+
+#### Register missed work
+
+Use `run restore` for a known original Run. For previously unregistered work,
+select an explicit private JSONL file and an independent receipt. Use the same
+top-level fields and target as for handoff, with a unique evidence ID and the
+following replacement for `source`.
+
+```json
+{"first":1,"last":9,"sha256":"<lowercase SHA-256 of the selected bytes>","work_ended_at_ms":1796083186000}
+```
+
+```sh
+art --json --repo demo --data-repo DATA run backfill --evidence-file receipt.json --file source.jsonl
+art --json --repo demo --data-repo DATA run backfill --evidence-file receipt.json --file source.jsonl --expect-selection SELECTION
+```
+
+The bounds are inclusive, one-based physical lines, independent of any adapter
+ordinals. Hash the selected bytes including their existing line terminators.
+Each row must be a JSON object. At least one must identify the target session
+by `session_id`, `sessionId`, `payload.session_id` or the ID in a session
+metadata row. All stated session and work item identities must agree. A
+private, authorized projection may carry those fields when the native format
+lacks them. The caller is responsible for the truth of this evidence and
+stable session IDs across snapshots. ART cannot authenticate an operator's
+assertion.
+
+Omit unknown `work_started_at_ms`, `work_ended_at_ms`, `base_oid` and
+`output_oid` independently. Times must be attested UTC Unix milliseconds. Use
+full lowercase commit IDs in the current checkout. To attribute a contribution
+without an original trailer, the selected source must additionally contain a
+`commit_created` row with the exact `session_id`, `task_id` and `oid`. A
+commit object alone establishes existence. ART never changes Git history.
+
+Confirmation registers a fresh Run at the current time and UTC storage month.
+It leaves the active pointer untouched and the retrospective Run open for
+explicit collection and closure. Import usage with the normal adapter and the
+returned `--run` and `--year-month`, then `run end` with that same target.
+Registration adds no measured usage. Keeping the original receipt and selected
+bytes gives a repeatable result even after closure. Conflicting evidence IDs
+and overlapping backfills of the same stream fail. Correct existing published
+evidence through the corresponding append-only evidence path.
+
 #### Start a Run
 
 ```text
@@ -734,7 +840,10 @@ art run start --harness <ID> [--role <ROLE>] [--harness-version <VER>]
 `art run status` shows the active Run of the worktree. With `--json`, `active`
 holds the pointer and `task_ids` the work items that the Run file links.
 `task_ids` is `null` when the file cannot be read. In an idle worktree both
-fields are `null`.
+fields are `null`. Check `pointer_state` before taking action. It can be
+`idle`, `active`, `unverified`, `ended_pending_cleanup` or `handoff_pending`.
+For the last case, keep the pointer and use `resume_selection` with the
+original release file. Do not run an older writer against a prepared ticket.
 
 #### Link work items
 
@@ -3534,6 +3643,30 @@ performance of any actual model.
 
 #### Run details within a work item
 
+Run rows include a `timing` object. Look at each clock separately.
+
+- `registered_at_ms`, `closed_at_ms` and `registration_elapsed_ms` describe
+  the administrative interval. Original lifecycle fields stay available.
+- `observed_requests` and `timed_requests` describe the sample of direct
+  request records. `first_observed_at_ms` and `last_observed_at_ms` bound
+  available source evidence. `observation_span_ms` needs at least two timed
+  requests on one source clock. A single early event has no diagnostic.
+  Check `all_observed_requests_before_registration` and `base_matches_output`
+  against the original receipts. Neither code reassigns work.
+- `work_started_at_ms` and `work_ended_at_ms` are independent attestations.
+  Only a pair supplies `work_elapsed_ms`. For a retrospective registration
+  `wall_time_ms` stays unknown so administrative time cannot become work.
+- Consult `metric_coverage.tool_active_time_ms` for the union of proved
+  tool intervals within each Run. Check `state` before using a value.
+  For delivery, consult the cohort's `delivery_ms` with its acceptance
+  evidence and declared clock. Waiting and parallel work preclude inferring
+  active effort from a span.
+- `timing.registration` records the original disposition, predecessor
+  and evidence anchors or the retrospective source interval. The
+  [member history](#member-attribution-and-corrections) retains later
+  phase changes. A reviewer's repair stays in the same Run when the
+  executor continues. Attribute only the proved repair members.
+
 `report runs` returns every selected Run of a work item with its evidence. For
 one known Run, use its full ID. To investigate, select the same failures as the
 task report or the same coverage gaps as Doctor.
@@ -3587,7 +3720,8 @@ name as GitHub spells them and a positive number without leading zeros, for
 example `gh:illusion-tech/laneflow#1742`.
 
 A Run links each of its work items once, with `run start --task`,
-`run link-task` or `run restore --task`, and an ended Run links at least one.
+`run link-task`, `run restore --task` or the receipt for `run handoff` or
+`run backfill`. An ended Run links at least one.
 One Run may link several work items that were worked on together. `report task`
 then counts it whole under each of them.
 
@@ -3639,51 +3773,3 @@ diagnostic. Check the diagnostic locally, and stop publication on any error.
   imports the output of the child harness when it exits.
 - `art listen-otel`: a local OTLP/HTTP collector endpoint for real-time
   streaming from harnesses that support OTel.
-
-## Run identity and clocks
-
-One Git worktree has one active pointer. Keep it for a proven continuation of the same upstream execution, including model or effort changes, a wait, or a reviewer's subsequent repair. Keep the first role. Bind phases only to proved request or tool members, leaving the others unassigned. A host thread alone cannot prove continuity.
-
-- A different executor taking control of the same work item gets a fresh Run and a directed predecessor link, even when returning to a previous executor. This records control, without asserting delegation, independent review or rework.
-- Concurrent work needs separate worktrees. Use a parent only for a proved delegation. A fork has its own identity and needs separate evidence for any ancestry.
-- Restore an existing identity only with its original records. An unregistered historical segment needs a fresh retrospective identity.
-
-The JSON start receipt includes `registered_at_ms`, `started_at_ms` and `year_month`. The two times agree on a normal start. The storage month may be explicitly selected. Keep these separate from provider event times, attested working limits and administrative closure. A missing boundary stays unknown. First and last observations bound a sample only. Status and refused starts expose `pointer_state`, including `ended_pending_cleanup` for a terminal Run that still owns its pointer.
-
-### Hand off a worktree
-
-Prepare a private JSON file from explicit release evidence. The source identifies the outgoing execution, the target identifies the incoming execution. ART checks this assertion against its own records. The host or operator must first establish that the executor has relinquished control. A source still flushing output is allowed. An executor still working cannot be released by this command.
-
-```json
-{"schema_version":1,"dataset":"demo","task_id":"gh:example/demo#187","evidence_id":"unique-release",
- "source":{"run_id":"run_01m9t0761tqytddpqpf3y53tbg","year_month":"2026-11","session_id":"old-session","released":true,"range":{"first":1,"last":7}},
- "target":{"session_id":"new-session","harness_id":"t3tools/t3code/desktop","harness_version":"unknown","role":"review","runtime":{"runtime_id":"anthropic/claude-code"}}}
-```
-
-```sh
-art --json --repo demo --data-repo DATA run handoff --evidence-file release.json
-art --json --repo demo --data-repo DATA run handoff --evidence-file release.json --expect-selection SELECTION
-```
-
-Preview reads the specified evidence and registered data without opening a native log. Use stable, provider-qualified session IDs. A known inclusive source range yields `sealed`. Omit the range for `range_pending` when the source is unavailable. A terminal predecessor still holding the pointer yields `ended`. Keep the private file through recovery. Only blinded anchors, approved metadata and the original bounds enter the new Run. The disposition describes the time of transfer. Later results stay with the original call. Use the old `--run` and `--year-month` for guarded imports and explicit closure. The normal finalization and publication checks still apply.
-
-Confirmation locks the worktree and data repository, records a private ticket in the old pointer, writes the successor, then replaces the pointer atomically. On interruption use `run status` and repeat with the same evidence and `resume_selection`. A pending ticket blocks ordinary pointer changes. A confirmed retry after publication writes zero additional records. A changed selection before confirmation requires another preview.
-
-### Register missed work
-
-Use `run restore` for a known original Run. For previously unregistered work, select an explicit private JSONL file and an independent receipt. Use the same top-level fields and target as for handoff, with a unique evidence ID and the following replacement for `source`.
-
-```json
-{"first":1,"last":9,"sha256":"<lowercase SHA-256 of the selected bytes>","work_ended_at_ms":1796083186000}
-```
-
-```sh
-art --json --repo demo --data-repo DATA run backfill --evidence-file receipt.json --file source.jsonl
-art --json --repo demo --data-repo DATA run backfill --evidence-file receipt.json --file source.jsonl --expect-selection SELECTION
-```
-
-The bounds are inclusive, one-based physical lines, independent of any adapter ordinals. Hash the selected bytes including their existing line terminators. Each row must be a JSON object. At least one must identify the target session by `session_id`, `sessionId`, `payload.session_id` or the ID in a session metadata row. All stated session and work item identities must agree. A private, authorized projection may carry those fields when the native format lacks them. The caller is responsible for the truth of this evidence and stable session IDs across snapshots. ART cannot authenticate an operator's assertion.
-
-Omit unknown `work_started_at_ms`, `work_ended_at_ms`, `base_oid` and `output_oid` independently. Times must be attested UTC Unix milliseconds. Use full lowercase commit IDs in the current checkout. To attribute a contribution without an original trailer, the selected source must additionally contain a `commit_created` row with the exact `session_id`, `task_id` and `oid`. A commit object alone establishes existence. ART never changes Git history.
-
-Confirmation registers a fresh Run at the current time and UTC storage month. It leaves the active pointer untouched and the retrospective Run open for explicit collection and closure. Import usage with the normal adapter and the returned `--run` and `--year-month`, then `run end` with that same target. Registration adds no measured usage. Keeping the original receipt and selected bytes gives a repeatable result even after closure. Conflicting evidence IDs and overlapping backfills of the same stream fail. Correct existing published evidence through the corresponding append-only evidence path.

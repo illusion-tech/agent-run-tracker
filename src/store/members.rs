@@ -84,8 +84,16 @@ impl TelemetryDb {
         let encoded = serde_json::to_string(run).map_err(|e| e.to_string())?;
         self.conn
             .execute(
-                "INSERT OR REPLACE INTO member_scopes VALUES (?1,?2,?3)",
-                params![id, run.changed(), encoded],
+                "INSERT OR REPLACE INTO member_scopes VALUES (?1,?2,?3,?4)",
+                params![
+                    id,
+                    // The receipt requires graph validation, but does not
+                    // revise member attribution or the selected cost basis.
+                    run.changed() || run.header.registration.is_some(),
+                    encoded,
+                    serde_json::to_string(&crate::registration::Timing::from_header(&run.header))
+                        .map_err(|e| e.to_string())?
+                ],
             )
             .map_err(sql)?;
         for task in run.linked.union(&run.affected) {

@@ -444,6 +444,42 @@ impl Text {
                 ),
             );
         }
+        self.registration(r);
+    }
+
+    pub(super) fn registration(&mut self, r: &RunListRow) {
+        use agent_run_tracker::registration::Origin;
+        if let Some(receipt) = &r.timing.registration {
+            match &receipt.origin {
+                Origin::Handoff {
+                    previous,
+                    previous_month,
+                    disposition,
+                    ..
+                } => {
+                    let state = serde_json::json!(disposition);
+                    self.row(
+                        "  Predecessor",
+                        format!(
+                            "{previous}  {previous_month}  {}",
+                            state.as_str().unwrap_or_default()
+                        ),
+                    );
+                }
+                Origin::Backfill { interval, .. } => self.row(
+                    "  Backfill",
+                    format!("{}–{}", interval.first, interval.last),
+                ),
+            }
+        }
+        for code in &r.timing.diagnostics {
+            let message = if self.pretty {
+                self.lang.text(&format!("run-{}", code.replace('_', "-")))
+            } else {
+                code.to_owned()
+            };
+            self.row("  Run diagnostic", message);
+        }
     }
 
     fn outcomes(&mut self, s: &TaskSummary) {

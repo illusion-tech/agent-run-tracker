@@ -49,7 +49,8 @@ impl Text {
             }
         });
         let wall = self.optional(r.wall_time_ms);
-        let timestamp = |ms: Option<i64>| ms.map_or_else(|| self.unknown(), |v| v.to_string());
+        let unknown = self.unknown();
+        let timestamp = |ms: Option<i64>| ms.map_or_else(|| unknown.clone(), |v| v.to_string());
         let (start, end) = (
             timestamp(detail.started_at_ms),
             timestamp(detail.ended_at_ms),
@@ -115,6 +116,41 @@ impl Text {
                 format!("shared={} task_ids={}", r.shared, r.task_ids.join(",")),
             );
         }
+        let t = &r.timing;
+        self.row(
+            "  Registration ms",
+            format!(
+                "{} → {}  ({})",
+                timestamp(t.registered_at_ms),
+                timestamp(t.closed_at_ms),
+                self.optional(t.registration_elapsed_ms)
+            ),
+        );
+        self.row(
+            "  Observations ms",
+            format!(
+                "{} → {}  ({}, {}/{})",
+                timestamp(t.first_observed_at_ms),
+                timestamp(t.last_observed_at_ms),
+                self.optional(t.observation_span_ms),
+                t.timed_requests,
+                t.observed_requests
+            ),
+        );
+        self.row(
+            "  Work bounds ms",
+            format!(
+                "{} → {}  ({})",
+                timestamp(t.work_started_at_ms),
+                timestamp(t.work_ended_at_ms),
+                self.optional(t.work_elapsed_ms)
+            ),
+        );
+        self.row(
+            "  Tool active ms",
+            self.metric_duration(&detail.metric_coverage.tool_active_time_ms),
+        );
+        self.registration(r);
         if let Some(root) = &r.declared_root_runtime {
             let value = format!(
                 "{} {}",
