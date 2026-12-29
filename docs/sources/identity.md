@@ -34,6 +34,17 @@ An identity that names a native ID binds it: the record states the same ID in
 `native_event_id`, or in `native_message_id` for a message of a Claude Code
 transcript.
 
+## Session transfers and retrospective bounds
+
+Keep the provider and instance in the private session identity. Reuse that
+identity when returning to a native session after another executor's Run.
+The [registration receipt](../cli-design.md#run-identity-and-clocks) binds
+control or a historical selection. It leaves native request keys,
+initiating tools, attribution and cumulative counter baselines unchanged.
+Use the original Run and original range when a result arrives late.
+Backfill uses physical JSONL lines for the private byte digest. Translate
+them to the reader's own bounds for explicit collection.
+
 ## Notes by source
 
 - **Codex Desktop**: later metadata for a response becomes a revision of its

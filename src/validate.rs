@@ -261,16 +261,10 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
                         .errors
                         .push(format!("{}:{line_no}: {code}", file.display()));
                 }
-                if file
-                    .parent()
-                    .and_then(Path::file_name)
-                    .and_then(|s| s.to_str())
-                    != Some(&r.year_month)
-                {
-                    report.errors.push(format!(
-                        "{}:{line_no}: registration_month_mismatch",
-                        file.display()
-                    ));
+                if let Err(code) = r.check_location(&file) {
+                    report
+                        .errors
+                        .push(format!("{}:{line_no}: {code}", file.display()));
                 }
             }
             if let Some(f) = crate::work::fact(&event)

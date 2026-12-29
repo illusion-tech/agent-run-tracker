@@ -9,6 +9,20 @@ are described on their GitHub Release pages.
 
 ### Highlights
 
+- **Hand off unfinished work or register missed work** (#187).
+  Preview and confirm `run handoff` after the previous executor releases
+  control. Resume an interrupted transfer without creating another Run.
+  `run backfill` registers a verified historical interval under a fresh ID
+  without moving the active pointer or changing Git history. Both commands
+  require explicit evidence. Import usage separately. Start receipts now
+  include registration time and month.
+- **Read historical times separately** (#187). Existing reports can now
+  flag a sample entirely before registration or a base commit also linked
+  as output. The original records, roles and charges stay intact. Reports
+  separate registration elapsed time, observed requests and attested work
+  boundaries from tool activity and delivery. Retrospective administrative
+  time is excluded from work totals.
+
 - **Check each metric separately** (#186). Task, Run, breakdown,
   comparison and doctor reports distinguish exact values, proven lower
   bounds, unknowns and inapplicable measurements in `metric_coverage`.
@@ -137,10 +151,16 @@ are described on their GitHub Release pages.
 
 ### Upgrading
 
+- **Coordinate the upgrade before handoff or backfill** (#187). Upgrade
+  writers, readers, validators and the data repository pin before using
+  v3 `run_registration` evidence. Older writers can ignore an interrupted
+  ticket. Finish a pending transfer with the same build. Rebuild the local
+  cache with `art sync rebuild` for layout 53. No historical records need
+  rewriting. Rust callers should check the [API changes](docs/compatibility.md#run-handoff-and-retrospective-registration).
 - **Upgrade before publishing new coverage evidence** (#186). Upgrade
   readers, validators and the data repository's CI pin before publishing
   a v3 `run_ended` with `tool_gaps` or a `desktop_usage` revision with
-  `missing_compaction_responses`. Run `art sync rebuild` for layout 52.
+  `missing_compaction_responses`. Run `art sync rebuild` for layout 53.
   When calling `TelemetryDb::ingest_events`, include the original call
   and its source bindings in the same batch or an earlier committed batch.
   An orphan result, a conflicting root runtime or a Codex CLI meter
@@ -203,7 +223,7 @@ are described on their GitHub Release pages.
   projection with `art sync rebuild`. Existing Run files and links stay as
   written. Older Runs have no declared root runtime. Historical default
   statuses do not count as confirmation in the new outcome report.
-  Refresh the projection to layout 52. For member changes and work results,
+  Refresh the projection to layout 53. For member changes and work results,
   review the files and dependencies with `publish --dry-run` and confirm
   with `--expect-scope`. Keep the original cohort and acceptance snapshot.
   Compare the new member totals separately from historical Run labels.

@@ -120,6 +120,34 @@ impl Registration {
         }
     }
 
+    /// Ordinary starts need not declare their storage month. Verify the
+    /// outgoing file's actual location even for those historical starts.
+    pub(crate) fn check_location(&self, path: &std::path::Path) -> Result<(), &'static str> {
+        let error = "registration_month_mismatch";
+        let month = path.parent().ok_or(error)?;
+        if month.file_name().and_then(|m| m.to_str()) != Some(&self.year_month) {
+            return Err(error);
+        }
+        if let Origin::Handoff {
+            previous_month,
+            previous,
+            ..
+        } = &self.origin
+        {
+            crate::layout::validate_year_month(previous_month).map_err(|_| error)?;
+            crate::run_id::validate_run_id(previous).map_err(|_| error)?;
+            let prior = month
+                .parent()
+                .ok_or(error)?
+                .join(previous_month)
+                .join(format!("{previous}.jsonl"));
+            if !prior.is_file() {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn check_dataset(
         &self,
         key: &str,
@@ -274,4 +302,175 @@ pub fn lookup(
         }
     }
     Ok(existing)
+}
+
+/// Direct, request-level source timestamps only. A mixed clock or absent
+/// source identity cannot establish a duration. No receipt is itself a request.
+#[derive(Default, Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Sample {
+    requests: usize,
+    timed: usize,
+    first: Option<i64>,
+    last: Option<i64>,
+    source: Option<(String, String)>,
+    incompatible: bool,
+}
+
+impl Sample {
+    pub(crate) fn observe(&mut self, e: &EventEnvelope) {
+        use crate::{
+            identity::RecordKey,
+            schema::{MetricMode, MetricScope},
+        };
+        let EventPayload::RequestCompleted {
+            started_at_ms,
+            ended_at_ms,
+            provenance,
+            ..
+        } = &e.payload
+        else {
+            return;
+        };
+        if provenance.scope != MetricScope::Request
+            || provenance.metric_mode != MetricMode::Delta
+            || !RecordKey::decode(&e.ingest_event_id).is_ok_and(|k| k.names_request())
+        {
+            return;
+        }
+        self.requests += 1;
+        let Some(anchor) = &provenance.source_anchor else {
+            self.incompatible = true;
+            return;
+        };
+        let source = (provenance.source.clone(), anchor.clone());
+        if self.source.get_or_insert_with(|| source.clone()) != &source {
+            self.incompatible = true
+        }
+        // Some providers supply just an observation instant. Never fill
+        // missing provider time with ART's registration or import time.
+        let first = started_at_ms.or(*ended_at_ms).or(e.recorded_at_ms);
+        let last = ended_at_ms.or(e.recorded_at_ms).or(*started_at_ms);
+        if let (Some(a), Some(b)) = (first, last) {
+            if b < a {
+                self.incompatible = true;
+                return;
+            }
+            self.timed += 1;
+            self.first = Some(self.first.map_or(a, |x| x.min(a)));
+            self.last = Some(self.last.map_or(b, |x| x.max(b)));
+        }
+    }
+}
+
+/// The registration interval and source observations are distinct from
+/// tool activity (metric coverage) and the delivery clock (cohort acceptance).
+#[derive(Default, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Timing {
+    pub registered_at_ms: Option<i64>,
+    pub closed_at_ms: Option<i64>,
+    pub registration_elapsed_ms: Option<u64>,
+    pub observed_requests: usize,
+    pub timed_requests: usize,
+    pub first_observed_at_ms: Option<i64>,
+    pub last_observed_at_ms: Option<i64>,
+    pub observation_span_ms: Option<u64>,
+    pub work_started_at_ms: Option<i64>,
+    pub work_ended_at_ms: Option<i64>,
+    pub work_elapsed_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub registration: Option<Box<Registration>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<String>,
+}
+
+impl Timing {
+    pub(crate) fn from_header(h: &crate::attribution::Header) -> Self {
+        let registration = h.registration.clone();
+        let (work_started_at_ms, work_ended_at_ms) =
+            match registration.as_deref().map(|r| &r.origin) {
+                Some(Origin::Backfill {
+                    work_started_at_ms,
+                    work_ended_at_ms,
+                    ..
+                }) => (*work_started_at_ms, *work_ended_at_ms),
+                _ => (None, None),
+            };
+        let s = &h.sample;
+        let mut diagnostics = vec![];
+        let (first, last) = if s.incompatible {
+            diagnostics.push("incomparable_source_times".into());
+            (None, None)
+        } else {
+            (s.first, s.last)
+        };
+        if s.requests >= 2
+            && s.timed == s.requests
+            && last.zip(h.registered).is_some_and(|(b, r)| b < r)
+        {
+            diagnostics.push("all_observed_requests_before_registration".into());
+        }
+        if h.base_oid
+            .as_ref()
+            .is_some_and(|oid| h.linked_commits.contains(oid))
+        {
+            diagnostics.push("base_matches_output".into());
+        }
+        let elapsed = |start: Option<i64>, end: Option<i64>| {
+            start
+                .zip(end)
+                .filter(|(a, b)| a <= b)
+                .map(|(a, b)| b.abs_diff(a))
+        };
+        Self {
+            registered_at_ms: h.registered,
+            closed_at_ms: h.closed_at_ms,
+            registration_elapsed_ms: elapsed(h.registered, h.closed_at_ms),
+            observed_requests: s.requests,
+            timed_requests: s.timed,
+            first_observed_at_ms: first,
+            last_observed_at_ms: last,
+            observation_span_ms: if s.timed >= 2 {
+                elapsed(first, last)
+            } else {
+                None
+            },
+            work_started_at_ms,
+            work_ended_at_ms,
+            work_elapsed_ms: elapsed(work_started_at_ms, work_ended_at_ms),
+            diagnostics,
+            registration,
+        }
+    }
+
+    pub fn retrospective(&self) -> bool {
+        self.registration
+            .as_deref()
+            .is_some_and(|r| matches!(r.origin, Origin::Backfill { .. }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incomparable_or_incomplete_samples_do_not_diagnose_a_late_start() {
+        let mut header = crate::attribution::Header::default();
+        header.registered = Some(100);
+        header.sample = Sample {
+            requests: 3,
+            timed: 2,
+            first: Some(5),
+            last: Some(7),
+            ..Sample::default()
+        };
+        let partial = Timing::from_header(&header);
+        assert_eq!(partial.observation_span_ms, Some(2));
+        assert!(partial.diagnostics.is_empty());
+        header.sample.incompatible = true;
+        let mixed = Timing::from_header(&header);
+        assert!(mixed.observation_span_ms.is_none());
+        assert_eq!(mixed.diagnostics, ["incomparable_source_times"]);
+        assert!(mixed.work_elapsed_ms.is_none());
+    }
 }

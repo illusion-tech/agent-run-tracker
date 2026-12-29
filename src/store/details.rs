@@ -390,8 +390,9 @@ impl TelemetryDb {
                             SELECT COALESCE(SUM(d.missing_compactions), 0)
                                  + (COUNT(*) > COUNT(d.missing_compactions))
                             FROM desktop_usage d WHERE d.run_id = r.run_id
-                        )
+                        ), m.timing
                  FROM run_coverage r
+                 LEFT JOIN member_scopes m ON m.owner=r.run_id
                  LEFT JOIN missing_hosted_compactions c ON c.owner=r.run_id
                  WHERE (?1 IS NULL OR EXISTS (
                            SELECT 1 FROM run_tasks t WHERE t.run_id = r.run_id AND t.task_id = ?1))
@@ -440,6 +441,18 @@ impl TelemetryDb {
                         declared.as_deref(),
                         gap_reason.as_deref(),
                     );
+                    let timing: Box<crate::registration::Timing> = row
+                        .get::<_, Option<String>>(19)?
+                        .map(|s| serde_json::from_str(&s))
+                        .transpose()
+                        .map_err(|e| {
+                            rusqlite::Error::FromSqlConversionFailure(
+                                19,
+                                rusqlite::types::Type::Text,
+                                Box::new(e),
+                            )
+                        })?
+                        .unwrap_or_default();
                     Ok(RunInfo {
                         proof: Default::default(),
                         parent_run_id: row.get(12)?,
@@ -471,7 +484,14 @@ impl TelemetryDb {
                             status: row.get(3)?,
                             completeness: row.get(4)?,
                             gap_reason,
-                            wall_time_ms: row.get::<_, Option<i64>>(6)?.map(|v| v as u64),
+                            // The administrative lifetime of a retrospective receipt
+                            // is not a historical work interval.
+                            wall_time_ms: if timing.retrospective() {
+                                None
+                            } else {
+                                row.get::<_, Option<i64>>(6)?.map(|v| v as u64)
+                            },
+                            timing,
                             commit_count: row.get::<_, i64>(7)? as usize,
                         },
                     })

@@ -248,6 +248,31 @@ fn backfill_preserves_unknowns_and_never_claims_an_unrelated_head_or_pointer() {
     ] {
         assert!(!text.contains(secret));
     }
+    let rows: Vec<agent_run_tracker::schema::EventEnvelope> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let mut db = agent_run_tracker::store::TelemetryDb::open(&w.root.join("check.db")).unwrap();
+    assert_eq!(db.ingest_events(&rows[..2]).unwrap(), 2);
+    assert!(
+        db.ingest_events(&rows)
+            .unwrap_err()
+            .contains("late_run_registration")
+    );
+    assert!(
+        db.list_runs(None, None).unwrap()[0]
+            .timing
+            .registration
+            .is_none()
+    );
+    let mut fresh = agent_run_tracker::store::TelemetryDb::open(&w.root.join("fresh.db")).unwrap();
+    assert_eq!(fresh.ingest_events(&rows).unwrap(), 3);
+    assert_eq!(fresh.ingest_events(&rows).unwrap(), 0);
+    assert!(
+        fresh.list_runs(None, None).unwrap()[0]
+            .timing
+            .retrospective()
+    );
     let replay = success(backfill(&w, key));
     assert_eq!(replay["written"], 0);
     assert_eq!(replay["run_id"], run["run_id"]);
@@ -333,6 +358,106 @@ fn backfill_validates_selected_bytes_session_and_output_before_writing() {
         ],
     ));
     assert_eq!(success(backfill(&w, key))["written"], 0);
+    let report = success(read(&w, &["report", "task", &work_item("task")]));
+    let row = &report["runs"][0];
+    assert_eq!(row["timing"]["work_elapsed_ms"], 100);
+    assert!(row["timing"]["registration_elapsed_ms"].is_u64());
+    assert!(row["wall_time_ms"].is_null());
+    assert!(row["timing"]["observation_span_ms"].is_null());
     success(read(&w, &["validate"]));
     success(read(&w, &["sync", "rebuild"]));
+}
+
+#[test]
+fn historical_requests_support_an_observation_span_without_inventing_a_work_interval() {
+    let w = Workspace::new("early-segment");
+    let head = w.commit();
+    w.declare(&w.tree);
+    let task = work_item("task");
+    let a = success(w.run(
+        &w.tree,
+        &[
+            "start",
+            "--task",
+            &task,
+            "--harness",
+            "openai/codex/desktop",
+        ],
+    ));
+    let request = |ordinal: u64, at: i64| {
+        json!({"ordinal":ordinal,"timestamp_ms":at,"type":"token_usage_record",
+        "payload":{"response_id":format!("r{ordinal}"),"model":"gpt-6-astra","usage":{
+        "input_tokens":11,"output_tokens":3,"cached_input_tokens":0,"cache_write_input_tokens":0}}})
+    };
+    let log = format!(
+        "{}\n{}\n{}\n",
+        json!({"ordinal":0,"type":"session_meta","payload":{"id":"old"}}),
+        request(1, 1_600_000_000_000),
+        request(2, 1_600_000_009_000)
+    );
+    fs::write(w.tree.join("past.jsonl"), log).unwrap();
+    let ingest = |to: &str| {
+        success(read(
+            &w,
+            &[
+                "ingest",
+                "codex",
+                "--file",
+                "past.jsonl",
+                "--from-ordinal",
+                "0",
+                "--to-ordinal",
+                to,
+            ],
+        ))
+    };
+    let report = || success(read(&w, &["report", "task", &task]))["runs"][0]["timing"].clone();
+    ingest("1");
+    let first = report();
+    assert_eq!(first["timed_requests"], 1);
+    assert!(first["diagnostics"].is_null());
+    assert!(first["observation_span_ms"].is_null());
+    ingest("2");
+    success(w.run(&w.tree, &["link-commit", "--oid", &head]));
+    success(w.run(&w.tree, &["end", "--status", "succeeded"]));
+    let t = report();
+    assert_eq!(t["registered_at_ms"], a["registered_at_ms"]);
+    assert_eq!(t["observation_span_ms"], 9000);
+    assert_eq!(
+        t["diagnostics"],
+        json!([
+            "all_observed_requests_before_registration",
+            "base_matches_output"
+        ])
+    );
+    assert!(t["work_elapsed_ms"].is_null());
+    assert!(t["registration_elapsed_ms"].is_u64());
+    success(read(&w, &["sync", "rebuild"]));
+    assert_eq!(report(), t);
+}
+
+#[test]
+fn concurrent_backfills_publish_one_identity_and_leave_the_worktree_idle() {
+    let w = Workspace::new("backfill-concurrent");
+    w.declare(&w.tree);
+    let h = history(&w, "{\"session_id\":\"private-past\"}\n");
+    save(&w, "history.json", &h);
+    let preview = success(backfill(&w, None));
+    let key = preview["selection"].as_str();
+    let barrier = Barrier::new(2);
+    let mut pair = thread::scope(|s| {
+        let handles = [0, 1].map(|_| {
+            s.spawn(|| {
+                barrier.wait();
+                success(backfill(&w, key))
+            })
+        });
+        handles.map(|h| h.join().unwrap())
+    });
+    pair.sort_by_key(|v| v["written"].as_u64());
+    assert_eq!(pair[0]["run_id"], pair[1]["run_id"]);
+    assert_eq!(pair[0]["written"], 0);
+    assert_eq!(pair[1]["written"], 3);
+    assert_eq!(success(read(&w, &["validate"]))["files_checked"], 1);
+    assert!(!w.pointer().exists());
 }

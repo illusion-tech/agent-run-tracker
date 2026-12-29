@@ -25,13 +25,17 @@ fn invalid(code: &str) -> WriteError {
 
 fn inspect(
     req: &Request<'_>,
-    file_id: &str,
+    file: &std::path::Path,
     bytes: &[u8],
     datasets: &Datasets,
     graph: &mut Graph,
     tasks: &mut BTreeSet<String>,
     required: &mut BTreeSet<String>,
 ) -> Result<(), WriteError> {
+    let file_id = file
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| invalid("invalid_member_run"))?;
     let mut run = Run::default();
     let mut check = RunChecker::new(file_id);
     for (i, line) in bytes.split(|b| *b == b'\n').enumerate() {
@@ -62,6 +66,7 @@ fn inspect(
             }
         }
         if let Some(r) = crate::registration::fact(&e) {
+            r.check_location(&req.root.join(file)).map_err(invalid)?;
             r.check_dataset(req.dataset, Some(datasets))
                 .map_err(invalid)?;
             tasks.insert(r.task_id.clone());
@@ -161,7 +166,7 @@ pub(super) fn review(
         }
         inspect(
             req,
-            id,
+            std::path::Path::new(&f.rel),
             &f.bytes,
             &datasets,
             &mut graph,
@@ -190,7 +195,7 @@ pub(super) fn review(
             let bytes = blob(&repo.top, base, &path)?.ok_or_else(missing)?;
             inspect(
                 req,
-                &id,
+                paths.get(&id).ok_or_else(missing)?,
                 &bytes,
                 &datasets,
                 &mut graph,

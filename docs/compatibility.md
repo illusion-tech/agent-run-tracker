@@ -29,6 +29,29 @@ published, and refusing would only leave finished records on the local disk.
 Moving the pin to a new release is a change to the data repository, reviewed like
 any other.
 
+## Run handoff and retrospective registration
+
+Upgrade all worktree writers, reporting tools, validators and the pinned
+data-repository version before using `run handoff` or `run backfill`.
+An older writer can ignore a private pending ticket. Finish any interrupted
+transfer with the same build and evidence before switching builds.
+Earlier readers can reject the additive v3 `execution_evidence` variant
+`run_registration`. Publish a predecessor first or include it with the
+successor. Run `art sync rebuild` for SQLite layout 53. No source logs,
+private receipts or old cache are needed for replay.
+
+A reader can add timing fields and diagnostics to existing Runs without
+rewriting their starts or assigning earlier work a retrospective identity.
+Legacy files retain their original lifecycle and metric values. A new
+retrospective Run exposes registration elapsed time separately and omits
+administrative duration from work totals. Keep corrections in the original
+evidence stream. Baseline validation rejects a new registration on a
+published Run. Incremental Rust callers must send the registration with
+its new start, task and any output link. Include its predecessor in that
+batch or commit it first. Rust callers constructing `RunListRow` must
+supply `timing` and exhaustive matches on `ExecutionFact` must handle
+`RunRegistration`.
+
 ## Metric coverage and end declarations
 
 Upgrade report readers, validation jobs and the data repository's pinned ART
@@ -38,7 +61,7 @@ can reject the new fields or miss their meaning. Skip publication until all
 consumers can read and validate them. Event IDs and the schema version are
 unchanged. No other event is required to end a Run.
 
-Rebuild the derived SQLite cache with `art sync rebuild` (layout 52). No raw
+Rebuild the derived SQLite cache with `art sync rebuild` (layout 53). No raw
 logs, pending files or earlier caches are needed for replay. Existing v3 files
 without the array remain valid. A historical `missing_response_records` can
 cover more than one kind of missing work. A later tool result cannot cancel
@@ -115,7 +138,7 @@ make that report `PartialEq` only.
 Version 0.11.0 cannot validate T3 Code Desktop or read the new
 `execution_evidence` event. Upgrade readers and validators, then move the
 data repository pin before publishing either change. Rebuild the local
-projection for layout 52. Writers refresh the derived claim catalog at
+projection for layout 53. Writers refresh the derived claim catalog at
 version 21. Released v3 events, their identities and v1 link
 bindings require no migration. A Run without an explicit root declaration
 keeps that field absent. Its models and file formats cannot establish the
@@ -350,7 +373,7 @@ Guarded Codex locators can now include the optional digest described above.
 Rust callers using `TelemetryDb::ingest_events` must supply the original
 call before or in the same batch as any update. A T3 locator with a
 Desktop digest also requires its native attempt in that batch or a
-previous one. Rebuild development caches from layouts 43 through 51
+previous one. Rebuild development caches from layouts 43 through 52
 before importing updates. Layout 52 retains the original direct
 evidence, T3 call and attempt owners, verified rollback positions
 and the scope and digest of each identified native attempt. An orphan,

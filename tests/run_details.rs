@@ -70,11 +70,20 @@ fn the_same_task_totals_preserve_different_role_shares_and_intervals() {
         let doctor = db.doctor_report().unwrap();
         assert_eq!(doctor.lower_bound_runs.len(), 2);
         assert!(doctor.completeness_gaps.is_empty());
-        // Only the newly exposed end timestamp changes with the offset.
+        // Moving the review shifts both administrative timestamps but
+        // must preserve elapsed time, work evidence and all task totals.
         let mut comparable = full.clone();
         let end = comparable.runs[1].end_declaration.as_mut().unwrap();
         assert_eq!(end.ended_at_ms, 919 + offset);
         end.ended_at_ms -= offset;
+        let timing = &mut comparable.runs[1].timing;
+        assert_eq!(timing.registered_at_ms, Some(1 + offset));
+        assert_eq!(timing.closed_at_ms, Some(919 + offset));
+        assert_eq!(timing.registration_elapsed_ms, Some(918));
+        assert_eq!(timing.observation_span_ms, None);
+        assert_eq!(timing.work_elapsed_ms, None);
+        *timing.registered_at_ms.as_mut().unwrap() -= offset;
+        *timing.closed_at_ms.as_mut().unwrap() -= offset;
         assert_eq!(
             &comparable,
             baseline.get_or_insert_with(|| comparable.clone())

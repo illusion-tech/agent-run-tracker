@@ -1235,6 +1235,29 @@ This check leaves the assigned subtotal intact. It cannot restore the
 historical charge of an owner whose members have all moved away.
 See [member attribution](cli-design.md#member-attribution-and-corrections).
 
+#### Registration and continuity
+
+A [transfer](cli-design.md#hand-off-a-worktree) writes the successor's
+`run_registration` in its creation batch. Its start digest, predecessor
+start digest, task, dataset, storage months, opaque session identities
+and one-use release anchor bind the edge. There is at most one successor.
+Validate both endpoints regardless of replay order. Registration conveys
+no delivery, delegation, phase, counter baseline or retry claim. A
+`work_result` handoff still requires the specific contributing members.
+
+A prepared ticket in the local pointer reserves the reviewed prefix and
+the successor ID before its single-file commit. The old pointer remains
+in place until the final replacement. Recovery accepts an unchanged
+prefix with later evidence, compares the successor if already durable
+and reuses its ID. The data repository never requires two coordinated
+file replacements. The pointer and release input stay local.
+
+A [retrospective receipt](cli-design.md#register-missed-work) binds a
+fresh ID to an inclusive range on a named source. A repeated anchor
+with different proof or overlapping ranges on one stream cannot create
+another Run. The administrative clock stays separate from the request
+sample, attested boundaries, tool intervals and acceptance clock.
+
 #### Work analysis
 
 A `work_result` is a claim about one output of an item. Store the

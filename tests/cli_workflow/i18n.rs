@@ -147,6 +147,8 @@ fn protected_errors_remain_redacted() {
         &["report", "links", FAKE],
         &["report", "compare", "--unknown", FAKE],
         &["ingest", "locate", "--source-anchor", FAKE],
+        &["run", "handoff", "--unknown", FAKE],
+        &["run", "backfill", "--file", FAKE, "--unknown"],
         &["sync", "links", "--unknown", FAKE],
         &[
             "ingest",
@@ -189,6 +191,12 @@ const ADDED_SINCE_V070: &[(&str, &str, &str)] = &[
         "Commands:\n",
         "  evidence  只读预览独立的请求清单或提供方回执。使用 --expect-selection 后才写入。
   t3  按连续引擎段核对同一 T3 任务的原生用量。复核后使用 --expect-selection 导入。",
+    ),
+    (
+        "run",
+        "  status       ",
+        "  handoff      预览或确认已释放工作树的交接，保留原 Run 的待收尾证据。
+  backfill     预览或确认历史漏记工作的追溯登记，保留活动指针。",
     ),
     (
         "run",
