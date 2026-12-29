@@ -319,7 +319,7 @@ fn an_earlier_response_cannot_supply_the_parent_of_a_rollback_binding() {
     assert_eq!(success(direct_suffix(&w))["events_written"], 1);
     assert_eq!(success(direct_suffix(&w))["events_written"], 0);
     rebuild(&w);
-    assert_eq!(task(&w)["total_tokens"], 400);
+    crate::assert_uncovered_total(&task(&w), 300, 100, 1);
 }
 
 #[test]
@@ -380,7 +380,7 @@ fn an_unchanged_idless_neighbor_permits_only_the_identified_late_result() {
         let r = task(&w);
         assert_eq!(r["tool_total_attempts"], 2);
         assert_eq!(r["outcomes"]["tools"]["results"], json!({"succeeded":2}));
-        assert_eq!(r["total_tokens"], 400);
+        crate::assert_uncovered_total(&r, 300, 100, 1);
     }
 }
 

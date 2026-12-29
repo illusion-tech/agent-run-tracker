@@ -1512,3 +1512,80 @@ fn reasoning_from_another_stream_cannot_fill_a_resumed_counter() {
         (None, None, None)
     );
 }
+
+#[test]
+fn subtree_reasons_count_each_affected_parent() {
+    let mut events = Vec::new();
+    for i in [1, 3] {
+        let (p, c) = (run(i), run(i + 1));
+        let mut parent = started(&p);
+        if let EventPayload::RunStarted { harness_id, .. } = &mut parent.payload {
+            *harness_id = agent_run_tracker::identity::CODEX_DESKTOP.into();
+        }
+        let mut tree = support::thread_reading(&p, &p, &p, 10, 100, 40);
+        support::cover_reading(&mut tree, 1);
+        if let EventPayload::RequestCompleted { provenance, .. } = &mut tree.payload {
+            provenance.scope = RunTree;
+        }
+        events.extend([
+            parent,
+            linked(&p, &task(1)),
+            tree,
+            started_under(&c, Some(&p)),
+            linked(&c, &task(1)),
+            message(&c, 20, 3, 1).request(&c),
+        ]);
+    }
+    let mut db = TelemetryDb::open_in_memory().unwrap();
+    db.ingest_events(&events).unwrap();
+    let result = db.task_summary(&task(1)).unwrap();
+    assert_eq!(result.total_tokens, None);
+    assert_eq!(
+        result.metric_coverage.total_tokens.estimate,
+        agent_run_tracker::store::metrics::Estimate::LowerBound(280)
+    );
+    assert_eq!(
+        result.metric_coverage.total_tokens.sample.reasons["partial_subtree_coverage"],
+        2
+    );
+}
+
+#[test]
+fn api_duration_stays_a_lower_bound_if_another_run_has_no_reading() {
+    let (a, b) = (run(1), run(2));
+    let add = |db: &mut TelemetryDb, id: &str, input: u64, output: u64, duration| {
+        let mut event = support::thread_reading(id, id, id, 10, input, output);
+        support::cover_reading(&mut event, 1);
+        if let EventPayload::RequestCompleted {
+            run_api_duration_ms,
+            ..
+        } = &mut event.payload
+        {
+            *run_api_duration_ms = duration;
+        }
+        let mut start = started(id);
+        if let EventPayload::RunStarted { harness_id, .. } = &mut start.payload {
+            *harness_id = agent_run_tracker::identity::CODEX_DESKTOP.into();
+        }
+        db.ingest_events(&[start, linked(id, &task(1)), event])
+            .unwrap();
+        db.task_summary(&task(1)).unwrap()
+    };
+    let mut db = TelemetryDb::open_in_memory().unwrap();
+    let control = add(&mut db, &a, 11, 3, Some(90));
+    assert_eq!(
+        control.run_api_duration_ms,
+        Some(90),
+        "{:?}, {:?}",
+        control.runs,
+        control.metric_coverage.run_api_duration_ms
+    );
+    let report = add(&mut db, &b, 1, 2, None);
+    assert_eq!(report.total_tokens, Some(17));
+    assert_eq!(
+        report.metric_coverage.run_api_duration_ms.estimate,
+        agent_run_tracker::store::metrics::Estimate::LowerBound(90)
+    );
+    assert_eq!(report.run_api_duration_ms, None);
+    assert_eq!(report.observed_run_api_duration_ms, Some(90));
+}

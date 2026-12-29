@@ -106,6 +106,7 @@ fn inventory(w: &Workspace, run: &str, entries: Vec<Value>) -> Value {
 fn task(w: &Workspace) -> Value {
     success(command(w, &["report", "task", &work_item("one")]))
 }
+
 fn ingest(w: &Workspace, run: &str, engine: &str) {
     let token = preview(w, run, engine);
     success(collect(w, run, engine, Some(&token)));
@@ -148,6 +149,25 @@ fn an_independent_inventory_can_arrive_first_and_never_creates_a_request() {
             report["metric_coverage"]["requests"]["reasons"][gap],
             affected
         );
+        if gap == "missing_members" {
+            let breakdown = success(command(&w, &["report", "breakdown", &work_item("one")]));
+            let rows = success(command(
+                &w,
+                &["report", "runs", &work_item("one"), "--run", &run],
+            ));
+            let doctor = success(command(&w, &["report", "doctor"]));
+            let comparison = compare(&w);
+            for view in [&report, &rows["runs"][0], &breakdown, &doctor, &comparison] {
+                let metrics = &view["metric_coverage"];
+                assert_eq!(metrics["requests"]["reasons"][gap], affected);
+                for field in ["total_tokens", "estimated_cost_usd"] {
+                    assert_eq!(
+                        metrics[field]["reasons"]["unmeasured_requests"], affected,
+                        "{field}"
+                    );
+                }
+            }
+        }
         assert_eq!(c["observed_request_count"], n, "{c}");
         assert!(c["exact_request_count"].is_null(), "{c}");
         assert_eq!(c["gaps"], json!([gap]));
@@ -163,6 +183,11 @@ fn an_independent_inventory_can_arrive_first_and_never_creates_a_request() {
     rebuild(&w);
     let report = task(&w);
     assert_eq!(report["total_tokens"], 1000);
+    assert!(
+        report["metric_coverage"]["total_tokens"]["reasons"]
+            .get("unmeasured_requests")
+            .is_none()
+    );
     let coverage = &report["request_coverage"];
     assert_eq!(report["request_count_known"], true);
     assert_eq!(coverage["exact_request_count"], 2, "{report}");
@@ -222,6 +247,29 @@ fn explicit_empty_inventory_is_distinct_from_unobserved_and_late_work_reopens_it
         json!(["unexpected_members"])
     );
     assert_eq!(result["total_tokens"], 400);
+
+    // A second, unenumerated Run cannot erase the witnessed difference.
+    success(w.run(
+        &w.tree,
+        &[
+            "start",
+            "--harness",
+            super::T3,
+            "--runtime",
+            CX,
+            "--year-month",
+            MONTH,
+            "--task",
+            &work_item("one"),
+        ],
+    ));
+    close(&w);
+    for report in [task(&w), compare(&w)] {
+        let counts = &report["metric_coverage"]["requests"];
+        assert_eq!(counts["reasons"]["missing_manifest"], 1);
+        assert_eq!(counts["reasons"]["unexpected_members"], 1);
+        assert_eq!(counts["state"], "lower_bound");
+    }
 }
 
 #[test]

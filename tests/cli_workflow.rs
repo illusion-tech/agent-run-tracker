@@ -83,6 +83,18 @@ fn temp_dir(label: &str) -> PathBuf {
     dir
 }
 
+/// An uncovered Run leaves the total open until it supplies a reading.
+/// Keep the full measured contribution of its siblings.
+fn assert_uncovered_total(report: &Value, input: u64, output: u64, unmeasured: usize) {
+    assert!(report["total_tokens"].is_null());
+    assert_eq!(report["observed_input_tokens"], input);
+    assert_eq!(report["observed_output_tokens"], output);
+    let total = &report["metric_coverage"]["total_tokens"];
+    assert_eq!(total["state"], "lower_bound");
+    assert_eq!(total["value"], input + output);
+    assert_eq!(total["reasons"]["unmeasured_run"], unmeasured);
+}
+
 fn art_bin() -> &'static str {
     env!("CARGO_BIN_EXE_art")
 }
@@ -1584,6 +1596,59 @@ fn antigravity_ingest_and_inspect_workflow_is_idempotent_and_validated() {
     assert_eq!(task_json["output_tokens"], 200);
     assert_eq!(task_json["tool_logical_calls"], 2);
     assert_eq!(task_json["tool_active_time_ms"], 5000);
+}
+
+#[test]
+fn finalized_antigravity_tools_need_an_actual_result_to_count_as_cancelled() {
+    for cancelled in [false, true] {
+        let cli = claude_range::Cli::new();
+        let task = "gh:illusion-tech/demo#1";
+        cli.json(&[
+            "run",
+            "start",
+            "--task",
+            task,
+            "--harness",
+            "google/antigravity/desktop",
+        ]);
+        let file = antigravity_transcript(&cli.root, "pending-result");
+        let mut calls = vec![serde_json::json!({"name":"read_file"})];
+        if cancelled {
+            calls.push(serde_json::json!({"name":"run_command"}));
+        }
+        let planner = serde_json::json!({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE",
+            "created_at":"2026-12-04T02:39:30Z","model":"gemini-4-neon-medium","input_tokens":11,"output_tokens":3,"tool_calls":calls});
+        let mut log = format!("{planner}\n");
+        if cancelled {
+            log.push_str(r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"CANCELLED","created_at":"2026-12-04T02:39:35Z","content":"Cancelled"}"#);
+        }
+        fs::write(&file, log).unwrap();
+        let args = [
+            "ingest",
+            "antigravity",
+            "--file",
+            file.to_str().unwrap(),
+            "--finalize",
+        ];
+        cli.json(&args);
+        assert_eq!(cli.json(&args)["events_written"], 0);
+        cli.json(&["run", "end", "--status", "succeeded"]);
+        cli.json(&["validate"]);
+        cli.json(&["sync", "rebuild"]);
+        let report = cli.json(&["report", "task", task]);
+        let tools = &report["metric_coverage"]["tool_results"];
+        assert_eq!(tools["measured"], u64::from(cancelled));
+        assert_eq!(tools["eligible"], u64::from(cancelled) + 1);
+        assert_eq!(
+            tools["state"],
+            if cancelled { "lower_bound" } else { "unknown" }
+        );
+        assert_eq!(
+            tools["reasons"],
+            serde_json::json!({"missing_tool_result":1})
+        );
+        assert_eq!(report["total_tokens"], 14);
+    }
 }
 
 /// P1-1 端到端回归：转录持续增长（0→1 单工具、1→2 双工具）分批追加导入与完整文件一次导入

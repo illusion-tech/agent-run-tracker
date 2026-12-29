@@ -419,7 +419,8 @@ pub struct TelemetryDb {
 // Layout 47 also checks scoped attempts against direct calls at other ordinals.
 // Layout 48 also retains native attempt scopes for reverse digest checks.
 // Layout 49 separates the original end declaration from current tool gaps.
-const CACHE_SCHEMA_VERSION: u32 = 49;
+// Layout 50 replays initial gaps and verifies the sources of scoped results.
+const CACHE_SCHEMA_VERSION: u32 = 50;
 
 /// The fewest hexadecimal digits by which the cache resolves an abbreviated
 /// commit link: Git's shortest default abbreviation.
@@ -460,17 +461,13 @@ impl Admission {
             || crate::codex_meter::fact(event).is_some()
             || crate::observations::planner::origin(event).is_some()
             || crate::observations::planner::binding(event).is_some()
-            || matches!(
-                crate::outcomes::fact(event),
-                Some(
-                    crate::outcomes::Fact::T3Run(_)
-                        | crate::outcomes::Fact::CodexTurn { .. }
-                        | crate::outcomes::Fact::ToolAttempt { .. }
-                        | crate::outcomes::Fact::ToolRetry { .. }
-                        | crate::outcomes::Fact::ToolResult { .. }
-                        | crate::outcomes::Fact::CodexToolPosition { .. }
-                )
-            )
+            || crate::outcomes::fact(event).is_some_and(|fact| {
+                fact.is_tool()
+                    || matches!(
+                        fact,
+                        crate::outcomes::Fact::T3Run(_) | crate::outcomes::Fact::CodexTurn { .. }
+                    )
+            })
     }
 
     fn observe(&mut self, event: &EventEnvelope) -> Result<(), String> {
@@ -1844,7 +1841,8 @@ impl TelemetryDb {
     /// Exact replays are idempotent. Conflicting evidence fails even when
     /// its event ID is already present. Admission and projection commit
     /// or roll back together. A native Codex position can belong to only
-    /// one request or tool, including tools imported through T3. Direct
+    /// one request or tool, including tools imported through T3. A hosted
+    /// tool needs its source in this or an earlier committed batch. Direct
     /// positions cannot disambiguate verified suffixes. A guarded call
     /// and its attempts keep one Run even when the position changes.
     /// A guarded locator with a Desktop digest needs the native attempt in
@@ -1924,6 +1922,7 @@ impl TelemetryDb {
         let mut inserted = 0usize;
         let mut scopes = BTreeMap::new();
         let mut tools = tool_gaps::Batch::default();
+        let mut hosted_tools = BTreeSet::new();
         // Only the calls this batch touched need refinement. Scanning every
         // Copilot request on every batch is what made a rebuild quadratic.
         let mut affected = BTreeSet::new();
@@ -1961,6 +1960,12 @@ impl TelemetryDb {
                 }
                 _ => {}
             }
+            // The file reader already checks the whole Run before replay.
+            if !self.defer_recompute
+                && crate::outcomes::fact(event).is_some_and(crate::outcomes::Fact::is_tool)
+            {
+                hosted_tools.insert(event.run_id.as_str());
+            }
             tools.observe(self, event)?;
             self.apply_event(event)?;
             if !scopes.contains_key(&event.run_id) {
@@ -1970,6 +1975,9 @@ impl TelemetryDb {
                 .get_mut(&event.run_id)
                 .expect("loaded scope")
                 .observe(event)?;
+        }
+        for owner in hosted_tools {
+            self.check_tool_bindings(owner, &scopes[owner])?;
         }
         tools.save(self)?;
         for (owner, scope) in scopes {
@@ -2015,8 +2023,8 @@ impl TelemetryDb {
                     .execute(
                         "INSERT INTO runs (
                             run_id, parent_run_id, role,
-                            harness_id, harness_version, started_at_ms, completeness, gap_reason
-                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                            harness_id, harness_version, started_at_ms, completeness, gap_reason, current_reason
+                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)
                         ON CONFLICT(run_id) DO UPDATE SET
                             parent_run_id = excluded.parent_run_id,
                             role = excluded.role,
@@ -3495,7 +3503,8 @@ impl TelemetryDb {
                 events.push(ev);
             }
             if events.iter().any(|e| {
-                crate::observations::host_fact(e).is_some()
+                matches!(&e.payload, EventPayload::RunEnded { tool_gaps, .. } if !tool_gaps.is_empty())
+                    || crate::observations::host_fact(e).is_some()
                     || crate::outcomes::fact(e).is_some()
                     || crate::attribution::cross_run(e)
                     || crate::codex_meter::fact(e).is_some()
@@ -4269,8 +4278,8 @@ impl TelemetryDb {
             }
         }
         let coverage = counters.cover(self, &nodes, usage)?;
-        let (mut evidence, outcomes) = collector.finish();
-        let requests = evidence.requests(&members, runs.iter().map(|run| &run.proof));
+        let (evidence, outcomes) = collector.finish();
+        let requests = members.for_runs(runs.iter().map(|run| &run.proof));
         Ok(metrics::Projection {
             proof: coverage,
             requests,
@@ -4373,7 +4382,8 @@ impl TelemetryDb {
                 coverage_warnings.push(w);
             }
         }
-        let mut uncertain_coverage = !coverage_warnings.is_empty();
+        let mut uncertain_coverage =
+            !coverage.unmeasured_runs.is_empty() || !coverage_warnings.is_empty();
         if coverage
             .token_runs
             .iter()
@@ -4450,7 +4460,10 @@ impl TelemetryDb {
             .as_ref()
             .map(|c| c.to_evidence(agent_run_registry::pricelist().ok()))
             .unwrap_or_default();
-        let run_api_duration_ms = coverage.api.and_then(|a| a.exact);
+        let run_api_duration_ms = match metric_coverage.run_api_duration_ms.estimate {
+            metrics::Estimate::Exact(ms) => Some(ms),
+            _ => None,
+        };
         let observed_run_api_duration_ms = coverage.api.map(|a| a.lo);
 
         let request_count_known = if runs

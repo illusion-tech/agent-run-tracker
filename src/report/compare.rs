@@ -177,11 +177,21 @@ impl Text {
                     self.render_pricing_gaps("", cost);
                 }
             }
-            if let Some(coverage) = &r.included.metric_coverage {
-                self.metric_summary(coverage, Some(id));
-            }
-            if let Some(quality) = &r.included.model_quality {
+            if let Some(quality) = r.analysis_quality() {
                 self.model_sample(id, quality);
+            }
+            if let Some(coverage) = &r.included.metric_coverage {
+                if r.warnings.contains("member_scope") {
+                    self.row(
+                        "Evidence",
+                        if self.pretty {
+                            msg!(self.lang, "compare-original-runs", id = field(id))
+                        } else {
+                            format!("id={id} scope=whole_runs source=included")
+                        },
+                    );
+                }
+                self.metric_summary(coverage, Some(id));
             }
             self.hosted_evidence(&r.included.request_coverage, &r.included.model_evidence);
             if !r.warnings.is_empty() {

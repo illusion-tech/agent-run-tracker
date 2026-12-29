@@ -2990,6 +2990,12 @@ increment for the selected group while leaving individual shares unknown.
 A comparison's direct-only subsets keep their existing direct amounts.
 Use the separate member analysis for revised assignments.
 
+An uncovered Run with no usage reading prevents exact token and cost
+totals even if all other Runs are complete. A subtree summary can cover
+an empty descendant. Missing Run API readings limit the API total.
+For an incomplete comparison selection, duration sums are lower bounds
+when measured and unknown otherwise. This also applies to measured zero.
+
 Each metric has `state`, `measured`, `eligible` and a `reasons` map. Only
 `exact` and `lower_bound` have a `value`. Zero is a possible value in both
 states. `unknown` means insufficient evidence. `not_applicable` means the
@@ -2997,6 +3003,9 @@ metric has no applicable population. Counts describe the observed sample.
 They cannot certify that a missing tail is empty. A reason counts the
 objects it affects, including distinct absent inventory members. A gap
 without a known list counts once per affected Run. Reasons can overlap.
+Each Run with an agreed inventory contributes its own missing and unexpected
+members, even if another Run has no usable inventory. A repeated claim
+for the same absent member counts once. Tree overlap counts affected parents.
 
 | Metric | Evidence and unit |
 | --- | --- |
@@ -3018,7 +3027,11 @@ can reopen it. Missing model responses, unscoped declarations and other
 independent gaps survive. A verified result outside an import range can
 resolve a reference without contributing its own usage to that range.
 
-For comparisons, `model_quality` shows `observed_requests`,
+For comparisons, read `member_work.analysis.model_quality` on rows with
+`member_scope` and `included.model_quality` otherwise. The former follows
+the same assigned requests as the comparison amount. The latter always
+describes the original whole Runs, as do `included.metric_coverage` and
+`included.model_evidence`. Both sample objects show `observed_requests`,
 `eligible_requests`, `unattributed_requests`, `excluded` and `by_model`.
 Each observed request has at most one exclusion, with missing or conflicting
 identity checked first. Divide `succeeded` by `confirmed` within a model
@@ -3101,7 +3114,9 @@ dimensions.
   Historical work without a binding contributes to the unassigned split.
   The role, harness and status distributions keep their Run-level meaning.
 - Groups by role, harness or status count Runs and show the sum and the count
-  of reported wall times. A missing outcome keeps a null key and leaves its
+  of reported wall times. An uncovered Run without usage limits the token
+  and cost totals of its own groups. Other groups can still have exact
+  amounts. A missing outcome keeps a null key and leaves its
   tokens unattributed.
 - `--by reported-model` groups a request by the unique provider model
   on its own receipt. `by.reported_model` partitions the original linked
@@ -3388,7 +3403,9 @@ planned assignment for the observed phase, record the role deviation
 and check the other axes against all planned alternatives.
 
 When `member_scope` appears, all groups use the same member policy for
-the per-acceptance numerator and pricing. An item without Run evidence
+the per-acceptance numerator, pricing and model outcome sample. A failed
+request moved from one group to another moves its sample with its cost.
+A shared request enters the union once. An item without Run evidence
 prevents an exact rate. Mixed token bases suppress aggregate token
 amounts without discarding independently priced USD evidence.
 Review `member_work.boundary`,

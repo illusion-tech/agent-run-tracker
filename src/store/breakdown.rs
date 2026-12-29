@@ -216,7 +216,7 @@ impl TelemetryDb {
                 by,
                 &runs,
                 amount.tokens,
-                coverage.cost.as_ref(),
+                &coverage,
                 warnings.contains("partial_subtree_coverage"),
                 registry,
             ),

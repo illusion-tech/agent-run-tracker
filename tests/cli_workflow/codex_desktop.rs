@@ -1297,7 +1297,15 @@ fn growing_source_cannot_invalidate_another_runs_exact_usage() {
                     assert!(out.status.success(), "{out:?}");
                 }
                 let task = test.json(TASK);
-                if visible == 3 {
+                if visible == 3 && suffix_task == DEMO {
+                    // The rejected import leaves an empty Run on this item.
+                    crate::assert_uncovered_total(&task, 5, 1, 1);
+                    assert_eq!(
+                        task["single_model_requests"],
+                        previous["single_model_requests"]
+                    );
+                    assert_eq!(task["request_count_known"], previous["request_count_known"]);
+                } else if visible == 3 {
                     assert_eq!(usage_result(&task), usage_result(&previous));
                 } else {
                     assert_eq!(task["observed_input_tokens"], expected_observed.0);
@@ -1346,7 +1354,12 @@ fn different_summary_ordinals_still_cannot_credit_the_same_snapshot_interval() {
             );
         }
         assert_eq!(fs::read(&test.run).unwrap(), before);
-        assert_eq!(test.json(TASK)["total_tokens"], 25);
+        let task = test.json(TASK);
+        if open_new_run {
+            crate::assert_uncovered_total(&task, 20, 5, 1);
+        } else {
+            assert_eq!(task["total_tokens"], 25);
+        }
     }
 
     let mut split = Desktop::new();
@@ -2491,9 +2504,10 @@ fn zero_token_responses_still_claim_a_request_in_their_run() {
         let task = test.json(TASK);
         assert_eq!(task["single_model_requests"], 1);
         assert_eq!(task["request_count_known"], true);
-        assert_eq!(task["total_tokens"], output);
+        crate::assert_uncovered_total(&task, 0, output, 1);
         assert_task_rebuild(&test, &task);
 
+        // A distinct zero reading closes that gap without adding tokens.
         let mut distinct = response.clone();
         distinct["ordinal"] = 1.into();
         distinct["payload"]["response_id"] = "r1".into();

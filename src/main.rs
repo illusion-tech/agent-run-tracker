@@ -2905,7 +2905,6 @@ fn check_pending_at_end(
         None => Vec::new(),
     };
     let reasons = outcome.gap_reason.as_deref();
-    let missing = pending_state::names(reasons, pending_state::MISSING_RESPONSE_RECORDS);
     if pending_state::names_uncollected_tail(reasons) {
         match pending_state::TailCheck::of(&imports) {
             pending_state::TailCheck::Tail => {}
@@ -2930,14 +2929,17 @@ fn check_pending_at_end(
                 )));
             }
         }
-        if !missing {
+        if !pending_state::names(reasons, pending_state::MISSING_RESPONSE_RECORDS) {
             outcome.gap_reason = Some(match reasons {
                 Some(declared) => format!("{},{declared}", pending_state::MISSING_RESPONSE_RECORDS),
                 None => pending_state::MISSING_RESPONSE_RECORDS.to_owned(),
             });
         }
-        return Ok(outcome);
     }
+    // A confirmed tail can contain a pending request and a pending tool.
+    // Keep both declarations even when no tool event is publishable yet.
+    let reasons = outcome.gap_reason.as_deref();
+    let missing = pending_state::names(reasons, pending_state::MISSING_RESPONSE_RECORDS);
     let open = imports.iter().filter(|import| import.open()).count();
     let models_open = imports.iter().any(|import| {
         import.evidence != pending_state::Evidence::Confirmed || import.pending_requests > 0

@@ -809,7 +809,7 @@ pub(crate) struct Coverage<'a> {
     pub token_runs: Vec<&'a str>,
     /// Runs with neither token evidence nor a covering ancestor in this
     /// population. Distinct from explicitly declared gaps.
-    pub unmeasured_runs: usize,
+    pub unmeasured_runs: HashSet<&'a str>,
     /// The estimated cost; `None` when no record states a cost.
     pub cost: Option<Cost>,
     pub api: Option<ApiDuration>,
@@ -995,14 +995,14 @@ pub(crate) fn cover<'a>(runs: &[RunNode<'a>], usage: &HashMap<&'a str, RunUsage>
     // Parents before children: Runs whose tokens no ancestor states.
     let mut covered: HashSet<&str> = HashSet::new();
     let mut token_runs = Vec::new();
-    let mut unmeasured_runs = 0;
+    let mut unmeasured_runs = HashSet::new();
     for &id in &order {
         let records = usage_of(id);
         if !covered.contains(id) {
             if records.has_usage() {
                 token_runs.push(id);
             } else {
-                unmeasured_runs += 1;
+                unmeasured_runs.insert(id);
             }
         }
         if covered.contains(id) || records.covers_tree() {
@@ -1017,6 +1017,14 @@ pub(crate) fn cover<'a>(runs: &[RunNode<'a>], usage: &HashMap<&'a str, RunUsage>
         .iter()
         .fold(None, |acc, r| add(acc, subtree[r].cost.clone()));
 
+    // Absence outside a covering tree weakens the population total, not
+    // the readings themselves. Apply this once for every report and slice.
+    let mut totals = tokens.unwrap_or_default();
+    let mut cost = cost.filter(Cost::has_evidence);
+    if !unmeasured_runs.is_empty() {
+        totals = totals.unknown();
+        cost = cost.map(Cost::into_unknown);
+    }
     let (api, truncated) = api_duration(&order, &tree_children, usage, &missing);
     if truncated {
         warnings.push(
@@ -1024,10 +1032,10 @@ pub(crate) fn cover<'a>(runs: &[RunNode<'a>], usage: &HashMap<&'a str, RunUsage>
         );
     }
     Coverage {
-        totals: tokens.unwrap_or_default(),
+        totals,
         token_runs,
         unmeasured_runs,
-        cost: cost.filter(Cost::has_evidence),
+        cost,
         api,
         warnings,
         cost_warnings,
@@ -1137,7 +1145,7 @@ mod tests {
         ]);
         let coverage = cover(&runs, &records);
         assert_eq!(coverage.token_runs, ["c"]);
-        assert_eq!(coverage.unmeasured_runs, 0);
+        assert!(coverage.unmeasured_runs.is_empty());
         assert_eq!(io(&coverage), ((Some(10), Some(3)), (None, None)));
         assert!(warned(&coverage, "partial_subtree_coverage"));
     }
@@ -1178,7 +1186,7 @@ mod tests {
         child.cost = Some(Cost::stated(CostBasisKey::SdkEstimated, 0.75, Some(0.75)));
 
         let empty_child = family(of(vec![request.clone()]), RunUsage::default());
-        assert_eq!(empty_child.unmeasured_runs, 1);
+        assert_eq!(empty_child.unmeasured_runs, HashSet::from(["c"]));
 
         let independent = family(of(vec![request.clone()]), of(vec![child.clone()]));
         assert_eq!(independent.token_runs, ["p", "c"]);

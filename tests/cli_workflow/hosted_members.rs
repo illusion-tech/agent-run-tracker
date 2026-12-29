@@ -323,7 +323,9 @@ fn a10_a15_a18_delegation_revision_does_not_move_the_charge_or_role() {
     let check = |agent: &str| {
         let r = report(&w, "one");
         let m = &r["member_work"];
-        assert_eq!(r["total_tokens"], 1000);
+        // Neither of the two registered delegates reports its own usage.
+        crate::assert_uncovered_total(&r, 800, 200, 2);
+        assert_eq!(m["assigned"]["tokens"], 1000);
         assert_eq!(m["by_agent"][agent]["tokens"], 600, "{r}");
         assert_eq!(m["by_phase"]["review"]["tokens"], 600);
         assert_eq!(m["by_runtime"][CX]["tokens"], 400);
@@ -1012,4 +1014,228 @@ fn an_existing_delegation_refuses_the_entire_incompatible_timeline_before_writin
         );
         assert_eq!(snapshot(&w, &runs), before);
     }
+}
+
+/// Synthetic two-request launch. The client label differs from the
+/// independently reported provider model on both outcomes.
+fn labeled_pair(w: &Workspace, run: &str) {
+    use super::super::{CODEX, collect_range, cx};
+    let mut launch = cx(run);
+    let mut log = CODEX.lines().next().unwrap().to_owned();
+    launch["requests"] = json!([]);
+    launch["to"] = json!(2);
+    for (position, id, input, output) in [(1, "private-ok", 11, 3), (2, "private-failed", 30, 5)] {
+        let mut request: Value = serde_json::from_str(CODEX.lines().nth(1).unwrap()).unwrap();
+        request["ordinal"] = json!(position);
+        request["payload"]["response_id"] = json!(id);
+        request["payload"]["usage"] = json!({"input_tokens":input,"output_tokens":output});
+        log.push('\n');
+        log.push_str(&request.to_string());
+        launch["requests"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"position":position,"response_id":id}));
+    }
+    fs::write(w.tree.join("cx.json"), launch.to_string()).unwrap();
+    fs::write(w.tree.join("cx.jsonl"), log).unwrap();
+    let batch = |selection| collect_range(w, run, CX, selection, None, "2");
+    let inspected = success(batch(None));
+    success(batch(inspected["selection"].as_str()));
+    for (id, status) in [("private-ok", "completed"), ("private-failed", "failed")] {
+        super::outcomes::submit(
+            w,
+            run,
+            &super::receipt(json!({
+                "object":"response","id":id,"model":"gpt-6.2-astra","status":status
+            })),
+            2,
+        );
+    }
+}
+
+#[test]
+fn corrected_quality_follows_the_same_requests_as_the_comparison_amount() {
+    use super::super::{CODEX, SESSION, cx};
+    let (w, p) = started("corrected-quality");
+    labeled_pair(&w, &p);
+    close(&w);
+    let failed = rows(&w)
+        .into_iter()
+        .find(|m| m["state"] == "failed")
+        .unwrap();
+    write(
+        &w,
+        &p,
+        &change(
+            "move",
+            "correct",
+            vec![edit(&failed, "tasks", work(&["two"], false))],
+        ),
+    );
+
+    // B also has its own originally linked 10-token request without
+    // outcome or provider evidence. Its client label cannot fill the gap.
+    let second = success(w.run(
+        &w.tree,
+        &[
+            "start",
+            "--harness",
+            T3,
+            "--runtime",
+            CX,
+            "--task",
+            &work_item("two"),
+            "--year-month",
+            MONTH,
+        ],
+    ));
+    let q = second["run_id"].as_str().unwrap();
+    let distinct = |v: &str| {
+        v.replace(SESSION, "private-second-session")
+            .replace(ROOT, "private-second-thread")
+            .replace("private-response", "private-extra")
+    };
+    fs::write(w.tree.join("cx.json"), distinct(&cx(q).to_string())).unwrap();
+    fs::write(
+        w.tree.join("cx.jsonl"),
+        distinct(CODEX).replace("300", "8").replace("100", "2"),
+    )
+    .unwrap();
+    ingest(&w, q, CX);
+    close(&w);
+    rebuild(&w);
+    let comparison = two_groups(&w);
+    let [a, b, all] = [
+        &comparison["groups"][0],
+        &comparison["groups"][1],
+        &comparison["all"],
+    ];
+    for (row, tokens, observed, confirmed, succeeded) in
+        [(a, 14, 1, 1, 1), (b, 45, 2, 1, 0), (all, 59, 3, 2, 1)]
+    {
+        let member = &row["member_work"];
+        assert_eq!(member["assigned"]["tokens"], tokens);
+        let sample = &member["analysis"]["model_quality"];
+        assert_eq!(sample["observed_requests"], observed);
+        assert_eq!(sample["eligible_requests"], confirmed);
+        assert_eq!(sample["unattributed_requests"], observed - confirmed);
+        assert_eq!(
+            sample["by_model"]["openai/gpt-6.2-astra"],
+            json!({"requests":confirmed,"confirmed":confirmed,"succeeded":succeeded})
+        );
+    }
+    assert_eq!(
+        b["member_work"]["analysis"]["model_quality"]["excluded"],
+        json!({"missing_provider_model":1})
+    );
+    // The old whole-Run view remains available in JSON.
+    assert_eq!(a["included"]["model_quality"]["eligible_requests"], 2);
+    assert_eq!(b["included"]["model_quality"]["eligible_requests"], 0);
+    let plain = comparison_text(&w, "en", false);
+    assert!(
+        plain.contains("id=A scope=whole_runs source=included"),
+        "{plain}"
+    );
+    for text in [
+        "id=A verified=1/1",
+        "id=B verified=1/2",
+        "id=all verified=2/3",
+    ] {
+        assert!(plain.contains(text), "{plain}");
+    }
+    for (lang, label, history) in [
+        (
+            "en",
+            "Verified outcomes with a model",
+            "original whole Runs",
+        ),
+        ("zh-CN", "模型和结果均可核实", "整次 Run"),
+    ] {
+        let pretty = comparison_text(&w, lang, true);
+        assert!(pretty.contains(history), "{pretty}");
+        for n in ["1/1", "1/2", "2/3"] {
+            assert!(pretty.contains(&format!("{label} {n}")), "{pretty}");
+        }
+    }
+}
+
+fn comparison_text(w: &Workspace, lang: &str, pretty: bool) -> String {
+    let mut args = vec![
+        "--lang",
+        lang,
+        "--data-repo",
+        w.data.to_str().unwrap(),
+        "--repo",
+        "demo",
+        "report",
+        "compare",
+        "--cohort",
+        "two-groups.json",
+    ];
+    args.push(if pretty { "--pretty" } else { "--compact" });
+    let out = crate::run_art(&w.tree, &w.root.join("config.json"), &args);
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+fn two_groups(w: &Workspace) -> Value {
+    let cohort = json!({"schema_version":1,"scope":{"dataset":"demo","study":"members","snapshot":"toy","task_family":"fix","difficulty":"M","clock":"utc","start_ms":1,"end_exclusive_ms":100,"cutoff_ms":4102444800000_i64},
+        "groups":[{"id":"A","token_basis":"tokens-v1","acceptance_rule":"suite-v1","strategy":[{"role":"implementation"}]},
+                  {"id":"B","token_basis":"tokens-v1","acceptance_rule":"suite-v1","strategy":[{"role":"implementation"}]}],
+        "members":[{"task_id":work_item("one"),"group":"A","entry_ms":1,"outcome":"unknown","first":"unknown"},
+            {"task_id":work_item("two"),"group":"B","entry_ms":1,"outcome":"unknown","first":"unknown"}]});
+    fs::write(w.tree.join("two-groups.json"), cohort.to_string()).unwrap();
+    success(command(
+        w,
+        &["report", "compare", "--cohort", "two-groups.json"],
+    ))
+}
+
+#[test]
+fn splitting_a_shared_run_populates_each_groups_model_sample_once() {
+    let (w, p) = started("split-quality");
+    labeled_pair(&w, &p);
+    success(w.run(
+        &w.tree,
+        &[
+            "link-task",
+            "--task",
+            &work_item("two"),
+            "--run",
+            &p,
+            "--year-month",
+            MONTH,
+        ],
+    ));
+    let edits = rows(&w)
+        .iter()
+        .map(|row| {
+            let task = if row["state"] == "failed" {
+                "two"
+            } else {
+                "one"
+            };
+            edit(row, "tasks", work(&[task], false))
+        })
+        .collect();
+    write(&w, &p, &change("split", "bind", edits));
+    close(&w);
+    let result = two_groups(&w);
+    for (idx, tokens) in [(0, 14), (1, 35)] {
+        let group = &result["groups"][idx];
+        assert_eq!(group["included"]["runs"], 0);
+        assert_eq!(group["member_work"]["assigned"]["tokens"], tokens);
+        let sample = &group["member_work"]["analysis"]["model_quality"];
+        assert_eq!(sample["eligible_requests"], 1);
+        assert_eq!(sample["observed_requests"], 1);
+    }
+    assert_eq!(
+        result["all"]["member_work"]["analysis"]["model_quality"]["eligible_requests"],
+        2
+    );
+    let plain = comparison_text(&w, "en", false);
+    assert!(
+        plain.contains("id=A verified=1/1") && plain.contains("id=B verified=1/1"),
+        "{plain}"
+    );
 }

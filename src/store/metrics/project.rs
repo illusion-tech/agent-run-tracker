@@ -38,12 +38,11 @@ impl Evidence {
         selection: Selection,
     ) -> Coverage {
         let mut usage = self.sample(Field::Usage);
-        usage.reason("unmeasured_run", proof.unmeasured_runs);
+        usage.reason("unmeasured_run", proof.unmeasured_runs.len());
         if selection.partial {
             usage.ensure("incomplete_selection");
         }
-        let partial = proof.unmeasured_runs > 0 || selection.partial;
-        let amounts = TokenEvidence::new(proof.totals, partial);
+        let amounts = TokenEvidence::new(proof.totals, selection.partial);
         let token = |key, get: fn(&super::super::TokenCounts) -> Option<u64>| {
             let mut sample = self.sample(key);
             let exact = get(&amounts.exact);
@@ -53,11 +52,13 @@ impl Evidence {
             }
             if exact.is_none() {
                 sample.include(&usage);
+                // cover emits a code once per affected Run, joint counters
+                // once per selection. Each warning contributes one occurrence.
                 for warning in &proof.warnings {
                     if let Some((code, _)) = warning.split_once(':')
                         && code != "coverage_choice_truncated"
                     {
-                        sample.ensure(code);
+                        sample.reason(code, 1);
                     }
                 }
                 if sample.reasons.is_empty() && sample.eligible > 0 {
@@ -73,7 +74,9 @@ impl Evidence {
             .map(|c| c.to_evidence(None))
             .unwrap_or_default();
         let mut cost = self.sample(Field::Cost);
-        let exact_cost = amounts_cost.estimated_cost_usd.filter(|_| !partial);
+        let exact_cost = amounts_cost
+            .estimated_cost_usd
+            .filter(|_| !selection.partial);
         if exact_cost.is_none() {
             cost.include(&usage);
             for code in &amounts_cost.pricing_gaps {
@@ -81,7 +84,7 @@ impl Evidence {
             }
             for warning in &proof.cost_warnings {
                 if let Some((code, _)) = warning.split_once(':') {
-                    cost.ensure(code);
+                    cost.reason(code, 1);
                 }
             }
             if amounts_cost.cost_basis == Some(ReportedCostBasis::Mixed) {
@@ -93,7 +96,7 @@ impl Evidence {
             .iter()
             .map(|(&key, c)| {
                 let mut sample = self.bases.get(&key).cloned().unwrap_or_default();
-                let exact = c.estimated_cost_usd.filter(|_| !partial);
+                let exact = c.estimated_cost_usd.filter(|_| !selection.partial);
                 if exact.is_none() {
                     sample.include(&usage);
                     if sample.reasons.is_empty() {
@@ -134,15 +137,23 @@ impl Evidence {
         if exact_count.is_none() {
             latency.ensure("request_count_unknown");
         }
-        let mut api = self.sample(Field::Api);
+        // Durations total the selection. The counts still describe the
+        // observed sample, even when another work item is unmeasured.
+        let duration_sample = |mut sample: Sample| {
+            if selection.partial {
+                sample.ensure("incomplete_selection");
+            }
+            sample
+        };
+        let mut api = duration_sample(self.sample(Field::Api));
         if proof.api.is_some_and(|value| value.exact.is_none()) {
             api.ensure("incomplete_api_coverage");
         }
         let api_exact = proof
             .api
             .and_then(|v| v.exact)
-            .filter(|_| api.measured == api.eligible);
-        let timing = self.sample(Field::ToolTime);
+            .filter(|_| api.measured == api.eligible && !selection.partial);
+        let timing = duration_sample(self.sample(Field::ToolTime));
 
         Coverage {
             requests: count.metric(
@@ -162,11 +173,11 @@ impl Evidence {
             tool_results: self.sample(Field::ToolResult).count(),
             tool_cumulative_time_ms: timing.clone().duration(self.cumulative),
             tool_active_time_ms: timing.duration(self.active),
-            request_latency_sum_ms: latency.clone().duration(self.latency),
+            request_latency_sum_ms: duration_sample(latency.clone()).duration(self.latency),
             requests_with_latency: latency.count(),
             run_api_duration_ms: api.metric(api_exact, proof.api.map(|v| v.lo)),
-            reported_wall_ms: self.sample(Field::Wall).duration(self.wall),
-            reported_wait_ms: self.sample(Field::Wait).duration(self.wait),
+            reported_wall_ms: duration_sample(self.sample(Field::Wall)).duration(self.wall),
+            reported_wait_ms: duration_sample(self.sample(Field::Wait)).duration(self.wait),
             harness: self.sample(Field::Harness).count(),
             runtime: self.sample(Field::Runtime).count(),
             model: self.sample(Field::Model).count(),

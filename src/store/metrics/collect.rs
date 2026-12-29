@@ -13,7 +13,7 @@ use super::{
 use crate::{
     outcomes::{Outcome, ToolGapState},
     pricing::CostBasisKey,
-    request_coverage::{RequestCounts, RequestCoverage, RunProof},
+    request_coverage::RequestCoverage,
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -36,7 +36,25 @@ pub struct Quality {
     pub by_model: BTreeMap<String, ModelQuality>,
 }
 
+/// Both whole-Run and corrected member samples use the same model layer.
+fn model_evidence(record: &Measurement) -> (ModelKey, &'static str) {
+    let reason = match &record.hosted_models {
+        Some(models) if models.provider_reported.conflicting() => "conflicting_provider_models",
+        Some(_) => "missing_provider_model",
+        None if matches!(record.kind, RecordKind::Snapshot | RecordKind::Summary) => {
+            "aggregate_without_model_share"
+        }
+        None => "missing_model",
+    };
+    (ModelKey::from_record(record), reason)
+}
+
 impl Quality {
+    pub(in crate::store) fn observe_member(&mut self, record: &Measurement, state: Outcome) {
+        let (key, missing) = model_evidence(record);
+        self.observe(key.model_id.as_deref(), missing, state);
+    }
+
     fn observe(&mut self, model: Option<&str>, reason: &'static str, state: Outcome) {
         self.observed_requests += 1;
         let Some(model) = model else {
@@ -141,19 +159,7 @@ impl Evidence {
         self.fields.get(&key).cloned().unwrap_or_default()
     }
 
-    pub fn requests<'a>(
-        &mut self,
-        observed: &RequestCoverage,
-        runs: impl IntoIterator<Item = &'a RunProof>,
-    ) -> RequestCounts {
-        observed.for_runs_with_differences(runs, |missing, unexpected| {
-            let sample = self.field(Field::Requests);
-            sample.reason("missing_members", missing);
-            sample.reason("unexpected_members", unexpected);
-        })
-    }
-
-    fn observed_run(&mut self, run: &RunInfo) {
+    fn observed_run(&mut self, run: &RunInfo, records: &[Measurement]) {
         let row = &run.row;
         self.wait += u128::from(run.known_wait_time_ms.unwrap_or(0));
         self.field(Field::Wait)
@@ -166,12 +172,24 @@ impl Evidence {
             "missing_harness",
         );
         let proof = &run.proof;
-        self.field(Field::Requests)
-            .reason("missing_manifest", usize::from(proof.manifests.is_empty()));
-        self.field(Field::Requests).reason(
-            "conflicting_manifests",
-            usize::from(proof.manifests.windows(2).any(|p| p[0] != p[1])),
-        );
+        // A missing or conflicting inventory in a sibling must not hide
+        // differences that another Run can already establish on its own.
+        let requests = self.field(Field::Requests);
+        match proof.manifests.split_first() {
+            None => requests.reason("missing_manifest", 1),
+            Some((first, rest)) if rest.iter().any(|other| other != first) => {
+                requests.reason("conflicting_manifests", 1);
+            }
+            Some((expected, _)) => {
+                let mut local = RequestCoverage::default();
+                for record in records {
+                    record.observe_request(&mut local);
+                }
+                let (missing, unexpected) = local.differences(expected);
+                requests.reason("missing_members", missing);
+                requests.reason("unexpected_members", unexpected);
+            }
+        }
         self.field(Field::Api).eligible += 1;
         for code in row
             .gap_reason
@@ -208,23 +226,13 @@ impl Evidence {
                 self.field(Field::ToolTime).reason(code, 1);
             }
         }
-        if proof.unmeasured {
-            self.field(Field::Usage).reason("unmeasured_requests", 1);
-        }
+        self.field(Field::Usage)
+            .reason("unmeasured_requests", proof.unmeasured_requests);
     }
 
     fn observe(&mut self, record: &Measurement, state: Outcome, latency: Option<u64>) {
-        let key = ModelKey::from_record(record);
-        let mut missing = match record.kind {
-            RecordKind::Snapshot | RecordKind::Summary => "aggregate_without_model_share",
-            _ => "missing_model",
-        };
+        let (key, missing) = model_evidence(record);
         if let Some(models) = &record.hosted_models {
-            missing = if models.provider_reported.conflicting() {
-                "conflicting_provider_models"
-            } else {
-                "missing_provider_model"
-            };
             self.field(Field::ProviderModel)
                 .record(models.provider_reported.reported().is_some(), missing);
         }
@@ -330,7 +338,7 @@ impl Collector {
         records: &[Measurement],
     ) -> Result<(), String> {
         let id = &run.row.run_id;
-        self.data.observed_run(run);
+        self.data.observed_run(run, records);
         self.outcomes.load(db, id)?;
         if records.iter().any(|m| m.row.api.is_some()) {
             self.data.field(Field::Api).measured += 1;
@@ -376,11 +384,13 @@ impl Collector {
             results.eligible += n;
             results.reason("unobserved_tool_retries", n.saturating_sub(1));
             match status.as_str() {
-                "succeeded" | "failed" | "timedout" | "cancelled" => results.measured += 1,
-                "pending" => results.reason("pending_tool_result", 1),
+                // Older Antigravity writers use cancelled for a dangling
+                // finalized call. Only a cancellation with a result is known.
                 _ if super::super::declares_gap(reason.as_deref(), "missing_tool_result") => {
                     results.reason("missing_tool_result", 1)
                 }
+                "succeeded" | "failed" | "timedout" | "cancelled" => results.measured += 1,
+                "pending" => results.reason("pending_tool_result", 1),
                 _ => results.reason("unknown_tool_status", 1),
             }
             self.data.legacy_calls += 1;
@@ -402,6 +412,7 @@ impl Collector {
     pub fn finish(mut self) -> (Evidence, outcomes::Accumulator) {
         let tools = self.outcomes.tools();
         let results = self.data.field(Field::ToolResult);
+        results.reason("missing_tool_result", self.outcomes.missing_desktop_results);
         results.eligible += tools.attempts;
         results.measured += tools.attempts - tools.unresolved_results;
         for (&state, &n) in &tools.results {

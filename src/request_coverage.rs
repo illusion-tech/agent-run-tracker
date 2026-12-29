@@ -91,7 +91,8 @@ pub struct RequestCoverage {
 #[derive(Debug, Default)]
 pub(crate) struct RunProof {
     pub requires_manifest: bool,
-    pub unmeasured: bool,
+    /// Distinct members without a binding in any active inventory of this Run.
+    pub unmeasured_requests: usize,
     pub missing_turn: bool,
     pub missing_compaction: bool,
     pub manifests: Vec<BTreeSet<String>>,
@@ -144,22 +145,20 @@ impl RequestCoverage {
         self.counts(vec![RequestGap::MissingManifest])
     }
 
+    /// Differences against a single agreed inventory, before unioning Runs.
+    pub(crate) fn differences(&self, expected: &BTreeSet<String>) -> (usize, usize) {
+        (
+            expected.difference(&self.seen).count(),
+            self.seen.difference(expected).count(),
+        )
+    }
+
     /// Close a union only if every included population has its own
     /// unambiguous enumeration. Never pool conflicting inventories or
     /// let a matching sibling supply the missing proof of another Run.
     pub(crate) fn for_runs<'a>(
         &self,
         runs: impl IntoIterator<Item = &'a RunProof>,
-    ) -> RequestCounts {
-        self.for_runs_with_differences(runs, |_, _| {})
-    }
-
-    /// Report distinct affected members along with the proof without
-    /// exposing identifiers or changing the public RequestCounts format.
-    pub(crate) fn for_runs_with_differences<'a>(
-        &self,
-        runs: impl IntoIterator<Item = &'a RunProof>,
-        differences: impl FnOnce(usize, usize),
     ) -> RequestCounts {
         let mut complete = true;
         let mut any = false;
@@ -190,23 +189,10 @@ impl RequestCoverage {
         if conflict {
             gaps.push(RequestGap::ConflictingManifests);
         } else {
-            let missing = expected
-                .iter()
-                .filter(|name| !self.seen.contains(**name))
-                .count();
-            let unexpected = if any && complete {
-                self.seen
-                    .iter()
-                    .filter(|id| !expected.contains(id.as_str()))
-                    .count()
-            } else {
-                0
-            };
-            differences(missing, unexpected);
-            if missing > 0 {
+            if expected.iter().any(|name| !self.seen.contains(*name)) {
                 gaps.push(RequestGap::MissingMembers);
             }
-            if unexpected > 0 {
+            if any && complete && self.seen.iter().any(|id| !expected.contains(id.as_str())) {
                 gaps.push(RequestGap::UnexpectedMembers);
             }
         }

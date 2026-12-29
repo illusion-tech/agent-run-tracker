@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use super::{Amount, By, Distribution, Evidence, Group, RecordKind, timing::Wall};
-use crate::coverage::{Cost, CostShare, Scope};
+use crate::coverage::{Cost, CostShare, Coverage, Scope};
 use crate::pricing::{CostBasisKey, CostEvidence, PricelistInfo, ReportedCostBasis};
 use crate::store::{
     details::{ModelKey, RunInfo},
@@ -182,10 +182,11 @@ impl<'a> Observations<'a> {
         by: By,
         runs: &[RunInfo],
         total: Option<u64>,
-        total_cost: Option<&Cost>,
+        coverage: &Coverage<'_>,
         overlap: bool,
         registry: Option<&agent_run_registry::PricelistRegistry>,
     ) -> BTreeMap<&'static str, Distribution> {
+        let total_cost = coverage.cost.as_ref();
         let tree_reason = self.tree.then_some(if overlap {
             "tree_overlap"
         } else {
@@ -219,7 +220,9 @@ impl<'a> Observations<'a> {
                 if let Some(direct) = self.direct.get(run.run_id.as_str()) {
                     sum.merge(direct);
                 }
-                if info.missing_usage {
+                // Only an uncovered Run limits its own role, harness and status.
+                // An empty child inside a tree summary has no such gap.
+                if info.missing_usage || coverage.unmeasured_runs.contains(run.run_id.as_str()) {
                     sum.add_record(Bounds::default(), Some(Cost::UNPRICED), None, true);
                 }
             }

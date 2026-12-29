@@ -453,7 +453,7 @@ impl<'a> Population<'a> {
                     evidence.include(sample);
                 }
             }
-            result.request_coverage = evidence.requests(&members, runs.iter().map(|r| &r.proof));
+            result.request_coverage = members.for_runs(runs.iter().map(|r| &r.proof));
             if selection.partial {
                 result.request_coverage.mark_incomplete();
             }
@@ -481,27 +481,14 @@ impl<'a> Population<'a> {
         if !selection.mixed_units {
             record_warnings(coverage.warnings);
             record_warnings(coverage.cost_warnings);
-            // Absence alone weakens the total only outside tree coverage.
-            // Direct slices pass no tree readings, so require their own evidence.
-            result.amount = Amount::from_bounds(if coverage.unmeasured_runs > 0 {
-                coverage.totals.unknown()
-            } else {
-                coverage.totals
-            });
+            result.amount = Amount::from_bounds(coverage.totals);
         } else {
             record_warnings(coverage.cost_warnings);
         }
         let registry = agent_run_registry::pricelist().ok();
         result.cost = coverage
             .cost
-            .map(|c| {
-                let c = if coverage.unmeasured_runs > 0 {
-                    c.into_unknown()
-                } else {
-                    c
-                };
-                c.to_evidence(registry)
-            })
+            .map(|c| c.to_evidence(registry))
             .unwrap_or_default();
         Ok(result)
     }

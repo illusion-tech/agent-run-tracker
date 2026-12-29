@@ -125,3 +125,25 @@ impl<'a> Batch<'a> {
         Ok(())
     }
 }
+
+impl TelemetryDb {
+    /// Read the complete graph for this affected Run inside the write
+    /// transaction, after all rows of the unordered batch have arrived.
+    pub(super) fn check_tool_bindings(
+        &self,
+        owner: &str,
+        scope: &crate::attribution::Run,
+    ) -> Result<(), String> {
+        let facts = self.observations(owner, false)?;
+        let meters = self.meter_facts(Some(owner))?;
+        crate::outcomes::check_bindings(
+            scope.bound_hosts()?,
+            meters.iter().map(|(_, meter)| meter),
+            facts.iter().filter_map(|fact| match fact {
+                crate::schema::ExecutionFact::Outcome(outcome) => Some(outcome.as_ref()),
+                _ => None,
+            }),
+        )
+        .map_err(str::to_owned)
+    }
+}
