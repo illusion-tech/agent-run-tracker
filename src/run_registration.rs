@@ -6,7 +6,7 @@ use super::*;
 use agent_run_tracker::{
     config::{ActiveState, active_state, current_git_dir},
     execution::record_digest,
-    registration::{self, Disposition, Interval, Origin, Registration},
+    registration::{self, Disposition, Interval, Origin, Registration, session_anchor},
     schema::{ExecutionFact, RootRuntime},
 };
 use serde::{Deserialize, Serialize};
@@ -62,6 +62,7 @@ fn error(cli: &GlobalOpts, code: &'static str) -> CliError {
         let key = match code {
             "unverified_backfill_source" => "backfill-source-mismatch",
             "backfill_session_mismatch" => "backfill-session-mismatch",
+            "unverified_backfill_session" => "backfill-session-unverified",
             "backfill_selection_outside_interval" | "unverified_backfill_positions" => {
                 "backfill-position-mismatch"
             }
@@ -80,9 +81,6 @@ fn digest(domain: &str, v: &impl Serialize) -> PublicAnchor {
     )
 }
 
-fn session(id: &str) -> PublicAnchor {
-    PublicAnchor::derive("art-session-v1", id)
-}
 fn named(s: &str) -> bool {
     !s.is_empty() && s.len() <= 512 && s.trim() == s && !s.chars().any(char::is_control)
 }
@@ -121,7 +119,7 @@ impl<D: serde::de::DeserializeOwned> Request<D> {
         let proof = digest("art-registration-v1", &bytes_digest(&bytes));
         Ok(Self {
             root,
-            session: session(&t.session_id),
+            session: session_anchor(&t.session_id),
             evidence: PublicAnchor::derive("art-receipt-v1", &input.evidence_id),
             proof,
             input,
@@ -258,7 +256,7 @@ impl Request<Previous> {
         key: &str,
     ) -> Result<Origin, CliError> {
         let p = &self.input.source;
-        let previous_session = session(&p.session_id);
+        let previous_session = session_anchor(&p.session_id);
         if !p.released {
             return Err(error(cli, "executor_still_active"));
         }

@@ -542,10 +542,12 @@ separate worktrees. Reserve parent links for actual delegation.
    retrospective Runs. Registration itself adds no usage. Keep late
    results with the initiating Run. For backfills present the same JSONL
    lines at their original positions and only narrow the adapter selection.
-   For Antigravity verify the conversation directory against the registered
-   session. For a copy outside the native layout supply that session as
-   `--source-anchor`. On a mismatch check the original file. Do not broaden the
-   selection. Check `timing.backfill_coverage.unverified_records` before
+   Check that the adapter selects exactly the registered native session.
+   For shared Copilot exports pass its `gen_ai.conversation.id` to `--session`.
+   For Antigravity verify the conversation directory or supply the same ID
+   as `--source-anchor` for a copy outside the native layout. If the session
+   is missing, ambiguous or different, stop and verify the original source.
+   Check `timing.backfill_coverage.unverified_records` before
    attributing all measured usage to the historical interval.
    Check registration and observation times separately in `report runs`.
    Count each direct request once, including an individual Claude transcript

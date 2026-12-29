@@ -660,6 +660,54 @@ fn backfill_preserves_native_ordinals_without_reading_an_unrelated_prefix_or_tai
     assert!(!w.pointer().exists());
 }
 
+fn register_log(w: &Workspace, harness: &str, session: &str, bytes: &str) -> Value {
+    let mut proof = history(w, bytes);
+    proof["target"]["session_id"] = json!(session);
+    proof["target"]["harness_id"] = json!(harness);
+    save(w, "history.json", &proof);
+    let preview = success(backfill(w, None));
+    success(backfill(w, preview["selection"].as_str()))
+}
+
+fn import_log(w: &Workspace, run: &Value, adapter: &str, extra: &[&str]) -> Output {
+    let mut args = vec![
+        "ingest",
+        adapter,
+        "--file",
+        "past.jsonl",
+        "--run",
+        run["run_id"].as_str().unwrap(),
+        "--year-month",
+        run["year_month"].as_str().unwrap(),
+    ];
+    args.extend_from_slice(extra);
+    read(w, &args)
+}
+
+fn log_file(w: &Workspace, run: &Value) -> PathBuf {
+    agent_run_tracker::write::resolve_run_file(
+        &w.data,
+        "demo",
+        run["year_month"].as_str().unwrap(),
+        run["run_id"].as_str().unwrap(),
+    )
+    .unwrap()
+}
+
+fn log_report(w: &Workspace, run: &Value) -> Value {
+    success(read(
+        w,
+        &[
+            "report",
+            "runs",
+            &work_item("task"),
+            "--run",
+            run["run_id"].as_str().unwrap(),
+        ],
+    ))["runs"][0]
+        .clone()
+}
+
 #[test]
 fn backfill_checks_the_antigravity_conversation_that_names_the_request() {
     let w = Workspace::new("backfill-antigravity");
@@ -670,16 +718,10 @@ fn backfill_checks_the_antigravity_conversation_that_names_the_request() {
         "type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-04T02:39:30Z",
         "model":"gemini-4-neon-medium","input_tokens":10,"output_tokens":2});
     let bytes = format!("{planner}\n");
-    let mut proof = history(&w, &bytes);
-    proof["target"]["session_id"] = json!("conv-a");
-    proof["target"]["harness_id"] = json!("google/antigravity/desktop");
-    save(&w, "history.json", &proof);
-    let preview = success(backfill(&w, None));
-    let run = success(backfill(&w, preview["selection"].as_str()));
+    let run = register_log(&w, "google/antigravity/desktop", "conv-a", &bytes);
     let id = run["run_id"].as_str().unwrap();
     let month = run["year_month"].as_str().unwrap();
-    let destination =
-        agent_run_tracker::write::resolve_run_file(&w.data, "demo", month, id).unwrap();
+    let destination = log_file(&w, &run);
     let source = crate::antigravity_transcript(&w.tree, "conv-a");
     let wrong = crate::antigravity_transcript(&w.tree, "conv-b");
     let copy = crate::antigravity_transcript(&w.tree.join("backup"), "conv-a");
@@ -716,20 +758,202 @@ fn backfill_checks_the_antigravity_conversation_that_names_the_request() {
         0
     );
     assert_eq!(fs::read(&destination).unwrap(), written);
-    let detail = || {
-        success(read(
-            &w,
-            &["report", "runs", &work_item("task"), "--run", id],
-        ))["runs"][0]
-            .clone()
-    };
-    let row = detail();
+    let row = log_report(&w, &run);
     assert_eq!(row["metric_coverage"]["total_tokens"]["value"], 12);
     assert_eq!(row["timing"]["observed_requests"], 1);
     assert_eq!(row["timing"]["backfill_coverage"]["verified_records"], 1);
     assert_eq!(row["timing"]["backfill_coverage"]["unverified_records"], 0);
     success(read(&w, &["validate"]));
     success(read(&w, &["sync", "rebuild"]));
-    assert_eq!(detail(), row);
+    assert_eq!(log_report(&w, &run), row);
     assert_eq!(fs::read(w.pointer()).unwrap(), pointer);
+}
+
+#[test]
+fn backfill_copilot_only_the_registered_conversation_can_be_verified() {
+    const A: &str = "session-tool-fixture";
+    const B: &str = "session-other-fixture";
+    let source = include_str!("../fixtures/copilot-cli-1.0.125/tool-otel.jsonl");
+    // The projection identifies A on the root. Native spans retain their own
+    // gen_ai.conversation.id even when two sessions share one export.
+    let single = source.replacen('{', &format!("{{\"session_id\":\"{A}\","), 1);
+    let other = source
+        .replace("-fixture", "-other-fixture")
+        .replace("session-tool-other-fixture", B);
+    // A second root without a finished chat is evidence of ambiguity too.
+    let root = other.lines().next().unwrap();
+    for (bytes, rejection) in [
+        (
+            format!("{single}{other}"),
+            Some("copilot_multiple_source_sessions"),
+        ),
+        (
+            format!("{single}{root}\n"),
+            Some("unverified_backfill_session"),
+        ),
+        (single, None),
+    ] {
+        let w = Workspace::new("backfill-copilot");
+        w.commit();
+        success(w.start(&w.tree, "one"));
+        let pointer = fs::read(w.pointer()).unwrap();
+        let run = register_log(&w, "github/copilot/desktop", A, &bytes);
+        let file = log_file(&w, &run);
+        let import = |extra: &[&str]| import_log(&w, &run, "copilot-otel", extra);
+        let original = fs::read(&file).unwrap();
+        if let Some(code) = rejection {
+            let err = import(&[]);
+            assert!(!err.status.success());
+            assert!(
+                String::from_utf8_lossy(&err.stderr).contains(code),
+                "{err:?}"
+            );
+            assert_eq!(fs::read(&file).unwrap(), original);
+        }
+        let select = ["--session", A];
+        let first = if rejection.is_some() {
+            import(&select)
+        } else {
+            import(&[])
+        };
+        assert!(success(first)["events_written"].as_u64().unwrap() > 0);
+        let saved = fs::read(&file).unwrap();
+        assert_eq!(
+            refused(import(&["--session", B])),
+            "backfill_session_mismatch"
+        );
+        assert_eq!(success(import(&select))["events_written"], 0);
+        assert_eq!(fs::read(&file).unwrap(), saved);
+        let row = log_report(&w, &run);
+        assert_eq!(row["metric_coverage"]["total_tokens"]["value"], 37);
+        assert_eq!(row["timing"]["observed_requests"], 2);
+        assert_eq!(row["timing"]["backfill_coverage"]["verified_records"], 11);
+        assert_eq!(row["timing"]["backfill_coverage"]["unverified_records"], 0);
+        success(read(&w, &["validate"]));
+        success(read(&w, &["sync", "rebuild"]));
+        assert_eq!(log_report(&w, &run), row);
+        assert_eq!(fs::read(w.pointer()).unwrap(), pointer);
+    }
+}
+
+#[test]
+fn backfill_checks_native_content_even_without_an_explicit_selector() {
+    use crate::session_events::{
+        OPUS, SESSION, init, listed, page, reply, result, starting, total,
+    };
+    let turns = page(&listed(vec![
+        starting(0, "r0", json!({})),
+        init(10_000, "2.1.357"),
+        reply(10_500, "m1", [2, 10, 3], &[]),
+        result(
+            12_000,
+            "r1",
+            [2, 10, 3, 5],
+            json!({OPUS: total([2, 10, 3, 5])}),
+        ),
+    ]));
+    let claude = "anthropic/claude-code/cli";
+    let otel = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/claude_code_otel/session.otlp.jsonl"),
+    )
+    .unwrap();
+    let cli = concat!(
+        "{\"type\":\"thread.started\",\"thread_id\":\"actual-thread\"}\n",
+        "{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":3}}\n"
+    );
+    for (adapter, harness, native, raw) in [
+        (
+            "copilot-otel",
+            "github/copilot/desktop",
+            "session-tool-fixture",
+            include_str!("../fixtures/copilot-cli-1.0.125/tool-otel.jsonl"),
+        ),
+        ("codex", "openai/codex/cli", "actual-thread", cli),
+        (
+            "claude-code-otel",
+            claude,
+            "648d92dd-8f69-47e1-8981-c7103a4e002f",
+            otel.as_str(),
+        ),
+        ("claude-code-events", claude, SESSION, turns.as_str()),
+    ] {
+        for registered in ["wrong-session", native] {
+            let w = Workspace::new("backfill-native");
+            w.declare(&w.tree);
+            // A private registration field does not override a native
+            // thread, span attribute or embedded session event.
+            let (head, tail) = raw.split_once('\n').unwrap_or((raw, ""));
+            let mut first: Value = serde_json::from_str(head).unwrap();
+            first["session_id"] = json!(registered);
+            let bytes = format!("{first}\n{tail}");
+            let run = register_log(&w, harness, registered, &bytes);
+            let extra = if adapter == "codex" {
+                &["--execution-id", "stable-execution"][..]
+            } else {
+                &[]
+            };
+            let path = log_file(&w, &run);
+            let before = fs::read(&path).unwrap();
+            let out = import_log(&w, &run, adapter, extra);
+            if registered != native {
+                assert_eq!(refused(out), "backfill_session_mismatch", "{adapter}");
+                assert_eq!(fs::read(path).unwrap(), before);
+            } else {
+                assert!(
+                    success(out)["events_written"].as_u64().unwrap() > 0,
+                    "{adapter}"
+                );
+                let row = log_report(&w, &run);
+                let coverage = &row["timing"]["backfill_coverage"];
+                assert!(
+                    coverage["verified_records"].as_u64().unwrap() > 0,
+                    "{adapter}"
+                );
+                assert_eq!(coverage["unverified_records"], 0);
+            }
+            assert!(!w.pointer().exists());
+        }
+    }
+}
+
+#[test]
+fn backfill_accepts_the_session_named_by_a_claude_transcript() {
+    let w = Workspace::new("backfill-transcript");
+    w.declare(&w.tree);
+    let transcript = json!({"type":"assistant","uuid":"msg-a","parentUuid":null,
+        "sessionId":"native","version":"2.1.335","timestamp":"2026-12-08T10:00:00Z",
+        "message":{"id":"msg","model":"claude","stop_reason":"end_turn","content":[],
+            "usage":{"input_tokens":7,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":5}}});
+    let run = register_log(
+        &w,
+        "anthropic/claude-code/cli",
+        "native",
+        &format!("{transcript}\n"),
+    );
+    success(import_log(&w, &run, "claude-code", &["--finalize"]));
+    let row = log_report(&w, &run);
+    assert_eq!(row["metric_coverage"]["total_tokens"]["value"], 12);
+    assert_eq!(row["timing"]["backfill_coverage"]["unverified_records"], 0);
+}
+
+#[test]
+fn backfill_refuses_missing_session_evidence_even_with_a_matching_selector() {
+    let w = Workspace::new("backfill-missing");
+    w.declare(&w.tree);
+    let run = register_log(
+        &w,
+        "anthropic/claude-code/cli",
+        "native",
+        "{\"session_id\":\"native\",\"resourceMetrics\":[]}\n",
+    );
+    let path = log_file(&w, &run);
+    let before = fs::read(&path).unwrap();
+    for extra in [&[][..], &["--source-anchor", "native"]] {
+        assert_eq!(
+            refused(import_log(&w, &run, "claude-code-otel", extra)),
+            "unverified_backfill_session"
+        );
+    }
+    assert_eq!(fs::read(path).unwrap(), before);
 }

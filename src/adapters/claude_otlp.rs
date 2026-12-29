@@ -456,6 +456,9 @@ pub fn parse(
     let mut out = Vec::new();
     let mut pending = Pending::default();
     let mut preview = super::preview::Evidence::default();
+    if !selected.is_empty() {
+        preview.observe_session(&session);
+    }
     for (event, key) in requests.values() {
         if filter.selects(event.at_ms) {
             preview.observe_version(event.text("app.version"));

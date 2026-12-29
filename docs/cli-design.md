@@ -778,8 +778,8 @@ The bounds are inclusive, one-based physical lines, independent of any adapter
 ordinals. Hash the selected bytes including their existing line terminators.
 Each row must be a JSON object. At least one must identify the target session
 by `session_id`, `sessionId`, `payload.session_id` or the ID in a session
-metadata row. All stated session and work item identities must agree. A
-private, authorized projection may carry those fields when the native format
+metadata row. All such declarations and work item identities must agree.
+A private, authorized projection may carry those fields when the native format
 lacks them. The caller is responsible for the truth of this evidence and
 stable session IDs across snapshots. ART cannot authenticate an operator's
 assertion.
@@ -800,11 +800,21 @@ Registration adds no measured usage.
 Ordinary log import checks the original physical lines, including line
 endings, against the registered digest. It passes only those bytes to the
 adapter. Keep the original file and line positions. Changes outside the
-interval do not extend it. A change inside it, another session or a conflicting
-explicit source anchor fails before append. For Antigravity the conversation
-ID inferred from the directory must also match the registered session, even
-when the bytes are identical. An adapter filter may narrow the selection
-further. Codex Desktop ordinal bounds must lie within the selected
+interval do not extend it. A change inside it fails before append.
+
+An ordinary backfill import also requires the adapter to identify exactly
+one native session after selection. Its identity must match the registration,
+even when no selector is given. ART checks the Codex thread, the session
+named by Claude Code transcripts (`sessionId`), OTel logs (`session.id`)
+or session events (`session_id`), the Antigravity conversation inferred
+from the directory and the conversation on retained Copilot spans.
+In a shared Copilot export use `--session` to select the registered
+`gen_ai.conversation.id`. Neither that option nor `--source-anchor` can switch
+sessions. A mismatch returns `backfill_session_mismatch`. Missing or ambiguous
+evidence returns `unverified_backfill_session`. The adapter can reject invalid
+or mixed input earlier. No failed selection appends usage or a receipt.
+
+Codex Desktop ordinal bounds must lie within the selected
 source ordinals. A slice starting after line one needs explicit original
 ordinals to avoid renumbering. Rotated watcher snapshots and database files
 cannot serve as registered JSONL. Handoff ranges do not limit late evidence.

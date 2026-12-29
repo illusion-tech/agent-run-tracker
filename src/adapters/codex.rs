@@ -749,6 +749,9 @@ fn read_jsonl(
         );
     }
     if diagnostics.source == Some(SOURCE_NAME) {
+        if let Some(id) = anchor.selected() {
+            diagnostics.preview.observe_session(id);
+        }
         diagnostics.source_anchor = anchor.public().ok().map(|anchor| anchor.to_string());
     }
     if diagnostics.source == Some(DESKTOP_SOURCE) {

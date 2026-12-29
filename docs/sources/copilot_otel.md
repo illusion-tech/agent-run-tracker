@@ -68,6 +68,12 @@ are no bounds and no `--finalize`.
 - `--session` selects one `gen_ai.conversation.id` and drops the spans of every
   other session. Without it, a file with finished `chat` spans of several
   sessions is refused.
+- For a [retrospective Run](../cli-design.md#register-missed-work), the
+  retained spans must identify exactly the registered conversation. A
+  shared export may contain other sessions within the verified lines.
+  Select the registered one with `--session`, including when another
+  session has started but has no finished chat yet. A matching line digest
+  alone cannot authorize another conversation.
 - The source anchor is the digest of `gen_ai.conversation.id`. The ID itself is
   not published.
 - The Run is always explicit. The active Run is never used, and `--run` is
@@ -241,6 +247,8 @@ writes anything. Continue with a new Copilot session and a new Run.
 | `copilot_content_capture` | The file carries content attributes, in any session |
 | `copilot_no_final_chat` | The selected session has no finished `chat` span and is not in the Run, or does not exist |
 | `copilot_multiple_source_sessions` | Finished `chat` spans name several sessions, and `--session` is absent |
+| `backfill_session_mismatch` | The selector or native conversation differs from the backfill registration |
+| `unverified_backfill_session` | The retained spans cannot establish one session for backfill |
 | `copilot_missing_source_session` | A finished `chat` span states no `gen_ai.conversation.id` |
 | `copilot_tool_source_session_mismatch` | A finished tool belongs to another session than the calls |
 | `copilot_missing_tool_call_id`, `copilot_missing_tool_name` | A finished tool lacks the attribute |

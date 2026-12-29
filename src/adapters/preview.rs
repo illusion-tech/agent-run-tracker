@@ -11,11 +11,22 @@ enum Version {
     Invalid,
 }
 
-/// The native boundaries and version that cannot be recovered from events.
+/// Native identities retained by the adapter *after* any session selection.
+/// A registration can bind only one session. Keep raw IDs out of diagnostics.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub enum Session {
+    #[default]
+    Missing,
+    One(crate::identity::PublicAnchor),
+    Multiple,
+}
+
+/// The native boundaries, version and session used to select records.
 /// Do not serialize this as part of an import's diagnostics.
 #[derive(Debug, Default)]
 pub struct Evidence {
     version: Version,
+    pub session: Session,
     pub positions: Option<(u64, u64)>,
     pub times: Option<(i64, i64)>,
     pub missing_times: usize,
@@ -37,6 +48,20 @@ pub fn valid_version(text: &str) -> bool {
 }
 
 impl Evidence {
+    /// Record the actual session used by a reader. Repeated IDs agree,
+    /// and later observations cannot undo a conflict.
+    pub fn observe_session(&mut self, native: &str) {
+        if native.is_empty() {
+            return;
+        }
+        let id = crate::registration::session_anchor(native);
+        match &self.session {
+            Session::Missing => self.session = Session::One(id),
+            Session::One(first) if first != &id => self.session = Session::Multiple,
+            _ => {}
+        }
+    }
+
     pub fn position(&mut self, value: u64) {
         include(&mut self.positions, value);
     }

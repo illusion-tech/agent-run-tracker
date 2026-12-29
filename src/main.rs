@@ -3151,8 +3151,6 @@ struct SourceOutput {
     preview: agent_run_tracker::adapters::preview::Evidence,
     events: Vec<EventEnvelope>,
     codex: Option<codex::Diagnostics>,
-    /// The conversation used to key Antigravity requests, including path inference.
-    antigravity_anchor: Option<String>,
     pending: Option<TranscriptPending>,
     otel: Option<claude_otlp::Diagnostics>,
     claude_events: Option<claude_events::Diagnostics>,
@@ -3331,7 +3329,14 @@ fn read_source(
             } else {
                 Vec::new()
             };
+            // Keep evidence for the retained spans. Tool settlement under the
+            // write lock changes their bindings but never their conversations.
+            let mut preview = agent_run_tracker::adapters::preview::Evidence::default();
+            for id in parsed.source_sessions() {
+                preview.observe_session(&id);
+            }
             Ok(SourceOutput {
+                preview,
                 events,
                 copilot_otel: Some(parsed.diagnostics.clone()),
                 copilot_parsed: Some(parsed),
@@ -3364,9 +3369,13 @@ fn read_source(
                 },
             )
             .map_err(CliError::Validation)?;
+            let mut preview = agent_run_tracker::adapters::preview::Evidence::default();
+            if let Some(id) = anchor {
+                preview.observe_session(&id);
+            }
             Ok(SourceOutput {
+                preview,
                 events,
-                antigravity_anchor: anchor,
                 ..SourceOutput::default()
             })
         }
@@ -3491,7 +3500,8 @@ fn ingest_log_inner(
             "T3 原生导入缺少选区与归属证据 (unverified_host_selection)",
         )));
     }
-    let bound = run_registration::backfill::Input::read(&target, &log, snapshot, cli)?;
+    let bound =
+        run_registration::backfill::Input::read(&target, &log, copilot.session, snapshot, cli)?;
     let (effective_producer_id, should_persist_producer) = match producer_id {
         Some(explicit) => (explicit, false),
         None => resolve_or_prepare_producer_id(run_id, name, log.file)?,
@@ -3519,12 +3529,11 @@ fn ingest_log_inner(
         copilot,
     )?;
     if let Some(input) = &bound {
-        input.check_selection(&log, &source, cli)?;
+        input.check_selection(&log.selection, &source, cli)?;
     }
     let SourceOutput {
         mut events,
         mut codex,
-        antigravity_anchor: _,
         pending,
         otel,
         claude_events,
@@ -5285,7 +5294,6 @@ fn handle_ingest(
                 preview,
                 mut events,
                 codex: mut diagnostics,
-                antigravity_anchor: _,
                 pending,
                 otel,
                 claude_events,

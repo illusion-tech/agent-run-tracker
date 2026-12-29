@@ -111,6 +111,11 @@ one sample holds. A path that the sample never took needs a rule too.
   ID. Never use a path, a producer, a byte offset or a random value.
 - Take the anchor through the `AnchorResolver` of `src/adapters/mod.rs`: the
   session that the file names, or `--source-anchor` when it names none.
+- For ordinary JSONL backfill, report each distinct session the adapter
+  actually retained through `preview::Evidence::observe_session`. Use the same
+  resolved identity as the parser, after session selection. The shared check
+  rejects missing, ambiguous or conflicting evidence. Test a matching import
+  and a different native session under the same registration declaration.
 - Build keys with `identity::RecordKey` and never format them by hand, because
   free-text segments are escaped and numbers are canonical ([architecture
   section 6](../architecture.md#6-identity-and-write-model-schema-v3)).
