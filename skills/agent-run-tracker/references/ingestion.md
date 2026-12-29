@@ -542,7 +542,9 @@ separate worktrees. Reserve parent links for actual delegation.
    retrospective Runs. Registration itself adds no usage. Keep late
    results with the initiating Run. For backfills present the same JSONL
    lines at their original positions and only narrow the adapter selection.
-   On a mismatch stop and check the original file. Do not broaden the
+   For Antigravity verify the conversation directory against the registered
+   session. For a copy outside the native layout supply that session as
+   `--source-anchor`. On a mismatch check the original file. Do not broaden the
    selection. Check `timing.backfill_coverage.unverified_records` before
    attributing all measured usage to the historical interval.
    Check registration and observation times separately in `report runs`.

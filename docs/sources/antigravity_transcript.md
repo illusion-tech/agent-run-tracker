@@ -68,6 +68,11 @@ absolute paths agree. An explicit `--source-anchor` must match that ID, or the
 import fails with `source_anchor_mismatch`. A transcript copied out of this
 layout needs one, or the import fails with `missing_source_anchor`.
 
+For a retrospective Run the resolved conversation ID must match the session
+in the backfill receipt. The same verified lines under a different conversation
+directory fail with `backfill_session_mismatch` before any records are appended.
+A copy under the same conversation ID keeps the original request keys.
+
 A record is keyed by the source, the anchor and the step, and a tool call also
 by its index. The same step number in two conversations therefore gives two
 records, and a repeated import writes nothing. `native_message_id` is null,

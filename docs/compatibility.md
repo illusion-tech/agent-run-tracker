@@ -39,6 +39,9 @@ Earlier readers can reject the additive v3 `execution_evidence` variants
 `run_registration` and `backfill_import`. Publish a predecessor first or
 include it with the successor. Run `art sync rebuild` for SQLite layout 54.
 No source logs, private receipts or old cache are needed for replay.
+New Antigravity backfill imports reject a conversation directory that
+disagrees with the registered session. Rebuilding cannot recover a private
+directory name or correct a previously published attribution.
 
 A reader can add timing fields and diagnostics to existing Runs without
 rewriting their starts or assigning earlier work a retrospective identity.

@@ -3151,6 +3151,8 @@ struct SourceOutput {
     preview: agent_run_tracker::adapters::preview::Evidence,
     events: Vec<EventEnvelope>,
     codex: Option<codex::Diagnostics>,
+    /// The conversation used to key Antigravity requests, including path inference.
+    antigravity_anchor: Option<String>,
     pending: Option<TranscriptPending>,
     otel: Option<claude_otlp::Diagnostics>,
     claude_events: Option<claude_events::Diagnostics>,
@@ -3364,6 +3366,7 @@ fn read_source(
             .map_err(CliError::Validation)?;
             Ok(SourceOutput {
                 events,
+                antigravity_anchor: anchor,
                 ..SourceOutput::default()
             })
         }
@@ -3506,9 +3509,22 @@ fn ingest_log_inner(
         },
         _ => Known::default(),
     };
+    let source = read_source(
+        &log,
+        run_id,
+        &effective_producer_id,
+        CodexUsage::Defer,
+        bound.as_ref().map(|b| b.text.as_str()).or(snapshot),
+        Some(&known),
+        copilot,
+    )?;
+    if let Some(input) = &bound {
+        input.check_selection(&log, &source, cli)?;
+    }
     let SourceOutput {
         mut events,
         mut codex,
+        antigravity_anchor: _,
         pending,
         otel,
         claude_events,
@@ -3521,18 +3537,7 @@ fn ingest_log_inner(
         preview: _,
         content_digest,
         content_len,
-    } = read_source(
-        &log,
-        run_id,
-        &effective_producer_id,
-        CodexUsage::Defer,
-        bound.as_ref().map(|b| b.text.as_str()).or(snapshot),
-        Some(&known),
-        copilot,
-    )?;
-    if let (Some(input), Some(diag)) = (&bound, &codex) {
-        input.check_selection(&log.selection, diag, cli)?;
-    }
+    } = source;
     let filter = log.selection.desktop();
     // What this import leaves pending is recorded for `art run end` in two
     // steps around the commit, both under the Run's write lock
@@ -5280,6 +5285,7 @@ fn handle_ingest(
                 preview,
                 mut events,
                 codex: mut diagnostics,
+                antigravity_anchor: _,
                 pending,
                 otel,
                 claude_events,

@@ -60,9 +60,8 @@ struct Request<D> {
 fn error(cli: &GlobalOpts, code: &'static str) -> CliError {
     let reason = cli.error_message(code.to_owned(), |lang| {
         let key = match code {
-            "unverified_backfill_source" | "backfill_session_mismatch" => {
-                "backfill-source-mismatch"
-            }
+            "unverified_backfill_source" => "backfill-source-mismatch",
+            "backfill_session_mismatch" => "backfill-session-mismatch",
             "backfill_selection_outside_interval" | "unverified_backfill_positions" => {
                 "backfill-position-mismatch"
             }
