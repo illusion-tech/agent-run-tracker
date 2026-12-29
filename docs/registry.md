@@ -150,6 +150,10 @@ with its actual runtime. The [adapter guide](adapters.md#hosting-a-native-engine
 lists supported combinations and the capabilities each needs. Adding a
 registry entry alone does not add a reader.
 
+For `openai/codex`, an exact harness and runtime pair still needs
+[native turn evidence](sources/codex_desktop_jsonl.md#earlier-disconnects)
+for each T3 launch, including after a disconnect.
+
 In [metric coverage](cli-design.md#effective-coverage), `harness` counts
 Runs with an identified entry point. `runtime` and `model` count attributable
 measurements. Use `provider_model` to check provider-reported evidence

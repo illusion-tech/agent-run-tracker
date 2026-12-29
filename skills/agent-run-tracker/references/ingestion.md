@@ -307,6 +307,12 @@ gaps and redaction. Use the local selection from that exact preview.
 If a match is missing, wait for the completed item and its usage
 to persist or leave a gap. Never guess an ID or supply token amounts.
 
+After an earlier disconnect, retry the single-turn or timeline preview
+with the full authorized file. A separate root must have started and
+closed between the interruption and your target. If ART still reports
+`unverified_codex_turn`, keep the gap. Never trim the prefix, renumber
+records or insert a terminal event to make a selection pass.
+
 For `failed`, `interrupted` or `cancelled`, check for
 `turn_evidence.interrupted_prefix`. Keep the verified usage and report
 an open tail even when the source contains `turn_aborted`.

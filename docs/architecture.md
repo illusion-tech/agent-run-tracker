@@ -1409,7 +1409,10 @@ IDs in one message cannot multiply the token amount.
 A version 4 private T3 observation joins one host Run and provider
 instance to a Codex root turn through a unique completed native item.
 The CLI derives the ordered request witnesses from that turn and uses
-the usual member and position checks. The public `codex_turn` observation
+the usual member and position checks. A [closed intervening root](sources/codex_desktop_jsonl.md#earlier-disconnects)
+can establish separation from an earlier interrupted turn. This check
+creates no claim or end event for either earlier turn.
+The public `codex_turn` observation
 references its first bound request and the ordered list of all root
 requests in the selection. It stores derived host Run and
 native turn references, the inclusive window, a closure flag and the

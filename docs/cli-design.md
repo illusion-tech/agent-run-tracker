@@ -1842,6 +1842,13 @@ requires a contiguous prefix of the same root turn through the last
 record. A completed local item and a usage row are still required.
 The report leaves the tail open. A failure cannot certify completeness.
 
+If an older Codex turn lost its terminal event, keep the full log.
+The single-turn and timeline readers can select a later turn after a
+[separate root closes](sources/codex_desktop_jsonl.md#earlier-disconnects).
+If the immediately preceding turn is still open or the interrupted turn
+resumes, keep the gap. The selected turn cannot establish its own
+starting boundary in either case.
+
 A second host Run can contribute a different turn to the same task.
 Check the task boundary for each one. Never use this procedure to
 split a turn, to attribute a child or to reconstruct a failed,

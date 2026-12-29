@@ -180,10 +180,110 @@ fn decode<T: serde::de::DeserializeOwned>(row: &Line<'_>) -> Result<T, Reason> {
     serde_json::from_str(row.payload.ok_or(Reason::Native)?.get()).map_err(|_| Reason::Native)
 }
 
+#[derive(Deserialize)]
+struct TurnRef {
+    turn_id: Option<String>,
+    root_turn_id: Option<String>,
+}
+
 enum Record {
+    Reference(TurnRef),
     Lifecycle(u64, Event),
     Usage(u64, Response),
     Compaction(u64, Compacted),
+}
+
+/// Only a distinct root that closes before the selected turn can isolate
+/// an earlier missing terminal. The selected start cannot do this itself.
+#[derive(Default)]
+struct PriorTurns {
+    open: Option<PriorRoot>,
+    interrupted: HashSet<String>,
+}
+
+struct PriorRoot {
+    id: String,
+    verified: bool,
+    // Set only when this start followed another start without a terminal.
+    restart_at: Option<u64>,
+}
+
+impl PriorTurns {
+    fn observe(&mut self, n: u64, event: Event, thread: &str, gaps: &[u64]) -> Result<(), Reason> {
+        let verified = event.turn_id.as_deref().is_some_and(usable)
+            && event.root_turn_id == event.turn_id
+            && event.thread_id.as_deref().is_none_or(|id| id == thread);
+        match event.kind.as_str() {
+            "task_started" => {
+                let id = event.turn_id.ok_or(Reason::Turn)?;
+                let restart_at = if let Some(old) = self.open.take() {
+                    if old.id == id || !old.verified || !verified {
+                        return Err(Reason::Turn);
+                    }
+                    self.interrupted.insert(old.id);
+                    Some(n)
+                } else {
+                    None
+                };
+                self.open = Some(PriorRoot {
+                    id,
+                    verified,
+                    restart_at,
+                });
+            }
+            "task_complete" | "turn_aborted" => {
+                let open = self.open.take().ok_or(Reason::Turn)?;
+                if event.turn_id.as_ref() != Some(&open.id)
+                    || open
+                        .restart_at
+                        .is_some_and(|from| !open.verified || !verified || has_gap(gaps, from, n))
+                {
+                    return Err(Reason::Turn);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    // Keep checking the interrupted IDs through the end of the snapshot.
+    fn check(&mut self, record: &Record, thread: &str) -> Result<(), Reason> {
+        let (turn, root) = match record {
+            Record::Reference(r) => (r.turn_id.as_ref(), r.root_turn_id.as_ref()),
+            Record::Lifecycle(_, e) => (e.turn_id.as_ref(), e.root_turn_id.as_ref()),
+            Record::Usage(_, r) => (Some(&r.turn_id), Some(&r.root_turn_id)),
+            Record::Compaction(..) => return Ok(()),
+        };
+        if turn.is_some_and(|id| self.interrupted.contains(id))
+            || root.is_some_and(|id| self.interrupted.contains(id))
+        {
+            return Err(Reason::Turn);
+        }
+        // Ordinary closed history still needs only paired boundaries. Require
+        // consistent items and usage on both sides of a missing terminal.
+        if let Some(open) = &mut self.open {
+            open.verified &= match record {
+                Record::Lifecycle(_, e) if e.kind == "item_completed" => {
+                    turn == Some(&open.id)
+                        && root.is_none_or(|id| id == &open.id)
+                        && e.thread_id.as_deref() == Some(thread)
+                }
+                Record::Usage(_, r) => {
+                    r.turn_id == open.id
+                        && r.root_turn_id == open.id
+                        && r.thread_id == thread
+                        && r.session_id == thread
+                }
+                _ => true,
+            };
+        }
+        Ok(())
+    }
+}
+
+fn has_gap(gaps: &[u64], from: u64, to: u64) -> bool {
+    gaps.get(gaps.partition_point(|&n| n <= from))
+        .is_some_and(|&n| n <= to)
 }
 
 /// Group launches by session. Resolution still checks the full header,
@@ -344,8 +444,14 @@ impl Activity {
                         "task_started" | "task_complete" | "turn_aborted" | "item_completed"
                     ) {
                         records.push(Record::Lifecycle(n, event));
+                    } else if event.turn_id.is_some() || event.root_turn_id.is_some() {
+                        records.push(Record::Reference(TurnRef {
+                            turn_id: event.turn_id,
+                            root_turn_id: event.root_turn_id,
+                        }));
                     }
                 }
+                "turn_context" => records.push(Record::Reference(decode(&row)?)),
                 "token_usage_record" => records.push(Record::Usage(n, decode(&row)?)),
                 "compacted" => records.push(Record::Compaction(n, decode(&row)?)),
                 _ => {}
@@ -358,33 +464,21 @@ impl Activity {
         let mut requests = Vec::new();
         let mut responses = HashSet::new();
         let mut active = false;
-        let mut other_open: Option<String> = None;
+        let mut prior = PriorTurns::default();
         let mut outside = HashSet::new();
         let mut compactions = Vec::new();
         for record in records {
+            prior.check(&record, &thread)?;
             match record {
+                Record::Reference(_) => {}
                 Record::Lifecycle(n, e) => {
                     let same = e.turn_id.as_ref() == Some(&turn);
                     if active && !same {
                         return Err(Reason::Turn);
                     }
                     if !same {
-                        // A neighboring turn must have closed before this one began.
                         if start.is_none() {
-                            match e.kind.as_str() {
-                                "task_started" if other_open.is_none() => {
-                                    other_open = Some(e.turn_id.ok_or(Reason::Turn)?);
-                                }
-                                "task_complete" | "turn_aborted"
-                                    if other_open.is_some() && other_open == e.turn_id =>
-                                {
-                                    other_open = None
-                                }
-                                "task_started" | "task_complete" | "turn_aborted" => {
-                                    return Err(Reason::Turn);
-                                }
-                                _ => (),
-                            }
+                            prior.observe(n, e, &thread, &gaps)?;
                         }
                         continue;
                     }
@@ -396,7 +490,7 @@ impl Activity {
                     match e.kind.as_str() {
                         "task_started"
                             if start.is_none()
-                                && other_open.is_none()
+                                && prior.open.is_none()
                                 && e.root_turn_id.as_ref() == Some(&turn) =>
                         {
                             start = Some(n);
@@ -468,7 +562,7 @@ impl Activity {
         if point < from || point > to || requests.is_empty() {
             return Err(Reason::Count);
         }
-        if gaps.iter().any(|n| *n > from && *n <= to) {
+        if has_gap(&gaps, from, to) {
             return Err(Reason::Position);
         }
         compactions.sort();

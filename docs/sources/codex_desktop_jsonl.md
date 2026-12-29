@@ -115,6 +115,25 @@ initial baseline blocks this write path. Unnumbered files and usage
 summaries also remain outside it. See [guarded tool joins](#guarded-tool-joins)
 for calls between requests.
 
+### Earlier disconnects
+
+Suppose root A has no terminal event and you want to select root C.
+ART needs an intervening root B in the same session. B must start with
+`task_started` and close with a matching `task_complete` or `turn_aborted`
+before C starts. The ordinals from B's start through its terminal must
+be contiguous. C cannot serve as B.
+
+For A's start and both boundaries of B, `turn_id` must identify the
+root itself (`root_turn_id`). A boundary can omit `thread_id`. When
+present, it must match the session header. Completed items and usage
+must agree with their respective roots and session. Once B starts,
+any event, turn context or usage row that refers to A by turn or root
+ID disqualifies the selection, even after C closes.
+
+These checks apply to both T3 readers. They leave A unresolved.
+Only C's own requests qualify and response IDs shared with any other
+turn still fail the selection.
+
 ## Reverted threads
 
 For 0.179.0, the [history position](https://github.com/openai/codex/blob/def35dcf1e9d26e96d542cbe87d9db15d088cb6b/codex-rs/protocol/src/protocol.rs#L3603-L3616)
