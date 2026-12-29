@@ -3010,8 +3010,11 @@ Each Run with an agreed inventory contributes its own missing and unexpected
 members, even if another Run has no usable inventory. A repeated claim
 for the same absent member counts once. Tree overlap counts affected parents.
 For `missing_compaction_response`, count distinct missing responses per Run.
-Two snapshots naming the same response contribute one gap. A later receipt
-removes only the matching gap.
+Repeated snapshots or direct Desktop markers naming the same response
+contribute one gap. Reimporting the original range can clear a matching
+gap even if the response lies outside the range. Its tokens belong only
+to a selection that includes the response. A historical Desktop reason
+without response identities counts once per affected Run until reimport.
 
 The older `request_coverage.gaps` describes the union of selected Runs.
 It can report `unexpected_members` only with a consistent inventory for

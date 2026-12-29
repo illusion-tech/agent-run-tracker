@@ -390,7 +390,12 @@ ranges include the marker have the gap `missing_compaction_response`. A marker w
 ID may describe retention without a model call and adds no such gap.
 
 The gap persists in the latest `desktop_usage` revision even if it carries
-no usage. Reports retain observed lower bounds and leave full tokens, cost
+no usage. Repeated markers for one missing response count once. If the
+selection names A, B and A again, it has two gaps. Finding A outside the
+range leaves one. Finding B there clears the last gap. Neither response
+adds a request or tokens to the selection.
+
+Reports retain observed lower bounds and leave full tokens, cost
 and request count unknown, even if the Run was declared complete. No request
 or zero amount is inferred. Later imports recheck every admitted range.
 When the response appears the gap can clear, and only the range containing
@@ -432,6 +437,10 @@ or producer. A refused import changes no Run.
   still hold, and every published lower bound must still be supported. This
   includes ranges whose usage comes only from individual responses, and imports
   that select only tools.
+- **Keep the original compaction markers.** Removing a reference to a
+  missing response from the admitted ranges cannot resolve it. ART refuses
+  that import with `ambiguous_usage_overlap`. Retry with the complete
+  source, including its original prefix.
 - **No usage counts twice.** Usage that another record already counts is refused
   with `ambiguous_usage_overlap`. Try again with more cumulative evidence and
   with bounds that contain the whole affected interval.
@@ -448,7 +457,7 @@ or producer. A refused import changes no Run.
 
 An import joins its range with the ranges of the same session that the Run
 already holds, and writes the result as a `desktop_usage` record. These records
-carry the adapter version `codex-desktop-0.3`.
+carry the adapter version `codex-desktop-0.4`.
 
 - `update = "delta"` appends the newly admitted ranges and counter measurements.
   Without `update`, a record is a full snapshot of the admitted ranges and
@@ -460,6 +469,14 @@ carry the adapter version `codex-desktop-0.3`.
 - Every revision states the net usage and the coverage of all admitted ranges.
   SQLite uses the highest revision, whatever the order of the events. A later
   revision can therefore clear a gap once new evidence explains the interval.
+- `missing_compaction_responses` holds all distinct missing responses
+  across the admitted ranges, in ascending order of their source-scoped
+  opaque anchors. Omit the field when none are missing. Even on a delta,
+  the set replaces the previous set. A change to this set alone advances
+  the revision. No raw response ID is published.
+- Earlier records may give only a reason. Rebuild counts that reason
+  once per affected Run. Reimport the original range from the source to
+  append the available evidence without editing the old record.
 - The same evidence and selection give the same revision again.
 
 Preview uses only the given range. An import can also use the ranges that the

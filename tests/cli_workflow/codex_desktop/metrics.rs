@@ -188,6 +188,17 @@ fn only_the_matching_gap_is_discharged_and_links_do_not_multiply_work() {
     fs::remove_file(t.root.join("private.jsonl")).unwrap();
     t.json(&["sync", "rebuild"]);
     assert_eq!(reports(&t, items), d);
+
+    // Settling the original attempt cannot change the identity of its end.
+    let mut db = TelemetryDb::open_in_memory().unwrap();
+    db.load_repo_dir(&t.root.join("data/data/v1/repos/demo"))
+        .unwrap();
+    let end = serde_json::from_value::<EventEnvelope>(end).unwrap();
+    assert_eq!(db.ingest_events(&[end]).unwrap(), 0);
+    assert_eq!(
+        serde_json::to_value(db.task_summary(DEMO).unwrap()).unwrap(),
+        d
+    );
 }
 
 #[test]
@@ -618,4 +629,333 @@ fn missing_work_item_limits_comparison_times_without_losing_zero() {
     }
     assert_eq!(partial["metric_coverage"]["reported_wait_ms"]["value"], 0);
     assert_eq!(partial["metric_coverage"]["tool_results"]["measured"], 1);
+}
+
+fn compaction_markers() -> String {
+    let mut lines = vec![META.to_owned(), KNOWN.to_owned()];
+    // A appears twice. The last marker is outside the admitted range.
+    for id in ["PRIVATE-A", "PRIVATE-B", "PRIVATE-A", "PRIVATE-outside"] {
+        lines.push(
+            json!({"ordinal":lines.len(), "type":"compacted",
+            "payload":{"compaction_response_id":id}})
+            .to_string(),
+        );
+    }
+    lines.join("\n")
+}
+
+#[test]
+fn direct_compaction_gaps_follow_distinct_responses_across_revisions() {
+    let t = Desktop::new();
+    let mut src = compaction_markers();
+    let id = end_id(&t.events()).to_owned();
+    replay(&t, &id, &src, "0", "4");
+    t.json(&["run", "end", "--status", "succeeded"]);
+    let mut previous = Vec::new();
+    for missing in (0..=2).rev() {
+        if missing < 2 {
+            let mut response: Value = serde_json::from_str(LATE).unwrap();
+            response["ordinal"] = json!(7 - missing);
+            response["payload"]["response_id"] = json!(if missing == 1 {
+                "PRIVATE-A"
+            } else {
+                "PRIVATE-B"
+            });
+            src.push_str(&format!("\n{response}"));
+            // The selected ordinals and the selected usage never change.
+            replay(&t, &id, &src, "0", "4");
+        }
+        t.json(&["sync", "rebuild"]);
+        let report = reports(&t, &[DEMO]);
+        let metrics = &report["metric_coverage"];
+        for field in ["requests", "total_tokens", "estimated_cost_usd"] {
+            assert_eq!(
+                metrics[field]["reasons"].get("missing_compaction_response"),
+                (missing > 0).then(|| json!(missing)).as_ref(),
+                "{field}"
+            );
+        }
+        assert_eq!(metrics["total_tokens"]["value"], 14);
+        assert_eq!(
+            metrics["total_tokens"]["state"],
+            if missing == 0 { "exact" } else { "lower_bound" }
+        );
+        assert_eq!(metrics["requests"]["value"], 1);
+        let rows = t.events();
+        let revisions: Vec<_> = rows
+            .iter()
+            .filter(|e| e["event_type"] == "desktop_usage")
+            .collect();
+        assert_eq!(revisions.len(), 3 - missing);
+        let current = revisions.last().unwrap();
+        let ids = current["missing_compaction_responses"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(ids.len(), missing);
+        if missing == 1 {
+            assert!(previous.contains(&ids[0]));
+        }
+        if missing == 0 {
+            assert!(current.get("missing_compaction_responses").is_none());
+        }
+        previous = ids;
+        assert!(!fs::read_to_string(&t.run).unwrap().contains("PRIVATE-"));
+
+        let mut reversed = as_events(&rows);
+        reversed.reverse();
+        let mut db = TelemetryDb::open_in_memory().unwrap();
+        assert_eq!(db.ingest_events(&reversed).unwrap(), reversed.len());
+        assert_eq!(
+            serde_json::to_value(db.task_summary(DEMO).unwrap()).unwrap(),
+            report
+        );
+    }
+}
+
+#[test]
+fn losing_a_marker_is_not_evidence_of_its_response() {
+    let t = Desktop::new();
+    let src = compaction_markers();
+    let id = end_id(&t.events()).to_owned();
+    replay(&t, &id, &src, "0", "4");
+    let saved = fs::read(&t.run).unwrap();
+    let cmd = options(
+        IMPORT,
+        &["--run", &id, "--from-ordinal", "0", "--to-ordinal", "4"],
+    );
+    // A longer file with an unrelated receipt cannot drop or replace B.
+    for replacement in ["", "PRIVATE-different"] {
+        t.write(&format!(
+            "{}\n{LATE}",
+            src.replace("PRIVATE-B", replacement)
+        ));
+        let result = t.command(&cmd);
+        assert!(!result.status.success());
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(error.contains("ambiguous_usage_overlap"), "{error}");
+        assert!(!error.contains("PRIVATE-"));
+        assert_eq!(fs::read(&t.run).unwrap(), saved);
+    }
+    // The same receipt alongside the original prefix changes nothing.
+    t.write(&format!("{src}\n{LATE}"));
+    assert_eq!(t.json(&cmd)["events_written"], 0);
+    assert_eq!(fs::read(&t.run).unwrap(), saved);
+    let receipt = LATE.replace("compact", "PRIVATE-B");
+    replay(&t, &id, &format!("{src}\n{receipt}"), "0", "4");
+    let after = t.rebuilt();
+    assert_eq!(
+        after["metric_coverage"]["requests"]["reasons"]["missing_compaction_response"],
+        1
+    );
+    assert_eq!(
+        after["metric_coverage"]["total_tokens"]["state"],
+        "lower_bound"
+    );
+}
+
+#[test]
+fn compaction_evidence_requires_an_ordered_set_of_opaque_ids_and_its_reason() {
+    let t = Desktop::new();
+    t.write(&compaction_markers());
+    t.json(&options(IMPORT, &["--to-ordinal", "4"]));
+    let events = t.events();
+    let key = "missing_compaction_responses";
+    for case in [
+        "raw",
+        "duplicate",
+        "reversed",
+        "omitted",
+        "reason",
+        "complete",
+    ] {
+        let mut bad = events.clone();
+        let row = bad
+            .iter_mut()
+            .find(|e| e["event_type"] == "desktop_usage")
+            .unwrap();
+        match case {
+            "raw" => row[key][0] = json!("PRIVATE-A"),
+            "duplicate" => row[key][0] = row[key][1].clone(),
+            "reversed" => row[key].as_array_mut().unwrap().reverse(),
+            "omitted" => {
+                row.as_object_mut().unwrap().remove(key);
+            }
+            "reason" => row["provenance"]["gap_reason"] = json!("missing_response_records"),
+            _ => row["provenance"]["completeness"] = json!("complete"),
+        }
+        if case == "raw" {
+            assert!(agent_run_tracker::redaction::check_raw_public_event_json(row).is_err());
+            assert!(serde_json::from_value::<EventEnvelope>(row.clone()).is_err());
+        } else {
+            let mut db = TelemetryDb::open_in_memory().unwrap();
+            let err = db.ingest_events(&as_events(&bad)).unwrap_err();
+            assert!(err.contains("invalid_desktop_usage"), "{case}: {err}");
+            assert_eq!(db.task_summary(DEMO).unwrap().total_runs, 0);
+        }
+        rewrite(&t, &bad);
+        let report = agent_run_tracker::validate::validate_data_repo(&t.root.join("data")).unwrap();
+        assert!(!report.errors.is_empty(), "{case}");
+        let mut db = TelemetryDb::open_in_memory().unwrap();
+        assert!(
+            db.load_repo_dir(&t.root.join("data/data/v1/repos/demo"))
+                .is_err(),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn a_legacy_compaction_gap_is_unenumerated_until_the_original_range_is_read() {
+    let t = Desktop::new();
+    let src = compaction_markers();
+    t.write(&src);
+    t.json(&options(IMPORT, &["--to-ordinal", "4"]));
+    t.json(&["run", "end", "--status", "succeeded"]);
+    let mut events = t.events();
+    let row = events
+        .iter_mut()
+        .find(|e| e["event_type"] == "desktop_usage")
+        .unwrap();
+    row.as_object_mut()
+        .unwrap()
+        .remove("missing_compaction_responses");
+    row["provenance"]["adapter_version"] = json!("codex-desktop-0.3");
+    rewrite(&t, &events);
+    let before = fs::read(&t.run).unwrap();
+    let legacy = t.rebuilt();
+    assert_eq!(
+        legacy["metric_coverage"]["requests"]["reasons"]["missing_compaction_response"],
+        1
+    );
+    assert!(legacy["total_tokens"].is_null());
+    assert_eq!(fs::read(&t.run).unwrap(), before);
+    // A newly selected, unrelated marker cannot stand in for the old range.
+    t.write(&src.replace("PRIVATE-A", "").replace("PRIVATE-B", ""));
+    let lost = t.command(&options(
+        IMPORT,
+        &[
+            "--run",
+            end_id(&events),
+            "--from-ordinal",
+            "5",
+            "--to-ordinal",
+            "5",
+        ],
+    ));
+    assert!(!lost.status.success());
+    assert!(String::from_utf8_lossy(&lost.stderr).contains("ambiguous_usage_overlap"));
+    assert_eq!(fs::read(&t.run).unwrap(), before);
+    replay(&t, end_id(&events), &src, "0", "4");
+    assert!(fs::read(&t.run).unwrap().starts_with(&before));
+    assert_eq!(
+        t.rebuilt()["metric_coverage"]["requests"]["reasons"]["missing_compaction_response"],
+        2
+    );
+}
+
+fn as_events(rows: &[Value]) -> Vec<EventEnvelope> {
+    rows.iter()
+        .map(|e| serde_json::from_value(e.clone()).unwrap())
+        .collect()
+}
+
+#[test]
+fn conflicting_scoped_ends_roll_back_in_either_order_and_after_reopen() {
+    use agent_run_tracker::outcomes::ToolProgress;
+    let t = Desktop::new();
+    let mut src = [META, KNOWN, CALL].join("\n");
+    t.write(&src);
+    t.json(IMPORT);
+    let mut one = t.events();
+    let second = CALL
+        .replace("PRIVATE-a", "PRIVATE-b")
+        .replace("\"ordinal\":2", "\"ordinal\":3");
+    src.push_str(&format!("\n{second}"));
+    t.write(&src);
+    t.json(IMPORT);
+    t.json(PARTIAL);
+    let both = t.events();
+    let mut end = both.last().unwrap().clone();
+    assert_eq!(end["tool_gaps"].as_array().unwrap().len(), 2);
+    let mut progress = ToolProgress::default();
+    for event in as_events(&one) {
+        progress.observe(&event);
+    }
+    end["tool_gaps"] = json!(progress.gaps());
+    assert_eq!(end["tool_gaps"].as_array().unwrap().len(), 1);
+    one.push(end);
+    let mut reason = one.clone();
+    reason.last_mut().unwrap()["provenance"]["gap_reason"] =
+        json!("unresolved_tool_results,missing_response_records");
+    let mut status = one.clone();
+    status.last_mut().unwrap()["status"] = json!("failed");
+    let mut legacy = one.clone();
+    legacy
+        .last_mut()
+        .unwrap()
+        .as_object_mut()
+        .unwrap()
+        .remove("tool_gaps");
+    let other = Desktop::new();
+    let unrelated = as_events(&other.events());
+    let mut db_number = 0;
+    for (case, first, second) in [
+        ("change reason", &one, &reason),
+        ("restore reason", &reason, &one),
+        ("add gap", &one, &both),
+        ("drop gap", &both, &one),
+        ("change status", &one, &status),
+        ("restore status", &status, &one),
+        ("drop scope", &one, &legacy),
+        ("add scope", &legacy, &one),
+    ] {
+        // Every alternative is valid in isolation, including at its file position.
+        rewrite(&t, first);
+        let expected = t.rebuilt();
+        let first = as_events(first);
+        let second = as_events(second);
+        assert_eq!(
+            first.last().unwrap().ingest_event_id,
+            second.last().unwrap().ingest_event_id
+        );
+        assert_ne!(first.last(), second.last(), "{case}");
+        for mode in ["one batch", "reopen", "rebuild"] {
+            db_number += 1;
+            let path = t.root.join(format!("conflict-{db_number}.db"));
+            let mut db = TelemetryDb::open(&path).unwrap();
+            let mut batch = Vec::new();
+            match mode {
+                "one batch" => batch.extend_from_slice(&first),
+                "reopen" => {
+                    assert_eq!(db.ingest_events(&first).unwrap(), first.len());
+                    drop(db);
+                    db = TelemetryDb::open(&path).unwrap();
+                }
+                _ => {
+                    let loaded = db
+                        .load_repo_dir(&t.root.join("data/data/v1/repos/demo"))
+                        .unwrap();
+                    assert_eq!(loaded, first.len(), "{case}");
+                }
+            }
+            let before = db.task_summary(DEMO).unwrap();
+            batch.extend_from_slice(&unrelated);
+            batch.extend_from_slice(&second);
+            assert_eq!(
+                db.ingest_events(&batch),
+                Err("conflicting_run_end".into()),
+                "{case}, {mode}"
+            );
+            assert_eq!(db.task_summary(DEMO).unwrap(), before);
+            let retry = db.ingest_events(&first).unwrap();
+            assert_eq!(retry, if mode == "one batch" { first.len() } else { 0 });
+            assert_eq!(db.ingest_events(&first).unwrap(), 0);
+            assert_eq!(
+                serde_json::to_value(db.task_summary(DEMO).unwrap()).unwrap(),
+                expected
+            );
+            assert_eq!(db.ingest_events(&unrelated).unwrap(), unrelated.len());
+        }
+    }
 }

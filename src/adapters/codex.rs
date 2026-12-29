@@ -26,6 +26,7 @@ use crate::schema::{
 
 pub const SOURCE_NAME: &str = CODEX_CLI;
 pub const ADAPTER_VERSION: &str = "codex-jsonl-0.3";
+pub(crate) const DESKTOP_USAGE_VERSION: &str = "codex-desktop-0.4";
 
 mod desktop;
 mod projection;
@@ -157,6 +158,15 @@ pub struct HostedTools {
     pub conflicts: usize,
 }
 
+/// Keep the marker even after a match. A later import must be able to
+/// distinguish a resolved reference from a lost one without raw IDs.
+#[derive(Debug)]
+struct CompactionMarker {
+    ordinal: u64,
+    response: PublicAnchor,
+    matched: bool,
+}
+
 /// Non-sensitive diagnostics shared by preview and import.
 #[derive(Debug, Default, Serialize)]
 pub struct Diagnostics {
@@ -191,9 +201,8 @@ pub struct Diagnostics {
     snapshot_audit: Option<totals::SnapshotAudit>,
     #[serde(skip)]
     desktop_totals: Option<totals::Totals>,
-    /// Only marker positions survive the private, whole-file response join.
     #[serde(skip)]
-    missing_compactions: Vec<u64>,
+    compaction_markers: Vec<CompactionMarker>,
     #[serde(skip)]
     desktop_tool_ordinals: BTreeSet<u64>,
     /// Results folded into selected direct calls, including those beyond the range.

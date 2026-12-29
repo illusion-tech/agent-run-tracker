@@ -1024,14 +1024,32 @@ fn desktop_usage_shape(event: &EventEnvelope, _: Option<&RecordKey>, out: &mut V
         source_last_ordinal,
         ranges,
         credits,
+        missing_compaction_responses,
+        provenance,
         ..
     } = &event.payload
     else {
         return;
     };
-    let broken = ranges
-        .iter()
-        .any(|range| range.first > range.last || range.last > *source_last_ordinal)
+    // The identities are a set, never additive deltas. Historical writers
+    // supplied only the reason and cannot be required to enumerate it.
+    let declared = crate::pending_state::names(
+        provenance.gap_reason.as_deref(),
+        "missing_compaction_response",
+    );
+    let enumerated = !missing_compaction_responses.is_empty();
+    let broken = (enumerated
+        && (!declared || provenance.completeness != crate::schema::Completeness::Partial))
+        || (declared
+            && !enumerated
+            && provenance.adapter_version == crate::adapters::codex::DESKTOP_USAGE_VERSION)
+        || missing_compaction_responses
+            .windows(2)
+            .any(|pair| pair[0] >= pair[1])
+        || missing_compaction_responses.len() as u64 > source_last_ordinal.saturating_add(1)
+        || ranges
+            .iter()
+            .any(|range| range.first > range.last || range.last > *source_last_ordinal)
         || ranges
             .windows(2)
             .any(|pair| pair[1].first <= pair[0].last.saturating_add(1))
@@ -1047,7 +1065,7 @@ fn desktop_usage_shape(event: &EventEnvelope, _: Option<&RecordKey>, out: &mut V
     if broken {
         out.push(Violation::new(
             "invalid_desktop_usage",
-            "Codex Desktop 用量修订的选区或计入项无效",
+            "Codex Desktop 用量修订的选区、计入项或缺失响应标识无效",
         ));
     }
 }

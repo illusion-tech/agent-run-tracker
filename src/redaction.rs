@@ -100,6 +100,7 @@ const DESKTOP_USAGE_KEYS: &[&str] = &[
     "update",
     "ranges",
     "credits",
+    "missing_compaction_responses",
     "usage",
     "provenance",
 ];
@@ -423,6 +424,17 @@ fn check_raw_event_json(raw: &Value, frozen: bool) -> Result<(), Vec<String>> {
         }
     }
 
+    if let Some(responses) = obj.get("missing_compaction_responses")
+        && !responses.as_array().is_some_and(|ids| {
+            !ids.is_empty()
+                && ids.iter().all(|id| {
+                    id.as_str()
+                        .is_some_and(|s| crate::identity::PublicAnchor::parse(s).is_ok())
+                })
+        })
+    {
+        violations.push("missing_compaction_responses 必须是非空的脱敏标识数组".into());
+    }
     if let Some(gaps) = obj.get("tool_gaps") {
         match gaps.as_array() {
             Some(items) => {

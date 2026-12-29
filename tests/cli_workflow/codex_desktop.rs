@@ -2228,7 +2228,7 @@ fn desktop_usage_delta_extends_a_legacy_snapshot_in_either_file_order() {
     let initial = fs::read_to_string(&test.run).unwrap();
     let legacy = initial
         .replace("\"update\":\"delta\",", "")
-        .replace("codex-desktop-0.3", "codex-desktop-0.2");
+        .replace("codex-desktop-0.4", "codex-desktop-0.2");
     assert_ne!(legacy, initial);
     fs::write(&test.run, &legacy).unwrap();
     test.json(&["validate"]);

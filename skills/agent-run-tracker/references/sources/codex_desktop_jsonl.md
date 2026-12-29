@@ -93,6 +93,10 @@ A compaction response counts once at its first record. When its ID matches
 the marker and the surrounding counter readings are flat, it cannot offset
 later growth. A marker alone supplies no usage. If a marker in the selected
 range names a response absent from the whole file, ART records
-`missing_compaction_response`. Keep the observed lower bound. Reimport when
-the log grows, and end the Run as partial if evidence is still missing.
+`missing_compaction_response`. Repeated markers for the same response
+count once. Each missing response keeps the total at a lower bound.
+Reimport the original range when the log grows. A response outside the
+range can clear its own gap without adding its usage. A historical
+reason counts once per affected Run until that reimport. End the Run as
+partial if evidence is still missing.
 Markers with no usable response ID do not establish a call.
