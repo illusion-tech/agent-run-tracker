@@ -924,6 +924,7 @@ impl TelemetryDb {
                     ended_at_ms INTEGER,
                     metadata_revision INTEGER NOT NULL DEFAULT 0
                 );
+                CREATE INDEX IF NOT EXISTS requests_by_run ON requests (run_id);
                 CREATE INDEX IF NOT EXISTS requests_by_call_digest
                     ON requests (call_digest);
                 CREATE TABLE IF NOT EXISTS tool_calls (

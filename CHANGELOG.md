@@ -23,7 +23,10 @@ are described on their GitHub Release pages.
   as output. The original records, roles and charges stay intact. Reports
   separate registration elapsed time, observed requests and attested work
   boundaries from tool activity and delivery. Retrospective administrative
-  time is excluded from work totals.
+  time is excluded from work totals. Timing includes individual Claude Code
+  transcript requests. Updating a Codex Desktop request with new metadata
+  preserves its single observation. Rebuild to refresh counts, spans and
+  timing diagnostics on existing Runs.
 
 - **Check each metric separately** (#186). Task, Run, breakdown,
   comparison and doctor reports distinguish exact values, proven lower
@@ -155,9 +158,9 @@ are described on their GitHub Release pages.
 
 - **Coordinate the upgrade before handoff or backfill** (#187). Upgrade
   writers, readers, validators and the data repository pin before using
-  v3 `run_registration` and `backfill_import` evidence. Older writers can ignore an interrupted
-  ticket. Finish a pending transfer with the same build. Rebuild the local
-  cache with `art sync rebuild` for layout 54. No historical records need
+  v3 `run_registration` and `backfill_import` evidence. Older writers can
+  ignore an interrupted ticket. Finish a pending transfer with the same
+  build. Run `art sync rebuild` for layout 54. No historical records need
   rewriting. Rust callers should check the [API changes](docs/compatibility.md#run-handoff-and-retrospective-registration).
 - **Upgrade before publishing new coverage evidence** (#186). Upgrade
   readers, validators and the data repository's CI pin before publishing

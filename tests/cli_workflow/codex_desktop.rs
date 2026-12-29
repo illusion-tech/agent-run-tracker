@@ -615,6 +615,10 @@ fn snapshot_only_slices_use_high_water_marks_and_distinguish_a_missing_baseline(
         assert_eq!(test.json(&import)["events_written"], 0);
         let report = test.json(TASK);
         assert_eq!(report["single_model_requests"], 0);
+        let timing = &report["runs"][0]["timing"];
+        assert_eq!(timing["observed_requests"], 0);
+        assert_eq!(timing["timed_requests"], 0);
+        assert!(timing["observation_span_ms"].is_null());
         assert_eq!(report["request_count_known"], false);
         assert_eq!(report["observed_input_tokens"], 45);
         assert_eq!(report["observed_output_tokens"], 20);
@@ -2807,18 +2811,24 @@ fn desktop_metadata_revision_is_written_once_across_producers() {
     let first = concat!(
         r#"{"ordinal":0,"type":"session_meta","payload":{"id":"S"}}"#,
         "\n",
-        r#"{"ordinal":1,"type":"token_usage_record","payload":{"response_id":"R","usage":{"input_tokens":12,"output_tokens":3}}}"#,
+        r#"{"ordinal":1,"timestamp_ms":1600000000000,"type":"token_usage_record","payload":{"response_id":"R","usage":{"input_tokens":12,"output_tokens":3}}}"#,
     );
     test.write(first);
     assert_eq!(
         test.json(&options(IMPORT, &["--producer-id", "machine-a"]))["events_written"],
         2
     );
+    let initial = test.json(TASK)["runs"][0]["timing"].clone();
+    assert_eq!(initial["observed_requests"], 1);
+    assert_eq!(initial["timed_requests"], 1);
+    assert!(initial["observation_span_ms"].is_null());
+    assert!(initial["diagnostics"].is_null());
     test.write(&format!(
         "{first}\n{}",
-        r#"{"ordinal":2,"type":"token_usage_record","payload":{"response_id":"R","model":"demo","usage":{"input_tokens":12,"output_tokens":3}}}"#
+        r#"{"ordinal":2,"timestamp_ms":1600000000000,"type":"token_usage_record","payload":{"response_id":"R","model":"demo","usage":{"input_tokens":12,"output_tokens":3}}}"#
     ));
     let revised = test.json(&options(IMPORT, &["--producer-id", "machine-b"]));
+    assert_eq!(test.json(TASK)["runs"][0]["timing"], initial);
     let requests = || {
         test.events()
             .into_iter()
@@ -2835,6 +2845,11 @@ fn desktop_metadata_revision_is_written_once_across_producers() {
     let report = test.json(TASK);
     assert_eq!(report["single_model_requests"], 1);
     assert_eq!(report["input_tokens"], 12);
+    let timing = &report["runs"][0]["timing"];
+    assert_eq!(timing["observed_requests"], 1);
+    assert_eq!(timing["timed_requests"], 1);
+    assert!(timing["observation_span_ms"].is_null());
+    assert!(timing["diagnostics"].is_null());
 }
 
 /// Desktop names one model `gpt-…` in some records and `openai/gpt-…` in

@@ -2776,3 +2776,36 @@ fn finalize_writes_all_ranges_or_none() {
     // A, B and D, and the unanswered E as an incomplete attempt.
     assert_eq!(Cli::requests_in(&run_file), 4);
 }
+
+#[test]
+fn transcript_run_self_requests_share_the_usage_and_timing_population() {
+    let at = 1607421600000_i64;
+    let cli = Cli::new();
+    cli.start();
+    let file = cli.write(&[
+        api("A-req", "2020-12-08T10:00:00.000Z"),
+        reply("A", "A-req", "2020-12-08T10:00:01.000Z"),
+        api("B-req", "2020-12-08T10:00:03.000Z"),
+        reply("B", "B-req", "2020-12-08T10:00:04.000Z"),
+    ]);
+    let args = ["ingest", "claude-code", "--file", &file, "--finalize"];
+    cli.json(&args);
+    assert_eq!(cli.json(&args)["events_written"], 0);
+    cli.json(&["run", "end", "--status", "succeeded"]);
+    let report = || cli.json(&["report", "task", "gh:illusion-tech/demo#1"]);
+    let row = report();
+    let timing = &row["runs"][0]["timing"];
+    assert_eq!(row["single_model_requests"], 2);
+    assert_eq!(timing["observed_requests"], 2);
+    assert_eq!(timing["timed_requests"], 2);
+    assert_eq!(timing["first_observed_at_ms"], at);
+    assert_eq!(timing["last_observed_at_ms"], at + 4000);
+    assert_eq!(timing["observation_span_ms"], 4000);
+    assert_eq!(
+        timing["diagnostics"],
+        json!(["all_observed_requests_before_registration"])
+    );
+    cli.json(&["validate"]);
+    cli.json(&["sync", "rebuild"]);
+    assert_eq!(report(), row);
+}

@@ -61,6 +61,68 @@ pub enum RecordKind {
     Turn,
 }
 
+/// Classify the canonical row for both usage attribution and timing.
+/// A transcript attempt can name an individual request without a message.
+fn record_kind(
+    request_id: &str,
+    source: &str,
+    scope: &str,
+    metric_mode: &str,
+    metered: bool,
+    has_message: bool,
+) -> (RecordKind, bool) {
+    let key = request_id
+        .split_once(':')
+        .and_then(|(_, id)| crate::identity::RecordKey::decode(id).ok());
+    let names_request = key.as_ref().is_some_and(|key| key.names_request());
+    let kind = if (metered && source == crate::identity::CODEX_CLI)
+        || key.is_some_and(|key| key.names_turn())
+    {
+        RecordKind::Turn
+    } else if (source == DESKTOP_SOURCE && scope == "run_self")
+        || (scope == "run_tree" && !has_message && !names_request)
+    {
+        RecordKind::Summary
+    } else if metric_mode == "cumulative_snapshot" {
+        RecordKind::Snapshot
+    } else {
+        RecordKind::Request
+    };
+    (kind, names_request)
+}
+
+impl TelemetryDb {
+    /// Read the same entities used by totals, after metadata revisions and
+    /// source anchor evidence have merged. Avoid pricing or resolving agents.
+    pub(super) fn request_sample(&self, id: &str) -> rusqlite::Result<crate::registration::Sample> {
+        let mut sample = crate::registration::Sample::default();
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT request_id, source, scope, source_anchor,
+                    started_at_ms, ended_at_ms, recorded_at_ms,
+                    meter.entity IS NOT NULL, native_message_id IS NOT NULL
+             FROM projected_requests
+             LEFT JOIN codex_meter_rows meter ON meter.entity = request_id
+             WHERE run_id = ?1 AND metric_mode = 'delta' AND scope IN ('request', 'run_self')",
+        )?;
+        let mut rows = stmt.query([id])?;
+        while let Some(row) = rows.next()? {
+            let source: String = row.get(1)?;
+            if record_kind(
+                &row.get::<_, String>(0)?,
+                &source,
+                &row.get::<_, String>(2)?,
+                "delta",
+                row.get(7)?,
+                row.get(8)?,
+            ) == (RecordKind::Request, true)
+            {
+                sample.observe(source, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?);
+            }
+        }
+        Ok(sample)
+    }
+}
+
 // An adjustment only replaces the two output fields. Preserve every
 // unrelated category exactly as the cache and the v1 binding saw it.
 struct ResumedOutput {
@@ -700,23 +762,14 @@ impl TelemetryDb {
                 let share_after: Option<String> = row.get(25)?;
                 let desktop = source == DESKTOP_SOURCE && scope == "run_self";
                 let tree = scope == "run_tree";
-                // A request need not name a message. Preserve transcript attempts
-                // and OTel subagent requests that have their own record identity.
-                let key = request_id
-                    .split_once(':')
-                    .and_then(|(_, id)| crate::identity::RecordKey::decode(id).ok());
-                let names_request = key.as_ref().is_some_and(|key| key.names_request());
-                let kind = if (metered && source == crate::identity::CODEX_CLI)
-                    || key.is_some_and(|key| key.names_turn())
-                {
-                    RecordKind::Turn
-                } else if desktop || (tree && native_message_id.is_none() && !names_request) {
-                    RecordKind::Summary
-                } else if metric_mode == "cumulative_snapshot" {
-                    RecordKind::Snapshot
-                } else {
-                    RecordKind::Request
-                };
+                let (kind, names_request) = record_kind(
+                    &request_id,
+                    &source,
+                    &scope,
+                    &metric_mode,
+                    metered,
+                    native_message_id.is_some(),
+                );
                 let model = (!desktop).then(|| model::canonical(&source, &raw_model_id));
                 let effort = match model.as_ref().and_then(|m| m.effort) {
                     Some(requested) => requested.to_owned(),

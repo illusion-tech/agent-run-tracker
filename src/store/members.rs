@@ -81,6 +81,7 @@ impl TelemetryDb {
     }
 
     pub(super) fn save_scope(&self, id: &str, run: &Run) -> Result<(), String> {
+        let sample = self.request_sample(id).map_err(sql)?;
         let encoded = serde_json::to_string(run).map_err(|e| e.to_string())?;
         self.conn
             .execute(
@@ -91,8 +92,11 @@ impl TelemetryDb {
                     // revise member attribution or the selected cost basis.
                     run.changed() || run.header.registration.is_some(),
                     encoded,
-                    serde_json::to_string(&crate::registration::Timing::from_header(&run.header))
-                        .map_err(|e| e.to_string())?
+                    serde_json::to_string(&crate::registration::Timing::from_header(
+                        &run.header,
+                        &sample
+                    ))
+                    .map_err(|e| e.to_string())?
                 ],
             )
             .map_err(sql)?;

@@ -380,7 +380,7 @@ pub fn lookup(
 
 /// Direct, request-level source timestamps only. A mixed clock or absent
 /// source identity cannot establish a duration. No receipt is itself a request.
-#[derive(Default, Clone, Debug, Serialize, Deserialize)]
+#[derive(Default)]
 pub(crate) struct Sample {
     requests: usize,
     timed: usize,
@@ -391,39 +391,27 @@ pub(crate) struct Sample {
 }
 
 impl Sample {
-    pub(crate) fn observe(&mut self, e: &EventEnvelope) {
-        use crate::{
-            identity::RecordKey,
-            schema::{MetricMode, MetricScope},
-        };
-        let EventPayload::RequestCompleted {
-            started_at_ms,
-            ended_at_ms,
-            provenance,
-            ..
-        } = &e.payload
-        else {
-            return;
-        };
-        if provenance.scope != MetricScope::Request
-            || provenance.metric_mode != MetricMode::Delta
-            || !RecordKey::decode(&e.ingest_event_id).is_ok_and(|k| k.names_request())
-        {
-            return;
-        }
+    pub(crate) fn observe(
+        &mut self,
+        source: String,
+        anchor: Option<String>,
+        started_at_ms: Option<i64>,
+        ended_at_ms: Option<i64>,
+        recorded_at_ms: Option<i64>,
+    ) {
         self.requests += 1;
-        let Some(anchor) = &provenance.source_anchor else {
+        let Some(anchor) = anchor else {
             self.incompatible = true;
             return;
         };
-        let source = (provenance.source.clone(), anchor.clone());
+        let source = (source, anchor);
         if self.source.get_or_insert_with(|| source.clone()) != &source {
             self.incompatible = true
         }
         // Some providers supply just an observation instant. Never fill
         // missing provider time with ART's registration or import time.
-        let first = started_at_ms.or(*ended_at_ms).or(e.recorded_at_ms);
-        let last = ended_at_ms.or(e.recorded_at_ms).or(*started_at_ms);
+        let first = started_at_ms.or(ended_at_ms).or(recorded_at_ms);
+        let last = ended_at_ms.or(recorded_at_ms).or(started_at_ms);
         if let (Some(a), Some(b)) = (first, last) {
             if b < a {
                 self.incompatible = true;
@@ -460,7 +448,7 @@ pub struct Timing {
 }
 
 impl Timing {
-    pub(crate) fn from_header(h: &crate::attribution::Header) -> Self {
+    pub(crate) fn from_header(h: &crate::attribution::Header, s: &Sample) -> Self {
         let registration = h.registration.clone();
         let (work_started_at_ms, work_ended_at_ms) =
             match registration.as_deref().map(|r| &r.origin) {
@@ -471,7 +459,6 @@ impl Timing {
                 }) => (*work_started_at_ms, *work_ended_at_ms),
                 _ => (None, None),
             };
-        let s = &h.sample;
         let mut diagnostics = vec![];
         let backfill_coverage = h
             .imports
@@ -545,18 +532,18 @@ mod tests {
     fn incomparable_or_incomplete_samples_do_not_diagnose_a_late_start() {
         let mut header = crate::attribution::Header::default();
         header.registered = Some(100);
-        header.sample = Sample {
+        let mut sample = Sample {
             requests: 3,
             timed: 2,
             first: Some(5),
             last: Some(7),
             ..Sample::default()
         };
-        let partial = Timing::from_header(&header);
+        let partial = Timing::from_header(&header, &sample);
         assert_eq!(partial.observation_span_ms, Some(2));
         assert!(partial.diagnostics.is_empty());
-        header.sample.incompatible = true;
-        let mixed = Timing::from_header(&header);
+        sample.incompatible = true;
+        let mixed = Timing::from_header(&header, &sample);
         assert!(mixed.observation_span_ms.is_none());
         assert_eq!(mixed.diagnostics, ["incomparable_source_times"]);
         assert!(mixed.work_elapsed_ms.is_none());

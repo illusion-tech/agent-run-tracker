@@ -309,8 +309,6 @@ pub(crate) struct Header {
     #[serde(default)]
     pub(crate) closed_at_ms: Option<i64>,
     #[serde(default)]
-    pub(crate) sample: crate::registration::Sample,
-    #[serde(default)]
     pub(crate) ended: bool,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub(crate) linked_commits: BTreeSet<String>,
@@ -622,7 +620,6 @@ impl Run {
 
     pub fn observe(&mut self, e: &EventEnvelope) -> Result<()> {
         self.header.imports.observe(e)?;
-        self.header.sample.observe(e);
         let mut request = None;
         let mut attempt = None;
         let tool = match &e.payload {
