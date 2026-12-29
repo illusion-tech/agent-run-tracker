@@ -46,7 +46,10 @@ LANGS = {
     "en": {
         "readme": "README.md",
         # Lines left out of the picture. The README has the complete text.
-        "omit": r"^(Requests|Cost basis|Pricelist|Pricing gaps) |active union$",
+        "omit": (
+            r"^(Metrics|Member work|Member gaps|Requests|Request results|"
+            r"Cost basis|Pricelist|Pricing gaps) |active union$"
+        ),
         "rules": [
             (r"(?<=^ART  /  )TASK", "b"),
             (r"^(RUNS|ACTIVITY)(?= ─)", "b"),
@@ -96,7 +99,7 @@ LANGS = {
     },
     "zh-CN": {
         "readme": "README.zh-CN.md",
-        "omit": r"^(请求|费用口径|价格表|定价缺口) |^ +活动区间并集",
+        "omit": r"^(指标完整度|按成员归属|归属缺口|请求|请求结果|费用口径|价格表|定价缺口) |^ +活动区间并集",
         "rules": [
             (r"(?<=^ART  /  )工作项", "b"),
             (r"^(运行|活动)(?= ─)", "b"),

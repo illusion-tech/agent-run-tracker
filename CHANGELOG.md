@@ -5,375 +5,110 @@ the notes of that version's GitHub Release; the release workflow adds the
 installation steps and the commit it published from. Releases before 0.3.3
 are described on their GitHub Release pages.
 
-## Unreleased
+## 0.12.0
 
 ### Highlights
 
-- **Hand off unfinished work or register missed work** (#187).
-  Preview and confirm `run handoff` after the previous executor releases
-  control. Resume an interrupted transfer without creating another Run.
-  `run backfill` registers a verified historical interval under a fresh ID
-  without moving the active pointer or changing Git history. Both commands
-  require explicit evidence. Import usage separately. Start receipts now
-  include registration time and month. Ordinary backfill imports use only
-  the original verified JSONL lines. The adapter must identify exactly
-  the registered session. This prevents double counting a copy in another
-  Antigravity conversation directory or a different Copilot conversation
-  selected from a shared export. Reports flag historical measurements
-  without a matching import receipt.
-- **Read historical times separately** (#187). Existing reports can now
-  flag a sample entirely before registration or a base commit also linked
-  as output. The original records, roles and charges stay intact. Reports
-  separate registration elapsed time, observed requests and attested work
-  boundaries from tool activity and delivery. Retrospective administrative
-  time is excluded from work totals. Timing includes individual Claude Code
-  transcript requests. Updating a Codex Desktop request with new metadata
-  preserves its single observation. Native Codex process meter requests
-  now count on first import and rebuild, even without source timestamps.
-  No duration is inferred. Rebuild to refresh counts, spans and timing
-  diagnostics on existing Runs.
-
-- **Check each metric separately** (#186). Task, Run, breakdown,
-  comparison and doctor reports distinguish exact values, proven lower
-  bounds, unknowns and inapplicable measurements in `metric_coverage`.
-  Check the affected counts before comparing costs, tool times or model
-  outcomes. A failed request stays in the investment totals. The comparison
-  now shows which requests could be attributed and verified. After a
-  member correction, use `member_work.analysis.model_quality` for the
-  current sample. `included.model_quality` keeps the whole-Run view.
-- **Historical reports can look different** (#186). Repeated reason codes
-  appear once per Run. Comparison totals now use the same joint evidence
-  as task reports when several Runs tie on a cumulative counter. A single
-  Run still gets only its provable share. Missing tool durations no longer
-  look like measured zero in task text. Previously recorded guarded
-  attempts can expose a pending, unknown or disputed result and make
-  a Run partial. A finalized Antigravity call marked `missing_tool_result`
-  no longer counts as a verified cancellation. On Codex Desktop, a text
-  result clears that missing-result reason even when the status remains
-  unknown. Existing `missing_response_records` and unscoped tool
-  declarations stay open.
-  No historical file or v1 link digest is rewritten. A new partial end can
-  name specific attempts. Matching results can then clear only that current
-  gap while preserving the original declaration. Use `pending_tool_result`
-  for confirmed transcript ranges that have only pending tools.
-- **Read historical totals as bounds where evidence is incomplete** (#186).
-  Open Runs respect tool and usage gaps declared at the start. An independent
-  Run with no usage reading can leave task and breakdown token and cost
-  totals null. Comparisons can retain an exact assigned subtotal while
-  reporting tokens and cost per acceptance as lower bounds. A parent tree
-  summary can still cover an empty child. Missing Run API readings and
-  incomplete comparison selections also limit duration totals. Affected
-  counts distinguish missing requests, distinct missing compaction
-  responses and affected parent Runs. Repeated snapshots of one missing
-  response count once per Run.
-- **Count missing Codex Desktop responses separately** (#186). Direct
-  imports group repeated compaction markers by response. Two missing
-  responses now show two gaps. Keep the original markers when you
-  reimport. A lost marker cannot clear a gap. A matching response can
-  clear its gap even when it lies outside the range. Its tokens stay
-  outside the selection. If older sources on the same Run give only a
-  reason, they add one gap together until reimport. Two identified gaps
-  plus any such sources now show a lower bound of three.
-- **Keep open Codex Desktop calls** (#185). Direct imports now save each
-  tool attempt as soon as it starts. Preview, import and task reports
-  distinguish pending calls, outputs of unknown status and confirmed
-  outcomes. An unresolved call prevents complete closure. To close with
-  that gap, use `--completeness partial --gap-reason unresolved_tool_results`.
-  Reimport the initiating range into the same Run to add late results
-  without counting the call or its time twice.
-- **Hosted engines and request coverage** (#188). Look up T3 Code Desktop
-  separately from Codex, Claude Code and Antigravity. Declare the engine at
-  Run start, and preview an authorized native file against that combination.
-  Import bounded native requests with independent launch and
-  delegation evidence. Compare the work by runtime or executing agent.
-  Reports distinguish observed requests from an independently established
-  total. Leave unresolved overlap and unsupported history in preview.
-- **Follow one task across engine switches** (#188). Preview and import
-  a T3 interval with `art ingest t3`. Each change of root engine,
-  provider instance or native session uses a separate ART Run linked
-  to the same task. Overlapping imports count a launch once.
-  Review per-turn observed usage in `report runs --json`. A skipped
-  launch can change an apparent total to a lower bound. Matched Claude
-  messages and Antigravity steps keep partial coverage visible.
-  With an authorized ACP server log and full transcript, ART can now
-  match Antigravity responses even when native tool IDs are missing.
-  A completed Claude Code tail with a stop reason can now count. The
-  preview shows pending messages and accepts server web search IDs.
-- **Collect one Codex turn in T3** (#188). On Codex 0.180.0, match a
-  completed T3 activity item to the authorized native file. Pass the
-  minimal T3 record on stdin or in a private file. Preview observed
-  token counts without listing every response. Collect a running turn
-  through that item and repeat after completion to pick up the tail.
-  Missing compaction usage keeps the observed amounts visible as lower
-  bounds. Failed, cancelled and interrupted turns retain verified
-  requests and an open tail. Check tools, sampling, compaction gaps
-  and conflicting Desktop claims before writing. Compatible numbered
-  records from newer stable 0.x versions can supply usage. Sampling
-  and revert support cover 0.179.0 and 0.180.0. There is no background
-  collection.
-- **Codex tools in T3 selections** (#188). Include calls that start in a
-  verified request range. Later results can resolve the original attempt
-  even outside that range or after a partial end. Missing output stays
-  pending on a live log. The guarded 0.180.0 reader recognizes Code Mode
-  script results and reports waits that returned while a script was
-  still running as `nonterminal_poll`. Check `binding.native_tools`
-  before writing. Other outputs without a supported result stay unknown.
-  Tool results add no requests or tokens.
-- **Independent evidence for T3 requests** (#188). Preview an upstream
-  Run inventory or a minimal OpenAI response receipt with `ingest evidence`.
-  Reconcile missing usage on an existing request. Reports distinguish
-  configuration, sampling choice and the model reported by the provider.
-  A conflicting receipt keeps its own record and withholds the disputed
-  exact value.
-- **Evidence diagnostics** (#188). A rejected launch, supplement or
-  process measurement now identifies the failed check. For example,
-  `evidence_thread_mismatch` and `evidence_response_mismatch` distinguish a
-  different thread from a different response. Read `code` in JSON or
-  follow the English or Chinese CLI hint. Private values stay local.
-- **Codex process metering** (#188). For a verified Codex 0.179.0 CLI
-  launch, reconcile stdout and native response details under one
-  primary source. Count later turns as increments and subtract a
-  verified resume prefix once. A recovered remote compaction increases
-  measured work while preserving the CLI endpoint for the next Run.
-- **Request and tool outcomes** (#188). Record late results for verified
-  calls, including guarded Antigravity planner groups. Task reports show
-  confirmed outcomes, unresolved samples and the overlap between request
-  retries and Run redos. Tool retries count separately.
-- **Member attribution and corrections** (#188). Review the work attributed
-  to each item separately from whole linked Runs. Count shared members
-  once across a selection. Resolve delegated work or correct fixed members
-  after a Run ends without changing native records or old links.
-- **Reverts and late evidence** (#188). Keep separate Codex responses
-  across a verified revert. Reconcile later Antigravity usage and upstream
-  inventory revisions without rewriting history. Closing a Run with
-  unresolved observed tool attempts now requires a partial declaration
-  naming `unresolved_tool_results`. Upgrade readers before sharing data.
-- **AI work and results** (#188). Trace handoffs, deliveries, adoption and
-  independent reviews to specific members. Compare repair work and retries
-  by agent. Check how often a request matches a complete planned strategy.
-  Separate provider estimates from hypothetical costs. A verified Gemini
-  response can identify the model for a single Antigravity planner step.
-  An independent review keeps its standing if the reviewer later repairs
-  the work. A verdict at or after the first repair counts as a self-check.
-  Record the decision time in `occurred_at_ms`, even when adding evidence
-  later. If missing repair times prevent ordering, the verdict establishes
-  neither independence nor a self-check.
+- **Follow one task across T3 Code Desktop sessions** (#188). Use
+  [`art ingest t3`](https://github.com/illusion-tech/agent-run-tracker/blob/v0.12.0/docs/cli-design.md#collect-a-t3-task-across-engines)
+  to preview a task timeline against authorized Codex, Claude Code and
+  Antigravity logs. Keep one Run per continuous stretch of the same engine,
+  provider instance and native session. Switching back starts another Run
+  on the same task. A model change alone can stay in the same Run.
+  Your agent can collect in batches without a background service. Check
+  the preview before writing. Each Run commits separately, so you can
+  replay an interrupted import without counting the same launch twice.
+- **Collect work while a turn is still running** (#188). On Codex 0.180.0,
+  a matching T3 activity item lets you collect through a completed item
+  and pick up the rest later. Interrupted turns keep their observed usage.
+  ART can recognize a terminal Claude Code message at the end of a log
+  and match Antigravity responses using a full transcript and ACP server
+  log. Rejected evidence now identifies the failed check.
+- **Check what a request actually used** (#188). Preview an independent
+  request inventory or an OpenAI response receipt with `art ingest evidence`.
+  You can fill gaps without adding a second request. Reports distinguish
+  configured, sampled and provider-reported models, including a verified
+  Gemini response for an Antigravity step. For Codex CLI 0.179.0,
+  [verified process metering](https://github.com/illusion-tech/agent-run-tracker/blob/v0.12.0/docs/cli-design.md#verified-codex-process-metering)
+  reconciles the process counter with native requests and remote compactions.
+- **See which tool calls still need a result** (#185, #188). Codex Desktop
+  records attempts when they start. A call awaiting output is pending. Text
+  alone leaves the outcome unknown. A Code Mode poll can return while a script
+  is still running. Reimport the initiating range into its original Run to
+  attach a late result, even after closure, without counting the attempt twice.
+- **Read coverage for each metric** (#186). A Run can have an exact token
+  count even when a tool outcome is unknown. Task, Run, breakdown,
+  comparison and doctor reports distinguish exact values, lower bounds,
+  unknowns and inapplicable metrics. Failed requests still count towards
+  effort. Success rates use confirmed outcomes. Reports distinguish request
+  retries, tool retries and work redone in a new Run.
+- **Trace work from execution to independent review** (#188). Compare
+  effort with `report breakdown --by runtime` or `--by agent`. Use
+  `report task TASK_ID --members` to check assignments, then preview
+  corrections with `art ingest evidence`. You can also
+  [follow deliveries, adoption and review](https://github.com/illusion-tech/agent-run-tracker/blob/v0.12.0/docs/cli-design.md#work-results-and-handoffs).
+  Shared work counts once across a selection. Compare provider-based
+  estimates separately from hypothetical costs.
+- **Hand off a worktree or register missed work** (#187). Once the previous
+  executor releases control, preview and confirm `art run handoff`. You can
+  resume an interrupted transfer while the old log finishes writing.
+  `art run backfill` registers a verified historical interval without moving
+  the active Run or rewriting Git history. Import usage separately from
+  the registered session and range. Reports separate registration time,
+  observed requests, tool activity, work and delivery.
 
 ### Upgrading
 
-- **Coordinate the upgrade before handoff or backfill** (#187). Upgrade
-  writers, readers, validators and the data repository pin before using
-  v3 `run_registration` and `backfill_import` evidence. Older writers can
-  ignore an interrupted ticket. Finish a pending transfer with the same
-  build. Run `art sync rebuild` for layout 55. Rebuilding updates timing and
-  leaves historical measurements intact. It cannot detect a wrong directory
-  or session selection in earlier imports from the stored receipts alone.
-  Rust callers should check the [API changes](docs/compatibility.md#run-handoff-and-retrospective-registration).
-- **Upgrade before publishing new coverage evidence** (#186). Upgrade
-  readers, validators and the data repository's CI pin before publishing
-  a v3 `run_ended` with `tool_gaps` or a `desktop_usage` revision with
-  `missing_compaction_responses`. Run `art sync rebuild` for layout 55.
-  When calling `TelemetryDb::ingest_events`, include the original call
-  and its source bindings in the same batch or an earlier committed batch.
-  An orphan result, a conflicting root runtime or a Codex CLI meter
-  used as evidence for a T3 tool rejects the batch. File replay checks
-  scoped declarations at their position in the file. Replaying a scoped
-  end with a different declaration now rejects the entire batch with
-  `conflicting_run_end`. Reusing a Desktop usage revision ID with
-  different evidence also rejects the batch with `conflicting_desktop_usage`,
-  including on rebuild. An exact replay still writes zero events. Changing
-  only the importing producer on a Desktop revision is safe.
-  Update Rust literals for `RunEnded`, `DesktopUsage`, transcript `Pending`
-  and reports.
-  See [compatibility](docs/compatibility.md#metric-coverage-and-end-declarations)
-  for the new fields.
-- **Direct Codex Desktop tools** (#185). Upgrade readers, validators and
-  the data repository pin before publishing `pending` or `:tool:` revisions.
-  After a rebuild, task outcome counts include older recorded Desktop
-  calls. Older text-only outputs retain their recorded time and unknown
-  status. New imports exclude that unverified time, so measured tool time
-  can be lower. Calls omitted by earlier writers need the original log.
-  A published call without a native identity digest cannot safely accept
-  a changed result. The `codex exec --json` format is unchanged.
-  When calling `TelemetryDb::ingest_events`, provide the original call
-  before or alongside each update. An orphan or conflicting result
-  rejects the entire batch. The API also rejects a tool position already
-  counted through the other import path (direct Desktop or T3).
-  This includes a direct tool at the same thread and ordinal as a
-  verified rollback entry. Independent verified logs can still reuse
-  ordinals. A T3 call stays with its original Run if its position changes.
-  For functions, custom tools and identified web searches, T3 locators
-  and direct imports share an opaque call digest. This prevents double
-  counting across the two paths even when a copy moves the call.
-  Direct imports still track unsupported tool types by position alone.
-  A moved copy of one of those tools can still count twice.
-  Older locators only prove position. To add the digest,
-  preview and reimport the original T3 range into its original Run.
-  Rebuilding alone cannot recover the missing identity.
-  Within a provider instance, session and thread, each digest belongs
-  to one native attempt. Validation and rebuild now reject conflicting
-  locators, including later additions to older records. Rust callers
-  must supply the native attempt in or before the first batch that
-  includes its digest.
-  A late direct result can now complete its original call when another
-  Run owns a separate, verified request in the same rollback log.
-  A fork, missing baseline or further rollback anywhere in the log
-  invalidates that binding. An unchanged search without an ID in the
-  original selection no longer blocks a result for an identified call.
-  A bound response can no longer borrow a parent thread from an earlier
-  response. Direct import now rejects results that reuse a recorded tool
-  position, including a search that gains another call's ID. This keeps
-  both attempts as originally recorded until the conflict is resolved.
-  For tools without a native ID, including some web searches, a changed
-  record or owner now fails validation and rebuild. Check conflicting
-  source snapshots before retrying. Existing Run files stay unchanged.
-  Response metadata revisions reserve the original position at write
-  time. A running web search with a terminal flag now fails preview and
-  import even without an ID. Previously published outcomes stay as recorded.
-- Upgrade readers, validation and the data repository pin before publishing
-  T3 Runs or the new v3 `execution_evidence` records. Rebuild the local
-  projection with `art sync rebuild`. Existing Run files and links stay as
-  written. Older Runs have no declared root runtime. Historical default
-  statuses do not count as confirmation in the new outcome report.
-  Refresh the projection to layout 55. For member changes and work results,
-  review the files and dependencies with `publish --dry-run` and confirm
-  with `--expect-scope`. Keep the original cohort and acceptance snapshot.
-  Compare the new member totals separately from historical Run labels.
-  The claim catalog refreshes to version 21. Validation and rebuild
-  reject attempts assigned to another Run's logical tool call. Before
-  sharing Codex tool positions, verify that all readers support the new
-  `codex_tool_position` observation and its optional `desktop_call` field.
-  The writer advertises `guarded_import.desktop_call` as
-  `codex-desktop-tools-1` and
-  `guarded_import.native_tools` as `scoped_attempts`. For T3 turn imports,
-  check `guarded_import.turn_evidence` and support for `codex_turn` and
-  `nonterminal_poll`. Rebuilding alone cannot recover the execution
-  status of older calls. Re-preview the authorized source to add evidence.
-- **Codex CLI first readings.** After a rebuild, plain CLI imports,
-  including older records, no longer assume the counter started at zero.
-  A first reading of 700 with no proven start used to contribute 700.
-  It now contributes 0 to the observed lower bound. The total stays
-  unknown and `missing_initial_baseline` appears in the coverage gaps.
-  A preceding reading of 400 in the same continuous counter stream can
-  establish 300 of growth. If a record also carries a cumulative cost,
-  its observed cost can decrease for the same reason. Raw readings and
-  v1 link bindings stay intact.
-  To count a verified fresh launch in full, choose verified process
-  metering before importing it. If a counter file in another repository
-  is truncated, both catalog and direct reads use its readable prefix
-  and flag the missing context. The total stays unknown.
-- **Historical Codex usage.** New CLI imports reserve the corresponding
-  Desktop thread. Ordinary imports of the same thread through both
-  sources now fail in either order. A rebuild can lower historical
-  totals. If a CLI reading lacks the cross-source identity and a direct
-  Desktop measurement shares its Run or task, ART keeps the Desktop
-  usage and withholds the unverified CLI contribution. For example, two
-  records of 400 can change from 800 observed to 400 observed with
-  `ambiguous_usage_overlap`. They could also be distinct. The old
-  records alone cannot prove that. The ledger and counter stream stay
-  intact. The same deduction applies to linked work. A 400-token CLI
-  increase alongside a possible 400-token Desktop duplicate can now
-  show 400 observed in the link union, with the total unknown.
-- **Previously linked work.** Link subtotals, candidates, retry amounts
-  and breakdowns now use current measurements. A verified replacement
-  of 500 tokens with 400 also changes the linked amount to 400. A
-  conflicting receipt can remove an exact subtotal. The original v1
-  binding stays valid and the saved link file stays unchanged.
-- **Coverage and corrections.** A missing inventory member, T3 launch
-  or compaction response can withdraw an exact total. Affected success
-  rates describe the observed sample. Member corrections can expose a
-  missing launch or an unfinished Run in comparisons. Later measurements
-  clear only the gaps they resolve. Rebuild to apply these rules to
-  existing reports. A self-check cannot certify independent acceptance
-  even when the repair has no measured usage.
-- **Rebuilding older reports.** Disputed cache and reasoning counts can
-  become unknown even when input and output totals are exact. A closed
-  inventory with a missing request withholds an exact metered total.
-  Corrections can transfer a missing turn to its current task or clear
-  it from a previous task. An empty assignment alone no longer proves
-  zero usage. A verified repair or the same native child under a new
-  label can change an independent acceptance to a self-check. This also
-  applies to verified T3 roots and delegates after partial registration
-  or label withdrawal. A request-level repair link in a shared Run still
-  identifies its repairer even when the amount cannot be allocated.
-  This includes repairs in the default shared pool and a delegation
-  first confirmed after import. The verdict stays visible, but an
-  independent pass can become unknown. Withdrawing a corrected task
-  assignment also shows the unresolved amount on the last recipient,
-  even without an original Run link. This can change a comparison
-  from an exact figure to a lower bound until reassignment.
-  Moving the last contributing member leaves detached evidence visible
-  on the original task. Comparisons now check native tool result times
-  against entry and cutoff, so work can move outside the cohort and a
-  previously accepted snapshot can fail the cutoff check.
-- **Antigravity imports.** T3 preview and write now reject a mapped
-  message step separated from the selected planner by another user
-  input. This applies to tool matches, explicit steps and ACP receipts.
-  A fuller transcript can also reveal a reused response ID or a user
-  input between an earlier import and the current step of one launch.
-  ART checks these steps even outside the newly selected range.
-  New T3 receipts retain blinded step, response, interval and tool
-  references plus the user-input position so that disjoint later
-  imports can still expose a conflict. Unselected steps add no usage.
-  Existing usage records stay unchanged. To check an earlier selection,
-  preview the original authorized inputs again.
-- **Conflicting imports.** Validation and rebuild now reject conflicting
-  CLI thread aliases, contradictory revert histories and Desktop
-  reconnect revisions owned by different Runs. They also reject an
-  offline merge of hosted and unbound Desktop usage on one thread,
-  including a reverted suffix that could repeat a counted response.
-  Check the source copies before combining them.
-- **Timeline replay.** A preview compares Codex snapshots within and
-  across Runs. Shared positions must agree on response identity and
-  usage, including missing fields. New turn receipts retain only
-  digests for these checks. A shorter matching prefix can replay.
-  Backfilling a middle turn preserves the boundary between two
-  measured Runs. Later work cannot return to the earlier Run across
-  that boundary. An interrupted import still commits per Run.
-- **Development snapshots.** The unpublished T3 format now records
-  ordered Codex turn members and verified Antigravity response bindings.
-  Upgrade readers for `planner_origin`, `t3_run.planner` and
-  `codex_turn.prefix`. Rebuilding cannot infer missing evidence in
-  earlier trial data. Recollect affected trials from authorized inputs. A gap in the host sequence or an unverified middle launch can
-  hide a switch. Give the next verified segment a separate ART Run.
-  Earlier trial Runs spanning such a gap may fail validation.
-  For trial data from earlier drafts without the required turn members,
-  collect again from authorized inputs into a fresh trial data root.
-  Rebuilding cannot reconstruct missing identities.
-- **T3 timeline compatibility.** Require support for the `t3_run`
-  observation and check `timeline.schema_version = 5`. New Codex turn
-  imports also record the T3 ordinal. Old files lack these boundaries.
-  A rebuild alone cannot detect switches missing from those records.
-  Re-preview authorized native inputs to add them. Direct Claude
-  message keys stay unchanged. Rebuilding the catalog protects their
-  hosted equivalents from duplicate import.
-- **Member and comparison totals.** A historical usage gap can now
-  change `member_work.total_tokens` to `null` and mark per-accepted
-  amounts as lower bounds. The report retains observed tokens. A
-  measured launch on another task can clear a gap between separate
-  imports without adding its tokens. Gaps inside an explicit selection
-  still prevent a total. Rebuild the local projection for these changes.
-- **Historical reports change too.** Without an independent inventory,
-  the default `report task` display can change from a total of 37 requests
-  to 37 observed and an unknown total. The original records and token
-  counts stay intact. For direct imports, legacy JSON fields and the
-  compact `count` retain their record-based meaning. Use
-  `request_coverage.observed_request_count` and
-  `request_coverage.exact_request_count` for coverage. The latter can
-  be `null` even when the legacy count is known.
-- `report doctor` and task reports now flag members with no work item
-  assignment or no verified agent, including older Runs. These gaps can
-  persist after a rebuild. They do not imply that token records were lost.
-- Direct imports keep their previous pricing rules. For bound T3 requests,
-  cost estimates and cost-bearing model groups require provider evidence.
-  The optional [Codex process meter](docs/cli-design.md#verified-codex-process-metering)
-  records usage without a priced model. Upgrade readers and validators
-  and refresh the projection before using it. Overlapping unscoped
-  measurements are refused.
-- Codex logs with both session and thread metadata now check each identity
-  separately. Contradictions, a self-parent and late re-keying are rejected.
-  An overlapping CLI meter blocks T3 Codex attribution in either order.
-  Validation and rebuild reject orphaned or altered hosted bindings.
+- **Upgrade together.** Finish pending handoffs with the same build and
+  evidence. Upgrade readers, validators and the data repository's
+  `art-version.json` pin before writers share new records. ART 0.11.0
+  cannot validate T3 Runs or read all new v3 events. Run `art sync rebuild`
+  for SQLite layout 55. Writers refresh the claim catalog to version 21.
+  Published Run files and v1 link digests stay intact. Review all affected
+  files with `art publish --dry-run` before confirming `--expect-scope`.
+- **Expect different historical totals.** Without an independent inventory,
+  37 logged requests can now appear as 37 observed with an unknown total.
+  Check `request_coverage` and `metric_coverage` in JSON. Legacy direct
+  record counts keep their meaning. Missing launches, compaction responses
+  or usage can turn task and member totals into lower bounds or unknowns.
+  Linked subtotals reflect corrections and disputes. Older Runs may show
+  unassigned work or unknown agents. Missing tool time no longer appears
+  as a measured zero in task text. A missing Antigravity result no longer
+  counts as a confirmed cancellation. Earlier status defaults can appear
+  as unknown. Bound T3 requests require provider evidence for pricing.
+- **Check Codex counters and overlapping sources.** A first CLI reading of
+  700 with no proven baseline now contributes zero to the observed lower
+  bound. The total remains unknown. A preceding reading of 400 in the same
+  continuous stream can establish 300 of growth. Cumulative costs can fall
+  too. If older CLI and Desktop records could overlap, ART can withhold
+  the CLI contribution. Two readings of 400 can change from 800 observed
+  to 400 with `ambiguous_usage_overlap`. The original readings remain available.
+- **Recheck tool and timing gaps.** For unresolved Codex tools, wait or
+  end with `--completeness partial --gap-reason unresolved_tool_results`.
+  Use `pending_tool_result` for confirmed transcript ranges with only
+  pending tools. A late result can clear a gap tied to that attempt.
+  Earlier unscoped declarations remain. Rebuilding counts historical
+  Desktop attempts and preserves old text-only timings. New imports count
+  tool duration only with a verified end. Codex meter requests without
+  timestamps now count on first import and rebuild, with no inferred
+  duration. Check older backfills against the original session. Rebuilding
+  cannot detect a past selection from the wrong session on its own.
+- **Check source conflicts before combining records.** Validation and
+  rebuild reject conflicting owners, response identities and revisions.
+  Re-preview the original authorized files to recover missing calls or
+  identities. Do not combine moved copies of tools without stable IDs.
+  For early T3 trials, check `timeline.schema_version = 5`. Recollect trials
+  with missing turn identities or merged session boundaries in a fresh data
+  root. A rebuild cannot recreate missing evidence.
+- **Recheck comparisons and integrations.** Corrected assignments, repair
+  participation and tool results at the cutoff can change acceptance or
+  exclude a sample. A verdict at or after the reviewer's first repair counts
+  as a self-check. Keep the original comparison inputs. Rust callers
+  must update struct literals and exhaustive matches. Pass the original call
+  and source bindings to `TelemetryDb::ingest_events` in the same or an earlier
+  committed batch. An orphan or conflicting update rejects the batch.
+  See the [compatibility guide](https://github.com/illusion-tech/agent-run-tracker/blob/v0.12.0/docs/compatibility.md)
+  for the API changes and recovery steps.
 
 ## 0.11.0
 

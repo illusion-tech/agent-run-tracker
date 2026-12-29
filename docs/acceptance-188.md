@@ -14,8 +14,8 @@ contract. The tests cannot establish that a particular host exports it.
 Use the checked-out workspace with its lockfile. On Windows the acceptance
 run used Rust and Cargo 1.100.0, Git 2.56.1.windows.2, the registry from
 the checkout and the crates.io ART 0.11.0 executable for the legacy check.
-Use separate temporary work and data roots. The development binary still
-carries the 0.11.0 package version. Check capabilities before using it.
+Use separate temporary work and data roots. The development binary used for
+that run also reported 0.11.0. Check capabilities before using a build.
 
 ```sh
 cargo test --locked --test cli_workflow -- hosted:: registry:: t3_file_context validate_base::
@@ -25,7 +25,7 @@ cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 cargo test --locked --workspace --no-fail-fast -- --test-threads=8
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps
 bash .github/scripts/release_test.sh
-bash -c 'source .github/scripts/release.sh && VERSION=Unreleased release_notes < CHANGELOG.md'
+bash -c 'source .github/scripts/release.sh && VERSION=0.12.0 release_notes < CHANGELOG.md'
 cargo test --locked --release --jobs 4 --test cli_workflow -- hosted:: --test-threads=6
 cargo test --locked --release --jobs 4 --test context --test counter_projection -- --ignored --test-threads=1
 ```

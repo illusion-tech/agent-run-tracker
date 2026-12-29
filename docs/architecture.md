@@ -1542,7 +1542,7 @@ the instance, session and native planner request key. Raw identifiers
 stay local. Different observations retain separate immutable identities
 and times of first registration.
 
-Layout 35 indexes observations by Run, keeps the native request bounds
+The cache indexes observations by Run, keeps the native request bounds
 before deduction, and resolves supplements only for reporting. For each
 field, take the one disclosed value if all witnesses agree. Omission
 provides no value. Explicit zero participates. Conflicting values withdraw
@@ -1573,7 +1573,7 @@ checks run under the writer lock and again in offline validation.
 
 The append-only log separates exec turns, origin evidence, native
 intervals and whole-Run inventories. Only normalized counters and
-opaque references cross the evidence boundary. Layout 35 rebuilds
+opaque references cross the evidence boundary. ART rebuilds
 derived request rows in causal order. An endpoint from another business
 repository enters only as context. Process chains are acyclic. Missing
 or regressing fields cannot carry an endpoint forward. Adding a native
