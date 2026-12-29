@@ -111,6 +111,7 @@ pub(crate) fn host_fact(event: &EventEnvelope) -> Option<&ExecutionFact> {
             if !matches!(
                 fact,
                 ExecutionFact::RootRuntimeDeclared(_)
+                    | ExecutionFact::RunRegistration(_)
                     | ExecutionFact::CodexMeter(_)
                     | ExecutionFact::Outcome(_)
                     | ExecutionFact::MemberChange(_)
@@ -130,6 +131,7 @@ pub(crate) fn valid(fact: &ExecutionFact) -> bool {
         ExecutionFact::Outcome(f) => f.valid(),
         ExecutionFact::MemberChange(c) => c.valid(),
         ExecutionFact::WorkResult(f) => f.valid(),
+        ExecutionFact::RunRegistration(r) => r.valid(),
         ExecutionFact::PlannerBinding(_) => true,
         ExecutionFact::PlannerOrigin(o) => {
             (o.interval.is_some() || !o.tools.is_empty()) && o.tools.windows(2).all(|w| w[0] < w[1])

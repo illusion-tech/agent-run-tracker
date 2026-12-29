@@ -273,7 +273,8 @@ pub(crate) fn check_run(records: &HashMap<String, EventEnvelope>) -> Result<(), 
                 fact:
                     ExecutionFact::Outcome(_)
                     | ExecutionFact::MemberChange(_)
-                    | ExecutionFact::WorkResult(_),
+                    | ExecutionFact::WorkResult(_)
+                    | ExecutionFact::RunRegistration(_),
             } => (),
             EventPayload::ExecutionEvidence {
                 fact: ExecutionFact::RootRuntimeDeclared(root),

@@ -387,6 +387,16 @@ impl<'r> RunTxn<'r> {
         }
         for (idx, event) in events.iter().enumerate() {
             let mut violations = record_violations(event);
+            if let Some(r) = crate::registration::fact(event)
+                && open
+                    .path
+                    .parent()
+                    .and_then(Path::file_name)
+                    .and_then(|s| s.to_str())
+                    != Some(&r.year_month)
+            {
+                return Err(WriteError::Validation("registration_month_mismatch".into()));
+            }
             if let EventPayload::TaskLinked { task_id } = &event.payload {
                 violations.extend(work_item_violation(datasets.as_ref(), &open.repo, task_id));
             }
@@ -433,6 +443,13 @@ impl<'r> RunTxn<'r> {
             .map_err(|code| WriteError::Validation(code.into()))?;
         }
 
+        if open.existed
+            && to_write
+                .iter()
+                .any(|e| crate::registration::fact(e).is_some())
+        {
+            return Err(WriteError::Validation("late_run_registration".into()));
+        }
         // The root declaration belongs to the creation transaction.
         // Replaying it later is harmless. A new declaration cannot be
         // backdated into a Run that was already committed.

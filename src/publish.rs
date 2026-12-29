@@ -1007,7 +1007,10 @@ fn run_state(bytes: &[u8]) -> (bool, Vec<String>, bool) {
         };
         match value.get("event_type").and_then(Value::as_str) {
             Some("run_ended") => ended = true,
-            Some("execution_evidence") if value["fact"]["kind"] == "work_result" => {
+            Some("execution_evidence")
+                if value["fact"]["kind"] == "work_result"
+                    || value["fact"]["kind"] == "run_registration" =>
+            {
                 changed = true;
                 if let Some(task) = value["fact"]["task_id"].as_str() {
                     links.push(task.to_owned());

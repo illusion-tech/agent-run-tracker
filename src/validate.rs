@@ -250,6 +250,29 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
                     .errors
                     .push(format!("{}:{line_no}: {code}", file.display()));
             }
+            if let Some(r) = crate::registration::fact(&event)
+                && let Some(key) = &dataset
+            {
+                if let Err(code) = r.check_dataset(
+                    key,
+                    work_items.datasets.as_ref().ok().and_then(Option::as_ref),
+                ) {
+                    report
+                        .errors
+                        .push(format!("{}:{line_no}: {code}", file.display()));
+                }
+                if file
+                    .parent()
+                    .and_then(Path::file_name)
+                    .and_then(|s| s.to_str())
+                    != Some(&r.year_month)
+                {
+                    report.errors.push(format!(
+                        "{}:{line_no}: registration_month_mismatch",
+                        file.display()
+                    ));
+                }
+            }
             if let Some(f) = crate::work::fact(&event)
                 && let Some(key) = &dataset
                 && let Err(code) = f.check_dataset(

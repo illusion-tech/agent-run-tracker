@@ -471,6 +471,11 @@ fn duplicate_start_preserves_both_files_until_normal_end() {
     let before = fs::read(&file).unwrap();
     let pointer = fs::read(w.pointer()).unwrap();
 
+    let status = success(w.run(&w.tree, &["status"]));
+    assert_eq!(first["year_month"], MONTH);
+    assert!(first["registered_at_ms"].is_i64());
+    assert_eq!(first["registered_at_ms"], status["active"]["started_at_ms"]);
+    assert_eq!(status["pointer_state"], "active");
     let subdir = w.tree.join("subdir");
     fs::create_dir(&subdir).unwrap();
     let msg = start_refused(w.start(&subdir, "gh:example/demo#2"));

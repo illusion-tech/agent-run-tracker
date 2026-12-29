@@ -229,6 +229,9 @@ pub(crate) fn check_append<'a>(
         if let Some(c) = change(event) {
             c.check_dataset(dataset, datasets)?;
         }
+        if let Some(r) = crate::registration::fact(event) {
+            r.check_dataset(dataset, datasets)?;
+        }
         if let Some(f) = crate::work::fact(event) {
             f.check_dataset(dataset, datasets)?;
         }
@@ -263,6 +266,7 @@ pub(crate) fn check_append<'a>(
 pub(crate) fn cross_run(e: &EventEnvelope) -> bool {
     change(e).is_some()
         || crate::work::fact(e).is_some()
+        || crate::registration::fact(e).is_some()
         || matches!(
             &e.payload,
             EventPayload::ExecutionEvidence {
@@ -300,6 +304,12 @@ pub(crate) struct Seed {
 
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Header {
+    #[serde(default)]
+    pub(crate) registration: Option<Box<crate::registration::Registration>>,
+    #[serde(default)]
+    pub(crate) registered: Option<i64>,
+    #[serde(default)]
+    pub(crate) ended: bool,
     pub start: Option<PublicAnchor>,
     pub(crate) parent: Option<String>,
     t3: bool,
@@ -368,7 +378,10 @@ impl Run {
     }
 
     pub fn changed(&self) -> bool {
-        !self.evidence.is_empty() || !self.results.is_empty() || !self.responses.is_empty()
+        self.header.registration.is_some()
+            || !self.evidence.is_empty()
+            || !self.results.is_empty()
+            || !self.responses.is_empty()
     }
 
     pub fn runtime_for(&self, id: &str) -> Option<String> {
@@ -610,12 +623,29 @@ impl Run {
         let tool = match &e.payload {
             EventPayload::RunStarted {
                 parent_run_id,
+                started_at_ms,
                 harness_id,
                 ..
             } => {
+                self.header.registered = e.recorded_at_ms.filter(|ms| ms == started_at_ms);
                 self.header.parent.clone_from(parent_run_id);
                 self.header.start = Some(record_digest(e));
                 self.header.t3 = harness_id == T3_DESKTOP;
+                return Ok(());
+            }
+            EventPayload::RunEnded { .. } => {
+                self.header.ended = true;
+                return Ok(());
+            }
+            EventPayload::ExecutionEvidence {
+                fact: ExecutionFact::RunRegistration(r),
+            } => {
+                if e.recorded_at_ms != Some(r.registered_at_ms)
+                    || self.header.registration.is_some()
+                {
+                    return Err("invalid_run_registration");
+                }
+                self.header.registration = Some(r.clone());
                 return Ok(());
             }
             EventPayload::TaskLinked { task_id } => {
@@ -786,6 +816,7 @@ impl Run {
 #[derive(Default)]
 pub(crate) struct Graph {
     work: crate::work::Graph,
+    tasks: BTreeMap<String, BTreeSet<String>>,
     headers: BTreeMap<String, Header>,
     edges: Vec<(String, Edge)>,
 }
@@ -793,6 +824,7 @@ pub(crate) struct Graph {
 impl Graph {
     pub fn add(&mut self, id: &str, run: &Run) {
         self.work.add(id, run);
+        self.tasks.insert(id.to_owned(), run.linked.clone());
         self.headers.insert(id.to_owned(), run.header.clone());
         self.edges
             .extend(run.edges.iter().cloned().map(|e| (id.to_owned(), e)));
@@ -800,6 +832,7 @@ impl Graph {
 
     pub fn check(&self) -> Result<()> {
         self.work.check(&self.headers)?;
+        crate::registration::check(&self.headers, &self.tasks)?;
         let mut threads = BTreeMap::new();
         for (owner, edge) in &self.edges {
             let d = &edge.proof;

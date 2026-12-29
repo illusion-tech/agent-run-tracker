@@ -3639,3 +3639,13 @@ diagnostic. Check the diagnostic locally, and stop publication on any error.
   imports the output of the child harness when it exits.
 - `art listen-otel`: a local OTLP/HTTP collector endpoint for real-time
   streaming from harnesses that support OTel.
+
+## Run identity and clocks
+
+One Git worktree has one active pointer. Keep it for a proven continuation of the same upstream execution, including model or effort changes, a wait, or a reviewer's subsequent repair. Keep the first role. Bind phases only to proved request or tool members, leaving the others unassigned. A host thread alone cannot prove continuity.
+
+- A different executor taking control of the same work item gets a fresh Run and a directed predecessor link, even when returning to a previous executor. This records control, without asserting delegation, independent review or rework.
+- Concurrent work needs separate worktrees. Use a parent only for a proved delegation. A fork has its own identity and needs separate evidence for any ancestry.
+- Restore an existing identity only with its original records. An unregistered historical segment needs a fresh retrospective identity.
+
+The JSON start receipt includes `registered_at_ms`, `started_at_ms` and `year_month`. The two times agree on a normal start. The storage month may be explicitly selected. Keep these separate from provider event times, attested working limits and administrative closure. A missing boundary stays unknown. First and last observations bound a sample only. Status and refused starts expose `pointer_state`, including `ended_pending_cleanup` for a terminal Run that still owns its pointer.
