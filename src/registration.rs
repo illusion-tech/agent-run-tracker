@@ -31,7 +31,9 @@ pub enum Origin {
     Handoff {
         previous: String,
         previous_start: PublicAnchor,
+        previous_session: PublicAnchor,
         previous_month: String,
+        confirmation: PublicAnchor,
         disposition: Disposition,
         /// What was known about the outgoing session at transfer.
         interval: Option<Interval>,
@@ -54,6 +56,8 @@ pub struct Registration {
     pub start: PublicAnchor,
     pub registered_at_ms: i64,
     pub evidence: PublicAnchor,
+    pub session: PublicAnchor,
+    pub proof: PublicAnchor,
     pub origin: Origin,
 }
 
@@ -77,13 +81,17 @@ impl Registration {
             Origin::Handoff {
                 previous,
                 previous_month,
+                previous_session,
                 disposition,
                 interval,
                 ..
             } => {
                 crate::run_id::validate_run_id(previous).is_ok()
                     && crate::layout::validate_year_month(previous_month).is_ok()
-                    && interval.as_ref().is_none_or(|r| r.first <= r.last)
+                    && *previous_session != self.session
+                    && interval
+                        .as_ref()
+                        .is_none_or(|r| r.first <= r.last && r.source == *previous_session)
                     && match disposition {
                         Disposition::Ended => true,
                         Disposition::Sealed => interval.is_some(),
@@ -97,7 +105,9 @@ impl Registration {
                 output_oid,
                 ..
             } => {
-                interval.first <= interval.last
+                interval.source == self.session
+                    && interval.first > 0
+                    && interval.first <= interval.last
                     && start
                         .iter()
                         .chain(end)
@@ -159,6 +169,7 @@ pub(crate) fn check(
             Origin::Handoff {
                 previous,
                 previous_start,
+                previous_session,
                 previous_month,
                 disposition,
                 ..
@@ -168,7 +179,9 @@ pub(crate) fn check(
                     || prior.parent.is_some()
                     || !tasks[previous].contains(&r.task_id)
                     || prior.registration.as_ref().is_some_and(|old| {
-                        old.year_month != *previous_month || old.dataset != r.dataset
+                        old.year_month != *previous_month
+                            || old.dataset != r.dataset
+                            || old.session != *previous_session
                     })
                     || (*disposition == Disposition::Ended && !prior.ended)
                     || next.insert(previous, id).is_some()

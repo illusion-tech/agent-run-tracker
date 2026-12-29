@@ -1,0 +1,188 @@
+use super::*;
+use serde_json::json;
+
+fn evidence(prev: &Value, source: &str, name: &str) -> Value {
+    json!({"schema_version":1,"dataset":"demo","task_id":work_item("task"),"evidence_id":format!("{}-{}",source,name),
+        "target":{"session_id":name,"harness_id":"openai/codex/cli","harness_version":"unknown","role":"review"},
+        "source":{"run_id":prev["run_id"],"year_month":prev["year_month"],"session_id":source,"released":true}})
+}
+fn command(w: &Workspace, file: &str, token: Option<&str>) -> Output {
+    let mut args = vec!["handoff", "--evidence-file", file];
+    if let Some(s) = token {
+        args.extend(["--expect-selection", s])
+    }
+    w.run(&w.tree, &args)
+}
+fn refused(out: Output) -> String {
+    assert!(!out.status.success(), "{out:?}");
+    let err: Value = serde_json::from_slice(&out.stderr).unwrap();
+    err["code"].as_str().unwrap().to_owned()
+}
+fn save(w: &Workspace, file: &str, proof: &Value) {
+    fs::write(w.tree.join(file), proof.to_string()).unwrap()
+}
+fn preview(w: &Workspace, file: &str, proof: &Value) -> String {
+    save(w, file, proof);
+    let v = success(command(w, file, None));
+    assert_eq!(v["written"], 0);
+    v["selection"].as_str().unwrap().to_owned()
+}
+fn read(w: &Workspace, action: &[&str]) -> Output {
+    w.command(&w.tree)
+        .args(["--repo", "demo", "--data-repo"])
+        .arg(&w.data)
+        .args(action)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn handoff_keeps_unfinished_owners_for_late_import_and_cross_month_return() {
+    let w = Workspace::new("handoff-return");
+    w.declare(&w.tree);
+    let a = success(w.run(
+        &w.tree,
+        &[
+            "start",
+            "--harness",
+            "openai/codex/cli",
+            "--task",
+            &work_item("task"),
+            "--year-month",
+            "2000-01",
+        ],
+    ));
+    let file = Path::new(a["jsonl_path"].as_str().unwrap());
+    let before = fs::read(file).unwrap();
+    let pointer = fs::read(w.pointer()).unwrap();
+    let mut p = evidence(&a, "private-A", "private-B");
+    p["source"]["range"] = json!({"first":3,"last":7});
+    let key = preview(&w, "transfer", &p);
+    assert_eq!(fs::read(w.pointer()).unwrap(), pointer);
+    assert_eq!(
+        fs::read_dir(file.parent().unwrap().parent().unwrap())
+            .unwrap()
+            .count(),
+        1
+    );
+    let b = success(command(&w, "transfer", Some(&key)));
+    assert_eq!(b["origin"]["disposition"], "sealed");
+    assert_eq!(b["origin"]["previous"], a["run_id"]);
+    assert_ne!(b["year_month"], a["year_month"]);
+    assert_eq!(fs::read(file).unwrap(), before);
+    assert_eq!(success(command(&w, "transfer", Some(&key)))["written"], 0);
+    let p = evidence(&b, "private-B", "private-A");
+    let key = preview(&w, "return", &p);
+    let c = success(command(&w, "return", Some(&key)));
+    assert_ne!(a["run_id"], c["run_id"]);
+    assert_eq!(c["origin"]["disposition"], "range_pending");
+    assert_eq!(c["origin"]["previous"], b["run_id"]);
+    assert_eq!(
+        success(w.run(&w.tree, &["status"]))["active"]["run_id"],
+        c["run_id"]
+    );
+    let pointer = fs::read(w.pointer()).unwrap();
+    success(w.run(
+        &w.tree,
+        &[
+            "end",
+            "--run",
+            a["run_id"].as_str().unwrap(),
+            "--year-month",
+            "2000-01",
+            "--status",
+            "cancelled",
+        ],
+    ));
+    assert_eq!(fs::read(w.pointer()).unwrap(), pointer);
+    for r in [&b, &c] {
+        let path = agent_run_tracker::write::resolve_run_file(
+            &w.data,
+            "demo",
+            r["year_month"].as_str().unwrap(),
+            r["run_id"].as_str().unwrap(),
+        )
+        .unwrap();
+        let rows = fs::read_to_string(path).unwrap();
+        assert!(!rows.contains("private-"));
+        assert!(
+            serde_json::from_str::<Value>(rows.lines().next().unwrap()).unwrap()["parent_run_id"]
+                .is_null()
+        );
+    }
+    success(read(&w, &["validate"]));
+    success(read(&w, &["sync", "rebuild"]));
+}
+
+#[test]
+fn handoff_refuses_live_continuing_unrelated_or_changed_owners_and_detects_terminal_pointer() {
+    let w = Workspace::new("handoff-invalid");
+    let a = success(w.start(&w.tree, "task"));
+    let pointer = fs::read(w.pointer()).unwrap();
+    let p = evidence(&a, "private-A", "private-B");
+    for (path, v) in [
+        ("/source/released", json!(false)),
+        ("/source/year_month", json!("2011-01")),
+        ("/target/session_id", json!("private-A")),
+        ("/task_id", json!(work_item("two"))),
+        ("/dataset", json!("other")),
+    ] {
+        let mut bad = p.clone();
+        *bad.pointer_mut(path).unwrap() = v;
+        save(&w, "bad", &bad);
+        assert!(!command(&w, "bad", None).status.success());
+        assert_eq!(fs::read(w.pointer()).unwrap(), pointer);
+    }
+    let key = preview(&w, "transfer", &p);
+    success(w.run(
+        &w.tree,
+        &[
+            "end",
+            "--run",
+            a["run_id"].as_str().unwrap(),
+            "--year-month",
+            MONTH,
+            "--status",
+            "cancelled",
+        ],
+    ));
+    assert_eq!(
+        success(w.run(&w.tree, &["status"]))["pointer_state"],
+        "ended_pending_cleanup"
+    );
+    assert_eq!(
+        refused(command(&w, "transfer", Some(&key))),
+        "registration_selection_changed"
+    );
+    assert_eq!(fs::read(w.pointer()).unwrap(), pointer);
+    let key = preview(&w, "transfer", &p);
+    assert_eq!(
+        success(command(&w, "transfer", Some(&key)))["origin"]["disposition"],
+        "ended"
+    );
+}
+
+#[test]
+fn competing_handoffs_cannot_fork_or_replace_the_winner() {
+    let w = Workspace::new("handoff-race");
+    let a = success(w.start(&w.tree, "task"));
+    let keys = ["one", "two"].map(|f| (f, preview(&w, f, &evidence(&a, "a", f))));
+    let gate = Barrier::new(2);
+    let results = thread::scope(|s| {
+        let handles = keys.each_ref().map(|(f, k)| {
+            s.spawn(|| {
+                gate.wait();
+                command(&w, f, Some(k))
+            })
+        });
+        handles.map(|h| h.join().unwrap())
+    });
+    let mut winners = results.into_iter().filter(|o| o.status.success());
+    let next = success(winners.next().unwrap());
+    assert!(winners.next().is_none());
+    assert_eq!(
+        success(w.run(&w.tree, &["status"]))["active"]["run_id"],
+        next["run_id"]
+    );
+    assert_eq!(success(read(&w, &["validate"]))["files_checked"], 2);
+}

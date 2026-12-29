@@ -17,6 +17,7 @@ mod registry;
 mod report;
 mod run_defer;
 mod run_end;
+mod run_registration;
 mod run_restore;
 mod version;
 
@@ -402,6 +403,12 @@ enum CliAdapterKind {
 
 #[derive(Subcommand)]
 enum RunCommand {
+    Handoff {
+        #[arg(long)]
+        evidence_file: PathBuf,
+        #[arg(long)]
+        expect_selection: Option<String>,
+    },
     /// 在空闲 Git 工作树中写入 `run_started` 并激活新 Run，拒绝覆盖已有指针。
     Start {
         #[arg(long = "task", value_name = "TASK_ID")]
@@ -1956,12 +1963,17 @@ fn handle_run(
             }
             let worktree = ActiveRunLock::acquire(cwd)?;
             if let Err(err) = worktree.require_idle() {
-                let state = worktree
-                    .load()
+                let state = agent_run_tracker::config::active_state(cwd)
                     .ok()
                     .flatten()
                     .as_ref()
-                    .map_or("unverified", pointer_state);
+                    .map_or("unverified", |s| {
+                        if s.pending_handoff.is_some() {
+                            "handoff_pending"
+                        } else {
+                            pointer_state(&s.active)
+                        }
+                    });
                 return Err(CliError::Detailed(
                     WriteError::Runtime(err),
                     json!({"pointer_state":state}),
@@ -2060,8 +2072,14 @@ fn handle_run(
             })
         }
 
+        RunCommand::Handoff {
+            evidence_file,
+            expect_selection,
+        } => run_registration::handoff(cwd, cli, &evidence_file, expect_selection.as_deref()),
         RunCommand::Status => {
-            let active = load_active_run(cwd)?;
+            let state = agent_run_tracker::config::active_state(cwd)?;
+            let pending = state.as_ref().and_then(|s| s.pending_handoff.as_ref());
+            let active = state.as_ref().map(|s| &s.active);
             // The work items come from the Run file; none when it cannot be read.
             let tasks = active.as_ref().and_then(|a| {
                 resolve_run_file(&a.data_repo, &a.repo, &a.year_month, &a.run_id)
@@ -2071,7 +2089,7 @@ fn handle_run(
             if cli.json {
                 println!(
                     "{}",
-                    json!({ "active": active, "task_ids": tasks, "pointer_state":active.as_ref().map_or("idle",pointer_state) })
+                    json!({ "active": active, "task_ids": tasks, "pointer_state":if pending.is_some(){"handoff_pending"}else{active.map_or("idle",pointer_state)}, "resume_selection":pending.and_then(|v|v.get("selection")).and_then(|v|v.as_str()) })
                 );
             } else if let Some(a) = active {
                 let elapsed = u64::try_from((now_ms() - a.started_at_ms).max(0)).unwrap_or(0);
@@ -2085,7 +2103,14 @@ fn handle_run(
                     Some(tasks) => cli.lang.field("tasks", 9, tasks.join(", ")),
                     None => cli.lang.field("tasks", 9, cli.lang.text("task-unreadable")),
                 }
-                cli.lang.field("harness", 9, a.harness_id);
+                if let Some(ticket) = pending {
+                    cli.lang.field(
+                        "handoff-pending",
+                        9,
+                        ticket["selection"].as_str().unwrap_or("-"),
+                    );
+                }
+                cli.lang.field("harness", 9, &a.harness_id);
                 if let Some(root) = &a.declared_root_runtime {
                     cli.lang.field("declared-root-runtime", 9, &root.runtime_id);
                 }

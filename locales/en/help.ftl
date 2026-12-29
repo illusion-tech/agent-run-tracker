@@ -265,3 +265,10 @@ values = Possible values
 arg-report-task-members = Include fixed member keys, effective assignments and correction cursors.
 arg-report-task-include-task = Add a work item to the deduplicated member view. Whole-Run totals keep the primary item.
 arg-publish-expect-scope = Confirm the full file selection returned by --dry-run for member changes and work results.
+
+help-run-handoff = Preview transfer to a new executor or confirm the exact selection. Keep unfinished evidence on the previous Run.
+arg-run-handoff-evidence-file = Private release and session evidence (JSON). Supply --repo and --data-repo explicitly.
+arg-run-handoff-expect-selection = Confirm the preview or resume its interrupted transfer.
+handoff-pending = Resume handoff
+registration-preview = Review the scope and repeat with --expect-selection
+registration-rejected = Check registration evidence and run status

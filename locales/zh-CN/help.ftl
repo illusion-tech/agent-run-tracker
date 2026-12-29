@@ -265,3 +265,10 @@ values = 可选值
 arg-report-task-members = 展开原始成员键、生效归属和更正所需的依据。
 arg-report-task-include-task = 将该工作项纳入按成员去重的合计。整条 Run 统计仍以首项为准。
 arg-publish-expect-scope = 确认 --dry-run 返回的成员更正、工作结果及连带发布文件范围。
+
+help-run-handoff = 预览交接给新执行主体，或确认选区。未收尾的证据留在原 Run。
+arg-run-handoff-evidence-file = 私有交接与会话证据 JSON，须显式指定 --repo 和 --data-repo。
+arg-run-handoff-expect-selection = 确认预览，或恢复同一笔中断的交接。
+handoff-pending = 交接待恢复
+registration-preview = 核对范围后重复命令并附上 --expect-selection
+registration-rejected = 请核对登记证据和运行状态

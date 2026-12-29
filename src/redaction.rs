@@ -326,6 +326,8 @@ fn check_raw_event_json(raw: &Value, frozen: bool) -> Result<(), Vec<String>> {
                             "start",
                             "registered_at_ms",
                             "evidence",
+                            "session",
+                            "proof",
                             "origin",
                         ],
                         Some("planner_origin") => &["kind", "subject", "interval", "tools"],
