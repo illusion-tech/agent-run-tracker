@@ -669,11 +669,12 @@ fn filling_a_same_session_gap_preserves_the_two_existing_run_boundaries() {
         );
         assert_eq!(snapshot(&w, &targets), frozen);
         let report = success(command(&w, &["report", "task", &work_item("one")]));
-        assert_eq!(report["total_tokens"], 1200);
+        // The fixture also registered two other Runs with no measurements.
+        crate::assert_uncovered_total(&report, 900, 300, 2);
         last["run_id"] = json!(targets[1]);
         commit(&w, &targets[1..], &last, &FILES[..1]);
         let report = success(command(&w, &["report", "task", &work_item("one")]));
-        assert_eq!(report["total_tokens"], 1600);
+        crate::assert_uncovered_total(&report, 1200, 400, 2);
     }
 }
 

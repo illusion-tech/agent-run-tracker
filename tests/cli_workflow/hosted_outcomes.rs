@@ -738,3 +738,66 @@ fn a06_keyed_status_revisions_in_an_appended_tail_are_one_attempt() {
     assert_eq!(final_state["tool_cumulative_time_ms"], 10);
     assert_eq!(final_state["total_tokens"], 600);
 }
+
+#[test]
+fn scoped_tool_results_require_their_source_in_incremental_batches() {
+    use agent_run_tracker::{
+        outcomes::{Fact, fact},
+        schema::{EventEnvelope, EventPayload, ExecutionFact},
+        store::TelemetryDb,
+    };
+    let (w, id) = started("incremental-tool-owner");
+    ingest(&w, &id, CX);
+    let call = |state| tool("scoped-call", "scoped-attempt", None, state);
+    append(&w, &id, &call(None));
+    partial_end(&w);
+    submit(&w, &id, &call(Some("success")), 1);
+    let mut rows: Vec<EventEnvelope> = fs::read_to_string(w.runs().join(format!("{id}.jsonl")))
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    let result = rows.pop().unwrap();
+    assert!(matches!(fact(&result), Some(Fact::ToolResult { .. })));
+    let result = std::slice::from_ref(&result);
+    let db_path = w.root.join("partial.db");
+    let task = work_item("one");
+    let mut db = TelemetryDb::open(&db_path).unwrap();
+    for (skip_request, skip_host) in [(true, true), (false, true), (true, false)] {
+        let partial: Vec<_> = rows
+            .iter()
+            .filter(|e| match &e.payload {
+                EventPayload::RequestCompleted { .. } => !skip_request,
+                EventPayload::ExecutionEvidence {
+                    fact: ExecutionFact::HostedMember(_),
+                } => !skip_host,
+                _ => true,
+            })
+            .cloned()
+            .collect();
+        assert!(db.ingest_events(&partial).is_err());
+        assert_eq!(db.task_summary(&task).unwrap().total_runs, 0);
+        assert!(db.ingest_events(result).is_err());
+    }
+    rows.reverse();
+    assert_eq!(db.ingest_events(&rows).unwrap(), rows.len());
+    assert_eq!(
+        db.task_summary(&task)
+            .unwrap()
+            .metric_coverage
+            .tool_results
+            .sample
+            .measured,
+        0
+    );
+    drop(db);
+    let mut db = TelemetryDb::open(&db_path).unwrap();
+    assert_eq!(db.ingest_events(result).unwrap(), 1);
+    assert_eq!(db.ingest_events(result).unwrap(), 0);
+    let mut cold = TelemetryDb::open_in_memory().unwrap();
+    cold.load_repo_dir(&w.data.join("data/v1/repos/demo"))
+        .unwrap();
+    let after = db.task_summary(&task).unwrap();
+    assert_eq!(after.metric_coverage.tool_results.sample.measured, 1);
+    assert_eq!(after, cold.task_summary(&task).unwrap());
+}

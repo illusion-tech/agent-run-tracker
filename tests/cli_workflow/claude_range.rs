@@ -575,6 +575,51 @@ fn uncollected_tail_is_checked_against_current_evidence() {
 }
 
 #[test]
+fn tail_with_a_pending_tool_preserves_both_gaps() {
+    for reason in [
+        "uncollected_tail",
+        "uncollected_tail,pending_tool_result",
+        "missing_response_records",
+    ] {
+        let cli = Cli::new();
+        cli.start();
+        let file = cli.write(&[
+            api("A-req", "2026-12-08T10:00:00.000Z"),
+            tool_reply("A", "A-req", "2026-12-08T10:00:01.000Z", "T"),
+            tool_result("T", "2026-12-08T10:00:02.000Z"),
+            api("B-req", "2026-12-08T10:00:03.000Z"),
+            tool_reply("B", "B-req", "2026-12-08T10:00:04.000Z", "U"),
+        ]);
+        let tail = cli.ingest(&file, None);
+        assert_eq!(tail["pending_requests"], 1);
+        assert_eq!(tail["pending_tools"], 1);
+        assert_eq!(tail["pending_tail_only"], true);
+        let end = cli.end("partial", Some(reason));
+        assert!(end.status.success(), "{end:?}");
+        cli.json(&["validate"]);
+        cli.json(&["sync", "rebuild"]);
+        let task = cli.json(&["report", "task", "gh:illusion-tech/demo#1"]);
+        let reasons = &task["runs"][0]["end_declaration"]["gap_reason"];
+        let expected = if reason.starts_with("uncollected_tail") {
+            "missing_response_records,uncollected_tail,pending_tool_result"
+        } else {
+            "missing_response_records,pending_tool_result"
+        };
+        assert_eq!(reasons, expected);
+        for (key, value) in [
+            ("tool_results", 1),
+            ("tool_active_time_ms", 1000),
+            ("tool_cumulative_time_ms", 1000),
+        ] {
+            let m = &task["metric_coverage"][key];
+            assert_eq!(m["state"], "lower_bound");
+            assert_eq!(m["value"], value);
+            assert_eq!(m["reasons"]["pending_tool_result"], 1);
+        }
+    }
+}
+
+#[test]
 fn confirmed_tool_only_ranges_allow_a_distinct_end_without_model_loss() {
     for defer in [false, true] {
         let cli = Cli::new();

@@ -56,6 +56,7 @@ impl TelemetryDb {
                 _ => None,
             })
             .collect();
+        let mut unmeasured = BTreeSet::new();
         for fact in &inventories {
             let ExecutionFact::RunInventory(inventory) = fact else {
                 return Err("invalid_inventory_scope".into());
@@ -65,23 +66,20 @@ impl TelemetryDb {
             }
             // Missing members do not have zero usage. A closed Run
             // inventory supplies identities only, never a usage total.
-            proof.unmeasured |= inventory
-                .members
-                .iter()
-                .any(|id| !bindings.contains_key(id.as_str()));
             proof.manifests.push(
                 inventory
                     .members
                     .iter()
                     .map(|id| {
-                        bindings
-                            .get(id.as_str())
-                            .cloned()
-                            .unwrap_or_else(|| id.to_string())
+                        bindings.get(id.as_str()).cloned().unwrap_or_else(|| {
+                            unmeasured.insert(id.as_str());
+                            id.to_string()
+                        })
                     })
                     .collect(),
             );
         }
+        proof.unmeasured_requests = unmeasured.len();
         // A manifest on an observed Run cannot enumerate work outside
         // its own scope, or erase a known outstanding compaction.
         (proof.missing_turn,proof.missing_compaction) = self.conn.query_row(

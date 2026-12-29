@@ -748,7 +748,7 @@ fn a_bound_reverted_request_allows_only_consistent_late_tool_results() {
         rebuild(&w);
         let before = task(&w);
         assert_eq!(before["outcomes"]["tools"]["results"]["pending"], 1);
-        assert_eq!(before["total_tokens"], 400);
+        crate::assert_uncovered_total(&before, 300, 100, 1);
         let held = |key: &str| fs::read(w.runs().join(format!("{key}.jsonl"))).unwrap();
         let original = held(run);
         let other = held(&id);
@@ -795,7 +795,7 @@ fn a_bound_reverted_request_allows_only_consistent_late_tool_results() {
         assert_eq!(r["tool_total_attempts"], 1);
         assert_eq!(r["outcomes"]["tools"]["results"], json!({"succeeded":1}));
         assert_eq!(r["tool_cumulative_time_ms"], 10);
-        assert_eq!(r["total_tokens"], 400);
+        crate::assert_uncovered_total(&r, 300, 100, 1);
     }
 }
 

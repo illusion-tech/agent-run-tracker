@@ -8,7 +8,7 @@ use crate::{
     identity::PublicAnchor,
     outcomes::Outcome,
     pricing::CostEvidence,
-    store::{TelemetryDb, links, measurements::Measurement},
+    store::{TelemetryDb, links, measurements::Measurement, metrics::Quality},
     work::{Adoption, Claim, Delivery, Observation, Phase, Verdict},
 };
 use rusqlite::OptionalExtension;
@@ -68,6 +68,8 @@ impl ActivityBuilder {
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize)]
 pub struct Analysis {
+    /// The same effective request members as assigned investment.
+    pub model_quality: Quality,
     pub by_agent: BTreeMap<String, Activity>,
     pub by_reported_model: BTreeMap<String, Amounts>,
     pub by_verified_harness: BTreeMap<String, Amounts>,
@@ -121,6 +123,7 @@ pub struct Handoff {
 
 #[derive(Default)]
 pub(super) struct Builder {
+    quality: Quality,
     actors: BTreeMap<String, ActivityBuilder>,
     actual: BTreeMap<String, Sum>,
     declared: BTreeMap<String, Sum>,
@@ -179,6 +182,7 @@ impl Builder {
             actor.tool_retries += usize::from(row.retry);
             return;
         };
+        self.quality.observe_member(m, row.state);
         actor.requests.entry(row.state).or_default().add(item);
         if let Some(engine) = &m.runtime_id {
             self.engines.insert(engine.clone());
@@ -257,6 +261,7 @@ impl Builder {
                 .unwrap_or_default()
         };
         let mut out = Analysis {
+            model_quality: self.quality,
             by_agent: self
                 .actors
                 .into_iter()

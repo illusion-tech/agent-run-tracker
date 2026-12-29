@@ -7,6 +7,7 @@ metric-lower-bound = lower bound
 metric-na = not applicable
 metric-summary = Requests { $requests }  ·  Tokens { $tokens }  ·  Cost { $cost }  ·  Observed coverage for tool results { $tools }, latency { $latency }, model { $model }
 original-end = { $at } ms  ·  { $completeness }  ·  { $reasons }  ·  { $attempts }
+compare-original-runs = { $id }  ·  The following coverage and source evidence use the original whole Runs.
 model-sample = { $id }  ·  Verified outcomes with a model { $used }/{ $total }  ·  Unattributed { $missing }  ·  Exclusions { $reasons }
 label-coverage = Coverage
 label-pr-rework = PR rework

@@ -7,6 +7,7 @@ metric-lower-bound = 下界
 metric-na = 不适用
 metric-summary = 请求数{ $requests }  ·  Token { $tokens }  ·  费用{ $cost }  ·  已观测样本中，工具结果 { $tools }，请求延迟 { $latency }，模型归属 { $model }
 original-end = { $at } 毫秒  ·  { $completeness }  ·  { $reasons }  ·  { $attempts }
+compare-original-runs = { $id }  ·  以下完整度和来源证据按原先归属的整次 Run 统计。
 model-sample = { $id }  ·  模型和结果均可核实 { $used }/{ $total }  ·  未归属 { $missing }  ·  排除原因及数量 { $reasons }
 label-coverage = 记录覆盖
 label-pr-rework = PR 返工

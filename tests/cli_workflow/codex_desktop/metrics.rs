@@ -388,3 +388,234 @@ fn measured_zero_survives_missing_request_latency_and_model_identity() {
     assert_eq!(q["excluded"], json!({"missing_model":1}));
     assert_eq!(r["failed_or_cancelled_runs"], 1);
 }
+
+#[test]
+fn initial_gap_is_independent_of_tool_updates_before_end() {
+    let t = Desktop::new();
+    t.write(&[META, KNOWN].join("\n"));
+    t.json(IMPORT);
+    let mut events = t.events();
+    let start = &mut events[0]["provenance"];
+    start["completeness"] = json!("partial");
+    start["gap_reason"] = json!("missing_compaction_response");
+    rewrite(&t, &events);
+    let before = t.rebuilt();
+    let m = &before["metric_coverage"]["total_tokens"];
+    assert_eq!(m["state"], "lower_bound");
+    assert_eq!(m["value"], 14);
+    assert_eq!(m["reasons"], json!({"missing_compaction_response":1}));
+    t.write(&[META, KNOWN, CALL, RESULT].join("\n"));
+    t.json(IMPORT);
+    let after = t.rebuilt();
+    assert_eq!(after["metric_coverage"]["total_tokens"], *m);
+    assert_eq!(after["metric_coverage"]["tool_results"]["value"], 1);
+}
+
+#[test]
+fn missing_desktop_output_is_distinct_from_an_unknown_exit() {
+    let t = Desktop::new();
+    let second = CALL
+        .replace("PRIVATE-a", "PRIVATE-b")
+        .replace("\"ordinal\":2", "\"ordinal\":3");
+    let mut src = [META, KNOWN, CALL, &second].join("\n");
+    t.write(&src);
+    t.json(&options(IMPORT, &["--finalize"]));
+    t.json(PARTIAL);
+    let id = end_id(&t.events()).to_owned();
+    for missing in (0..=2).rev() {
+        if missing != 2 {
+            let text = TEXT
+                .replace("\"ordinal\":3", &format!("\"ordinal\":{}", 5 - missing))
+                .replace(
+                    "PRIVATE-a",
+                    if missing == 1 {
+                        "PRIVATE-a"
+                    } else {
+                        "PRIVATE-b"
+                    },
+                );
+            src.push_str(&format!("\n{text}"));
+            t.write(&src);
+            let cmd = options(IMPORT, &["--run", &id, "--to-ordinal", "3", "--finalize"]);
+            assert_eq!(t.json(&cmd)["events_written"], 1);
+            assert_eq!(t.json(&cmd)["events_written"], 0);
+        }
+        let task = reports(&t, &[DEMO]);
+        let tools = &task["metric_coverage"]["tool_results"];
+        assert_eq!(tools["reasons"]["unknown_tool_status"], 2);
+        assert_eq!(
+            tools["reasons"]["missing_tool_result"]
+                .as_u64()
+                .unwrap_or(0),
+            missing
+        );
+        assert_eq!(tools["state"], "unknown");
+        assert_eq!(task["total_tokens"], 14);
+    }
+}
+
+#[test]
+fn a_scoped_end_is_checked_at_its_file_position() {
+    let t = Desktop::new();
+    let src = [META, KNOWN, CALL].join("\n");
+    t.write(&src);
+    t.json(IMPORT);
+    t.json(PARTIAL);
+    let id = end_id(&t.events()).to_owned();
+    replay(&t, &id, &format!("{src}\n{RESULT}"), "0", "2");
+    let mut events = t.events();
+    let result = events.pop().unwrap();
+    assert_eq!(result["event_type"], "tool_call_completed");
+    events.insert(events.len() - 1, result);
+    rewrite(&t, &events);
+    let data = t.root.join("data");
+    assert!(
+        !agent_run_tracker::validate::validate_data_repo(&data)
+            .unwrap()
+            .errors
+            .is_empty()
+    );
+    let mut db = TelemetryDb::open_in_memory().unwrap();
+    let err = db
+        .load_repo_dir(&data.join("data/v1/repos/demo"))
+        .unwrap_err();
+    assert!(err.contains("invalid_tool_gap_snapshot"), "{err}");
+}
+
+#[test]
+fn a_supplement_alone_cannot_witness_a_scoped_end() {
+    let t = Desktop::new();
+    t.write(&[META, KNOWN, CALL].join("\n"));
+    t.json(IMPORT);
+    t.write(&[META, KNOWN, CALL, TEXT].join("\n"));
+    t.json(IMPORT);
+    t.json(PARTIAL);
+    let mut events = t.events();
+    let first = events
+        .iter()
+        .position(|e| e["event_type"] == "tool_call_completed")
+        .unwrap();
+    assert_eq!(events[first]["status"], "pending");
+    let call = events.remove(first);
+    events.push(call);
+    rewrite(&t, &events);
+    let data = t.root.join("data");
+    let errors = agent_run_tracker::validate::validate_data_repo(&data)
+        .unwrap()
+        .errors;
+    assert!(
+        format!("{errors:?}").contains("invalid_tool_gap_snapshot"),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn an_uncovered_run_with_only_tools_limits_all_report_totals() {
+    let mut t = Desktop::new();
+    let priced = KNOWN
+        .replace(r#""input_tokens":11"#, r#""input_tokens":0"#)
+        .replace(r#""timestamp_ms":100"#, r#""timestamp_ms":1797900000000"#);
+    t.write(&[META, &priced].join("\n"));
+    t.json(IMPORT);
+    t.json(&["run", "end", "--status", "succeeded"]);
+    let initial = t.json(TASK);
+    assert_eq!(initial["total_tokens"], 3);
+    assert_eq!(initial["estimated_cost_usd"], 0.00015);
+
+    t.start_run();
+    t.write(
+        &[
+            &META.replace("PRIVATE-session", "PRIVATE-tools"),
+            CALL,
+            RESULT,
+        ]
+        .join("\n"),
+    );
+    t.json(IMPORT);
+    t.json(&["run", "end", "--status", "failed"]);
+    let task = t.json(TASK);
+    assert_eq!(t.rebuilt(), task);
+    let b = t.json(&["report", "breakdown", DEMO, "--by", "all"]);
+    let comparison = compare(&t, &[DEMO]);
+    let doctor = t.json(&["report", "doctor"]);
+    for view in [&task, &b, &comparison, &doctor] {
+        let m = &view["metric_coverage"];
+        assert_eq!(m["total_tokens"]["state"], "lower_bound");
+        assert_eq!(m["total_tokens"]["value"], 3);
+        assert_eq!(m["estimated_cost_usd"]["state"], "lower_bound");
+        assert_eq!(m["estimated_cost_usd"]["value"], 0.00015);
+        assert_eq!(m["total_tokens"]["reasons"]["unmeasured_run"], 1);
+    }
+    assert!(task["total_tokens"].is_null());
+    assert!(task["input_tokens"].is_null());
+    assert_eq!(task["observed_input_tokens"], 0);
+    assert_eq!(task["observed_output_tokens"], 3);
+    assert_eq!(task["uncertain_coverage"], true);
+    for view in [&task, &b, &comparison] {
+        assert!(view["estimated_cost_usd"].is_null());
+        assert_eq!(view["observed_estimated_cost_usd"], 0.00015);
+        if let Some(by_basis) = view["cost_by_basis"].as_object() {
+            for amount in by_basis.values() {
+                assert!(amount["estimated_cost_usd"].is_null());
+                assert_eq!(amount["observed_estimated_cost_usd"], 0.00015);
+            }
+        }
+    }
+    for view in [&b, &comparison] {
+        assert!(view["tokens"].is_null());
+        assert_eq!(view["observed_tokens"], 3);
+    }
+    let role = &b["by"]["role"];
+    assert!(role["attributed_tokens"].is_null());
+    assert_eq!(role["observed_attributed_tokens"], 3);
+    assert_eq!(role["reason"], "incomplete_evidence");
+    for axis in ["role", "harness"] {
+        let together = &b["by"][axis]["groups"][0];
+        assert_eq!(together["runs"], 2);
+        assert!(together["tokens"].is_null());
+        assert_eq!(together["observed_tokens"], 3);
+        assert!(together["estimated_cost_usd"].is_null());
+        assert_eq!(together["observed_estimated_cost_usd"], 0.00015);
+    }
+    // The status axis separates the measured Run from the empty one.
+    let succeeded = b["by"]["status"]["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["key"] == "succeeded")
+        .unwrap();
+    assert_eq!(succeeded["tokens"], 3);
+    assert_eq!(succeeded["estimated_cost_usd"], 0.00015);
+}
+
+#[test]
+fn missing_work_item_limits_comparison_times_without_losing_zero() {
+    let t = Desktop::new();
+    t.write(&[META, KNOWN, CALL, RESULT].join("\n"));
+    t.json(IMPORT);
+    t.json(&[
+        "run",
+        "end",
+        "--status",
+        "succeeded",
+        "--known-wait-ms",
+        "0",
+    ]);
+    let full = compare(&t, &[DEMO]);
+    let partial = compare(&t, &[DEMO, NEXT]);
+    for field in [
+        "reported_wall_ms",
+        "reported_wait_ms",
+        "tool_active_time_ms",
+        "tool_cumulative_time_ms",
+    ] {
+        let exact = &full["metric_coverage"][field];
+        assert_eq!(exact["state"], "exact", "{field}");
+        let lower = &partial["metric_coverage"][field];
+        assert_eq!(lower["state"], "lower_bound", "{field}");
+        assert_eq!(lower["value"], exact["value"]);
+        assert_eq!(lower["reasons"]["incomplete_selection"], 1);
+    }
+    assert_eq!(partial["metric_coverage"]["reported_wait_ms"]["value"], 0);
+    assert_eq!(partial["metric_coverage"]["tool_results"]["measured"], 1);
+}

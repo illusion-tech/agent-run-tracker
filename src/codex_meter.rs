@@ -338,24 +338,23 @@ impl Ledger {
             }
             inventories.extend(p.inventories.iter().map(|list| (&scope.meter, list)));
         }
+        let mut unmeasured = HashSet::new();
         for (meter, members) in inventories {
             // A Run inventory can name another launch. Resolve the union
             // only after collecting every process on this meter.
-            proof.unmeasured |= members
-                .iter()
-                .any(|id| !bindings.contains_key(&(meter, id)));
             proof.manifests.push(
                 members
                     .iter()
                     .map(|id| {
-                        bindings
-                            .get(&(meter, id))
-                            .cloned()
-                            .unwrap_or_else(|| id.to_string())
+                        bindings.get(&(meter, id)).cloned().unwrap_or_else(|| {
+                            unmeasured.insert((meter, id));
+                            id.to_string()
+                        })
                     })
                     .collect(),
             );
         }
+        proof.unmeasured_requests = unmeasured.len();
         proof
     }
 

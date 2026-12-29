@@ -318,6 +318,10 @@ comparison selection. A group cannot borrow an increment from another
 group. A tree reading can cover a child with no reading of its own. Never
 add a parent's tree amount to that child's direct amount. Counts of covered
 records describe the evidence and cannot be added to recover a token total.
+Withdraw exact token and cost totals once for the selected forest if a Run
+lacks both usage and a covering ancestor. Preserve every proven lower bound.
+Run API time also needs a reading for each selected Run. Incomplete cohort
+selections can prove time bounds while their observed samples stay intact.
 
 For each metric keep an exact value where proven, otherwise a proven lower
 bound if available. Use unknown for an applicable metric with missing
@@ -325,7 +329,10 @@ evidence and not applicable when there is no such population. A measured
 zero can be exact or a bound. A reason counts affected objects, so two
 missing requests in one inventory count twice. Two observations of one
 attempt contribute one current state. An unenumerated gap counts once per
-Run. A single object can affect multiple metrics. Display codes on a Run
+Run. Compare each unambiguous inventory within its own Run before merging
+counts. A sibling with no inventory or conflicting inventories cannot hide
+those differences. Count each parent with a subtree overlap once. A single
+object can affect multiple metrics. Display codes on a Run
 are distinct, in first occurrence order.
 
 Request latency uses the native value or a verified planner interval for the
@@ -677,7 +684,7 @@ Reports estimate the cost of requests that state none from the public
 The computation runs when a report is queried and changes no stored data:
 
 - Published Run files are never rewritten.
-- The projection (`CACHE_SCHEMA_VERSION = 49`) stores only the facts of the
+- The projection (`CACHE_SCHEMA_VERSION = 50`) stores only the facts of the
   records, such as `cost_basis`, `started_at_ms`, `ended_at_ms` and
   `recorded_at_ms`.
 - Version 1 link bindings (`TelemetryDb::binding_measurements`) never read the
@@ -1429,10 +1436,14 @@ A guarded anchor identifies the original attempt in the same Run. Never
 store the native call ID, arguments, output or path. An empty array is
 omitted and conveys no authority to release a declaration.
 
-Validate the snapshot against the exact file prefix at the end. Native
-timestamps can repeat, so timestamps alone cannot identify later receipts.
+Validate the snapshot against the exact file prefix at the end, including
+on a cold rebuild of a direct Desktop file. A supplement alone cannot
+establish that the original call preceded the end. Native timestamps
+can repeat, so timestamps alone cannot identify later receipts.
 The unordered incremental API requires the named initiations and evidence
-for each stated gap in the batch or the previous projection. Reject a
+for each stated gap in the batch or the previous projection. Check the
+merged Run's tool graph against the verified hosting records and request
+digests or the corresponding meter scope before settling a gap. Reject a
 contradiction in the same transaction. Recompute current reasons from
 the merged attempts on every update. Remove the scoped declaration only
 after all its members resolve. A later conflict restores that gap. Retain

@@ -154,7 +154,9 @@ code, and discards the content and the arguments.
   at once.
 
 A call that is published without a result has the status `cancelled`, no times
-and the gap `missing_tool_result`.
+and the gap `missing_tool_result`. This placeholder does not confirm a
+cancellation. It remains unmeasured in `metric_coverage.tool_results`.
+An explicit cancelled result counts as a verified outcome.
 
 ### Guarded planner outcomes
 

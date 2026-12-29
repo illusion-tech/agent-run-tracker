@@ -14,19 +14,31 @@ are described on their GitHub Release pages.
   bounds, unknowns and inapplicable measurements in `metric_coverage`.
   Check the affected counts before comparing costs, tool times or model
   outcomes. A failed request stays in the investment totals. The comparison
-  now shows which requests could be attributed and verified.
+  now shows which requests could be attributed and verified. After a
+  member correction, use `member_work.analysis.model_quality` for the
+  current sample. `included.model_quality` keeps the whole-Run view.
 - **Historical reports can look different** (#186). Repeated reason codes
   appear once per Run. Comparison totals now use the same joint evidence
   as task reports when several Runs tie on a cumulative counter. A single
   Run still gets only its provable share. Missing tool durations no longer
   look like measured zero in task text. Previously recorded guarded
   attempts can expose a pending, unknown or disputed result and make
-  a Run partial. Existing
-  `missing_response_records` and unscoped tool declarations stay open.
+  a Run partial. A finalized Antigravity call marked `missing_tool_result`
+  no longer counts as a verified cancellation. On Codex Desktop, a text
+  result clears that missing-result reason even when the status remains
+  unknown. Existing `missing_response_records` and unscoped tool
+  declarations stay open.
   No historical file or v1 link digest is rewritten. A new partial end can
   name specific attempts. Matching results can then clear only that current
   gap while preserving the original declaration. Use `pending_tool_result`
   for confirmed transcript ranges that have only pending tools.
+- **Read historical totals as bounds where evidence is incomplete** (#186).
+  Open Runs respect gaps declared at the start. An independent Run with
+  no usage reading can leave task and breakdown token and cost totals
+  null, with the observed amounts preserved. A parent tree summary can
+  still cover an empty child. Missing Run API readings and incomplete
+  comparison selections also limit duration totals. Affected counts now
+  distinguish missing requests and separate affected parent Runs.
 - **Keep open Codex Desktop calls** (#185). Direct imports now save each
   tool attempt as soon as it starts. Preview, import and task reports
   distinguish pending calls, outputs of unknown status and confirmed
@@ -116,7 +128,11 @@ are described on their GitHub Release pages.
 
 - **Upgrade before writing scoped ends** (#186). Upgrade readers,
   validators and the data repository's CI pin before publishing a v3
-  `run_ended` with `tool_gaps`. Run `art sync rebuild` for layout 49.
+  `run_ended` with `tool_gaps`. Run `art sync rebuild` for layout 50.
+  When calling `TelemetryDb::ingest_events`, include the original call
+  and its source bindings in the same batch or an earlier committed batch.
+  An orphan result or an inconsistent binding rejects the batch. File
+  replay checks scoped declarations at their position in the file.
   Update Rust literals for `RunEnded`, transcript `Pending` and reports.
   See [compatibility](docs/compatibility.md#metric-coverage-and-end-declarations)
   for the new fields.
@@ -168,7 +184,7 @@ are described on their GitHub Release pages.
   projection with `art sync rebuild`. Existing Run files and links stay as
   written. Older Runs have no declared root runtime. Historical default
   statuses do not count as confirmation in the new outcome report.
-  Refresh the projection to layout 49. For member changes and work results,
+  Refresh the projection to layout 50. For member changes and work results,
   review the files and dependencies with `publish --dry-run` and confirm
   with `--expect-scope`. Keep the original cohort and acceptance snapshot.
   Compare the new member totals separately from historical Run labels.

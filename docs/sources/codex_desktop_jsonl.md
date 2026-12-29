@@ -226,6 +226,11 @@ The count `attempts` equals `confirmed + pending + unknown`. The top-level
 | Finalized without a result | `unknown` and `missing_tool_result` | A matched structured outcome |
 | Verified success, failure, cancellation or timeout | `confirmed` | A contradictory terminal fails the import |
 
+In `metric_coverage.tool_results.reasons` a finalized missing result can
+contribute to both `missing_tool_result` and `unknown_tool_status`. A
+matched text output clears only the first reason. The attempt still counts
+once. A structured result can establish the outcome.
+
 A web search without an item ID can only be tracked by position. A
 nonterminal state alone leaves its outcome unknown. A nonterminal state
 and a `success` flag contradict each other, so preview and import reject

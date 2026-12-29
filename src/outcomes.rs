@@ -373,6 +373,16 @@ impl Fact {
         ]
     }
 
+    pub(crate) fn is_tool(&self) -> bool {
+        matches!(
+            self,
+            Self::ToolAttempt { .. }
+                | Self::ToolResult { .. }
+                | Self::ToolRetry { .. }
+                | Self::CodexToolPosition { .. }
+        )
+    }
+
     /// A position or result can arrive in a separate API batch. It
     /// references the same owner without creating another initiation.
     pub(crate) fn tool_owners(&self) -> Vec<Claim> {
@@ -477,7 +487,9 @@ impl ToolProgress {
         {
             let key = PublicAnchor::derive("art-direct-desktop-attempt-v1", tool_call_id);
             let item = self.attempts.entry(key).or_default();
-            item.initiation = Some(Initiation::Direct);
+            if !crate::adapters::codex::tools::is_update(event) {
+                item.initiation = Some(Initiation::Direct);
+            }
             item.states.observe((*status).into());
         }
         match fact(event) {
@@ -569,7 +581,21 @@ pub fn fact(e: &EventEnvelope) -> Option<&Fact> {
 
 /// Validate graph membership independently of line order, including cold reads.
 pub(crate) fn check_run(records: &HashMap<String, EventEnvelope>) -> Result<(), &'static str> {
-    if !records.values().any(|e| fact(e).is_some()) {
+    check_bindings(
+        records.values().filter_map(execution::member),
+        records.values().filter_map(crate::codex_meter::fact),
+        records.values().filter_map(fact),
+    )
+}
+
+/// Both file validation and incremental projection must be able to prove
+/// the source of an attempt before a result can close it.
+pub(crate) fn check_bindings<'a>(
+    hosts: impl Iterator<Item = &'a execution::HostedMember>,
+    meters: impl Iterator<Item = &'a crate::codex_meter::Fact>,
+    facts: impl Iterator<Item = &'a Fact> + Clone,
+) -> Result<(), &'static str> {
+    if facts.clone().next().is_none() {
         return Ok(());
     }
     let mut requests = HashMap::new();
@@ -587,52 +613,49 @@ pub(crate) fn check_run(records: &HashMap<String, EventEnvelope>) -> Result<(), 
     let mut calls = HashMap::new();
     let mut model_edges = HashMap::new();
     let mut tool_edges = HashMap::new();
-    for event in records.values() {
-        if let Some(m) = execution::member(event) {
-            let key = RecordKey::decode(&m.record_id).map_err(|_| "invalid_outcome_member")?;
-            let thread = key.anchor().unwrap_or(&m.session);
-            let owner = scope(&m.instance, &m.session, thread);
-            if m.runtime_id == CODEX {
-                if m.agent_ref == "root"
-                    && m.history.is_none()
-                    && let RecordKey::CodexDesktop {
-                        record: DesktopRecord::Position(n),
-                        ..
-                    } = &key
-                {
-                    roots.insert(m.subject(), *n);
-                    if root_positions.insert(*n, m.subject()).is_some() {
-                        return Err("invalid_codex_turn");
-                    }
-                }
-                let log = m.history.as_ref().map(|h| &h.log);
-                launches.insert(
-                    (thread.clone(), log),
-                    (owner.clone(), m.history.as_ref().map(|h| h.first)),
-                );
-                if let Some(h) = &m.history {
-                    positions.insert(position_key(thread, log, h.ordinal), None);
-                } else {
-                    positions.insert(m.record_id.clone(), None);
+    for m in hosts {
+        let key = RecordKey::decode(&m.record_id).map_err(|_| "invalid_outcome_member")?;
+        let thread = key.anchor().unwrap_or(&m.session);
+        let owner = scope(&m.instance, &m.session, thread);
+        if m.runtime_id == CODEX {
+            if m.agent_ref == "root"
+                && m.history.is_none()
+                && let RecordKey::CodexDesktop {
+                    record: DesktopRecord::Position(n),
+                    ..
+                } = &key
+            {
+                roots.insert(m.subject(), *n);
+                if root_positions.insert(*n, m.subject()).is_some() {
+                    return Err("invalid_codex_turn");
                 }
             }
-            scopes.insert(owner.clone(), m.runtime_id.as_str());
-            requests.insert(m.subject(), (owner, m.runtime_id.as_str()));
+            let log = m.history.as_ref().map(|h| &h.log);
+            launches.insert(
+                (thread.clone(), log),
+                (owner.clone(), m.history.as_ref().map(|h| h.first)),
+            );
+            if let Some(h) = &m.history {
+                positions.insert(position_key(thread, log, h.ordinal), None);
+            } else {
+                positions.insert(m.record_id.clone(), None);
+            }
         }
-        if let Some(f) = crate::codex_meter::fact(event) {
-            let s = &f.scope;
-            let owner = scope(&s.instance, &s.native_thread, &s.native_thread);
-            scopes.insert(owner.clone(), CODEX);
-            if let crate::codex_meter::Reading::Rollout { requests: members } = &f.reading {
-                for r in members {
-                    let id =
-                        observations::subject(&s.instance, &s.native_thread, r.response.as_str());
-                    requests.insert(id, (owner.clone(), CODEX));
-                }
+        scopes.insert(owner.clone(), m.runtime_id.as_str());
+        requests.insert(m.subject(), (owner, m.runtime_id.as_str()));
+    }
+    for f in meters {
+        let s = &f.scope;
+        let owner = scope(&s.instance, &s.native_thread, &s.native_thread);
+        scopes.insert(owner.clone(), CODEX);
+        if let crate::codex_meter::Reading::Rollout { requests: members } = &f.reading {
+            for r in members {
+                let id = observations::subject(&s.instance, &s.native_thread, r.response.as_str());
+                requests.insert(id, (owner.clone(), CODEX));
             }
         }
     }
-    for f in records.values().filter_map(fact) {
+    for f in facts.clone() {
         match f {
             Fact::CodexTurn {
                 subject,
@@ -747,7 +770,7 @@ pub(crate) fn check_run(records: &HashMap<String, EventEnvelope>) -> Result<(), 
         previous = Some((turn, last, closed, ids.as_slice(), members.as_slice()));
     }
     let mut native_calls = HashMap::new();
-    for f in records.values().filter_map(fact) {
+    for f in facts.clone() {
         if let Fact::CodexToolPosition {
             attempt,
             thread,
@@ -783,7 +806,7 @@ pub(crate) fn check_run(records: &HashMap<String, EventEnvelope>) -> Result<(), 
             return Err("unbound_tool_result");
         }
     }
-    for f in records.values().filter_map(fact) {
+    for f in facts {
         if let Fact::ToolResult {
             attempt,
             state: State::NonterminalPoll,

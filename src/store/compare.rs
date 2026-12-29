@@ -155,6 +155,15 @@ impl Row {
             self.included.amount
         }
     }
+    /// Select the same request population as the amount and the cost.
+    pub fn analysis_quality(&self) -> Option<&super::metrics::Quality> {
+        if self.member_work.revised {
+            Some(&self.member_work.analysis.model_quality)
+        } else {
+            self.included.model_quality.as_ref()
+        }
+    }
+
     pub fn analysis_cost(&self) -> &CostEvidence {
         if self.member_work.revised {
             &self.member_work.assigned.cost

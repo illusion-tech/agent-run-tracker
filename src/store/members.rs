@@ -467,7 +467,7 @@ impl TelemetryDb {
             if relevant {
                 let mut proof = self.run_proof(&id)?;
                 proof.missing_turn = false;
-                usage_gap |= gap || proof.unmeasured;
+                usage_gap |= gap || proof.unmeasured_requests > 0;
                 proofs.push(proof);
             }
             let mut measured: BTreeMap<_, _> = self

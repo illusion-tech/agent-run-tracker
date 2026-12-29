@@ -173,8 +173,12 @@ and `not_applicable` distinct. Report `measured`, `eligible` and affected
 counts in `reasons` for the metric in question. A Run can be partial and
 still have an exact token total. A verified zero is a measurement.
 
-For a comparison, report `model_quality.eligible_requests` out of
-`observed_requests`, the unattributed count and `excluded` reasons. Use
+For a comparison with `member_scope`, take the sample from
+`member_work.analysis.model_quality`. If the installed build omits that
+field, report the corrected sample as unavailable. Use
+`included.model_quality` for the original whole Runs. Report
+`eligible_requests` out of `observed_requests`, the unattributed count
+and `excluded` reasons for the same scope as the investment. Use
 only confirmed outcomes with a verified model for model success rates.
 Keep measured failures and unattributed work in the investment totals.
 

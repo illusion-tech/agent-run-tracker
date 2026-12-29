@@ -183,7 +183,7 @@ fn tool_only_import_checks_earlier_source_measurements_at_any_file_length() {
         test.write(&original);
         test.json(&range);
         let task = test.json(TASK);
-        assert_eq!(task["input_tokens"], 20);
+        crate::assert_uncovered_total(&task, 20, 4, 1);
         assert_eq!(task["tool_logical_calls"], 1);
         assert_task_rebuild(&test, &task);
         assert_eq!(
@@ -532,7 +532,7 @@ fn repeated_responses_across_turns_use_first_context_until_explicitly_enriched()
 
 #[test]
 fn task_coverage_preserves_observations_across_runs_and_rebuild_orders() {
-    for (reason, has_tool, complete) in [
+    for (reason, has_tool, record_count_known) in [
         ("missing_usage", true, false),
         ("missing_usage", false, false),
         ("missing_response_records", false, false),
@@ -585,12 +585,14 @@ fn task_coverage_preserves_observations_across_runs_and_rebuild_orders() {
             assert_eq!(task["observed_input_tokens"], 5);
             assert_eq!(task["observed_output_tokens"], 1);
             assert_eq!(task["single_model_requests"], 1);
-            assert_eq!(task["total_tokens"].as_u64(), complete.then_some(6));
-            assert_eq!(
-                task["cache_read_input_tokens"].as_u64(),
-                complete.then_some(2)
-            );
-            assert_eq!(task["request_count_known"], complete);
+            // The second Run never supplied a reading. A latency or tool
+            // gap alone leaves the legacy record count intact.
+            crate::assert_uncovered_total(&task, 5, 1, 1);
+            assert!(task["cache_read_input_tokens"].is_null());
+            let cache = &task["metric_coverage"]["cache_read_input_tokens"];
+            assert_eq!(cache["state"], "lower_bound");
+            assert_eq!(cache["value"], 2);
+            assert_eq!(task["request_count_known"], record_count_known);
             assert_task_rebuild(&test, &task);
             assert_eq!(
                 usage_result(&reverse_rebuild(&[&paths[0], &paths[1]])),

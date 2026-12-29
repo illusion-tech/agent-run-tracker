@@ -103,6 +103,7 @@ struct Attempt {
 #[derive(Default)]
 pub(super) struct Accumulator {
     report: Report,
+    pub(super) missing_desktop_results: usize,
     requests: HashMap<String, Request>,
     tools: HashMap<String, (Outcome, bool)>,
     intervals: HashMap<String, Vec<(i64, i64)>>,
@@ -156,7 +157,7 @@ impl Accumulator {
     fn load_desktop(&mut self, db: &TelemetryDb, run: &str) -> rusqlite::Result<()> {
         let mut query = db.conn.prepare_cached(
             "SELECT substr(tool_call_id, length(run_id)+2), status, started_at_ms, ended_at_ms,
-                    attempt_count FROM tool_calls
+                    attempt_count, gap_reason FROM tool_calls
              WHERE run_id=?1 AND parent_tool_call_id IS NULL AND desktop_stage IS NOT NULL",
         )?;
         let mut rows = query.query([run])?;
@@ -171,6 +172,16 @@ impl Accumulator {
             };
             self.tools.insert(row.get(0)?, (state, false));
             let count: usize = row.get(4)?;
+            // Use the current row. A later text result clears the absence of
+            // output even when it cannot establish a terminal status.
+            if state == Outcome::Unknown
+                && super::declares_gap(
+                    row.get::<_, Option<String>>(5)?.as_deref(),
+                    "missing_tool_result",
+                )
+            {
+                self.missing_desktop_results += count;
+            }
             self.report.tools.logical_calls += 1;
             self.report.tools.unlinked_attempts += count;
             self.tool_result(run, state, count, row.get(2)?, row.get(3)?);
@@ -442,8 +453,12 @@ mod tests {
     fn attempt_times_use_the_member_key_and_keep_every_stated_time() {
         let run = "run_01k6z8f7q2w9x4m3n5p6q7r8sa";
         let anchor = |name: &str| PublicAnchor::derive("art-test", name);
+        use crate::codex_meter::{self as meter, Primary, Reading, Scope};
+        let scope = Scope::root("test", "thread", Primary::Native);
+        let owner =
+            crate::outcomes::scope(&scope.instance, &scope.native_thread, &scope.native_thread);
         let attempt = |name: &str| Fact::ToolAttempt {
-            scope: anchor("scope"),
+            scope: owner.clone(),
             call: anchor(&format!("call-{name}")),
             attempt: anchor(name),
             request: None,
@@ -465,6 +480,21 @@ mod tests {
         .map(|f| ExecutionFact::Outcome(Box::new(f)).event(run, 5))
         .collect();
         let mut db = TelemetryDb::open_in_memory().unwrap();
+        assert_eq!(db.ingest_events(&events).unwrap_err(), "invalid_tool_scope");
+        let rollout = ExecutionFact::CodexMeter(Box::new(meter::Fact {
+            launch: scope.launch("process"),
+            scope,
+            reading: Reading::Rollout {
+                requests: vec![meter::Request {
+                    ordinal: 1,
+                    response: anchor("response"),
+                    fields: [Some(0); crate::usage::FIELDS],
+                    remote_compaction: false,
+                }],
+            },
+        }))
+        .event(run, 4);
+        db.ingest_events(&[rollout]).unwrap();
         db.ingest_events(&events).unwrap();
         let mut times = db.attempt_times(run).unwrap();
         assert_eq!(times.len(), 2);

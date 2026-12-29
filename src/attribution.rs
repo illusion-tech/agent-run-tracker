@@ -375,6 +375,24 @@ impl Run {
         self.host(id).map(|m| m.runtime_id.clone())
     }
 
+    /// A host declaration alone cannot supply the source of a tool.
+    /// The original request's digest is retained in its immutable seed.
+    pub(crate) fn bound_hosts(&self) -> Result<impl Iterator<Item = &HostedMember>> {
+        for host in self.hosts.values() {
+            if !self.header.t3 {
+                return Err("host_mismatch");
+            }
+            let seed = self
+                .seeds
+                .get(&host.record_id)
+                .ok_or("missing_hosted_member")?;
+            if seed.tool || seed.origin != host.record_digest || !host.valid_shape() {
+                return Err("invalid_hosted_member");
+            }
+        }
+        Ok(self.hosts.values())
+    }
+
     pub(crate) fn host(&self, id: &str) -> Option<&HostedMember> {
         let seed = self.seeds.get(id)?;
         if let Some((thread, _)) = seed.attempt.as_ref().and_then(|a| {

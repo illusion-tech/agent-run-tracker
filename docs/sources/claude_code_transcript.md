@@ -408,9 +408,10 @@ requests and missing tool results when both occur.
   request that runs the import is still in flight. The reason also covers the
   requests that the Run makes after the import, up to its end, which are not
   collected either. `run_ended` records it beside `missing_response_records`, so
-  the exact totals stay unknown too, but `art report doctor` and the summary
-  count the Run apart from the gaps, as one that misses nothing but lower
-  bounds.
+  the exact totals stay unknown too. If that confirmed tail also holds
+  pending tools, `run end` retains `pending_tool_result` alongside the
+  response gap. Completed tool intervals then prove a lower bound. A
+  tail without additional gaps appears separately in doctor and summary.
 - What was the tail of an earlier content may sit in the middle of a later one,
   so a range read at an earlier content counts only once it is imported again.
   For this check the import records its counts and the flag for the file and
