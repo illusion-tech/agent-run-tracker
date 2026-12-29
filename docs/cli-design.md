@@ -1,10 +1,17 @@
 # `art` CLI design
 
-This is the reference of the `art` command line in this source tree. Builds
-of the same version can differ, so [`art version`](#build-origin) reports the
-commit a build comes from. For a workflow that you can carry to other
-repositories, see the
-[Agent Run Tracker Skill](../skills/agent-run-tracker/SKILL.md).
+Use the [command tree](#4-command-tree) for syntax or the
+[portable Skill](../skills/agent-run-tracker/SKILL.md) for the end-to-end
+workflow. Check [`art version`](#build-origin) when builds differ.
+
+| I want to… | Start here |
+| --- | --- |
+| Configure a project or recover a worktree | [Destination](#destination-and-configuration) · [Active Run](#startup-and-failure-recovery) · [Pinned release](#pinned-release) |
+| Record a session | [Start](#start-a-run) · [Select a source](#log-ingestion-art-ingest) · [Preview](#preview-identity-and-selection) · [End](#end-a-run) |
+| Switch T3 engines or recover missed work | [T3 timeline](#collect-a-t3-task-across-engines) · [Handoff](#hand-off-a-worktree) · [Backfill](#register-missed-work) |
+| Investigate a partial report | [Coverage](#effective-coverage) · [Pending records](#pending-records) · [Rejected evidence](#evidence-rejection-codes) |
+| Check who did the work | [Members](#member-attribution-and-corrections) · [Reviews](#work-results-and-handoffs) · [Comparisons](#comparing-work-items) |
+| Share records | [Validation](#validation) · [Synchronization](#synchronization-art-sync) · [Publication](#publication-art-publish) |
 
 > **Contract boundary.** The normative telemetry data contract (event schema,
 > Run ID format, token normalization, deduplication and public redaction) is
@@ -1219,8 +1226,9 @@ configuration, repository, installed harness, credentials or log. It reports
 | Registered, without a matching source | Exit code `0`, `supported: false` and empty `sources` |
 | Registry cannot be loaded | Exit code `1` |
 
-The optional `--runtime` narrows the result to one registered engine. Unknown
-engines exit with code 2. A registered pair without a reader succeeds with
+ART reads selected files and exports on demand. It runs no background
+collector. Use `--runtime` to select one registered engine. An unknown
+engine exits with code 2. A registered pair without a reader succeeds with
 empty `sources`. A source's `runtime_id` describes a supported combination.
 `version_target` names the field that receives the native version when
 available. Both fields can be null. When present, `guarded_import` lists
@@ -1347,15 +1355,16 @@ art --json ingest inspect codex --file "$log" --harness t3tools/t3code/desktop -
 art --json ingest inspect antigravity --file "$transcript" --harness t3tools/t3code/desktop --runtime google/antigravity --source-anchor "$session" --from-step 3 --to-step 7
 ```
 
-These two T3 previews require explicit files. An unbound import into a T3
-Run fails with `unverified_host_selection`. To bind native requests, see
-[guarded T3 imports](#guarded-t3-imports).
-T3 accepts the Codex App Server session format and the Antigravity
-transcript. An `exec --json` stream belongs to the direct Codex CLI path.
-The T3 harness alone can record a Run even when the runtime is unknown.
-Use [the T3 timeline](#collect-a-t3-task-across-engines) for Claude Code
-or a switch of root engine. A direct transcript import cannot assign
-requests to a T3 Run.
+For T3, choose a route before importing. An unbound import into a T3
+Run fails with `unverified_host_selection`. A Run can record the T3
+entry point even when its runtime is unknown.
+
+- Use [the task timeline](#collect-a-t3-task-across-engines) for Claude
+  Code or a switch of root engine. A direct transcript import cannot
+  assign requests to a T3 Run.
+- The [guarded T3 previews](#guarded-t3-imports) above require an
+  explicit Codex App Server session file or Antigravity transcript.
+  An `exec --json` stream belongs to the direct Codex CLI path.
 
 **Codex.** Both Codex sources report the `source` they identified. A nonempty
 log that is unrecognized or mixed exits with code `2`. A recognized log with no
@@ -1619,13 +1628,12 @@ ordinary preview and leave the measurements unassigned.
 
 #### Collect a T3 task across engines
 
-Use `ingest capabilities --harness t3tools/t3code/desktop` and check
-`timeline.schema_version = 5`. Start or identify one ART Run for each
-consecutive stretch of the same engine, provider instance and native
-session. Restarting the session or switching back to an earlier engine
-starts another Run. Keep the same verified
-work items on all targets. A model change in a continuing native session
-can stay on the same Run. Handle delegations separately.
+For each [T3 engine](adapters.md#hosting-a-native-engine), check
+`sources[].timeline.schema_version = 5`. Use one ART Run per continuous
+stretch of the same engine, provider instance and native session.
+A restart or a return to an earlier engine starts another Run. A model
+change within a continuing session can stay on the same Run. Keep the
+same verified work items on all targets. Handle delegations separately.
 
 ```sh
 art --json --repo "$repo" --data-repo "$data" ingest t3 \
@@ -2041,7 +2049,7 @@ cannot be verified, retain the gap.
 
 #### Independent request evidence
 
-On builds with `ingest evidence --help`, supply one authorized local export
+Use `art ingest evidence` with one authorized local export
 for an existing T3 Run. A verified Codex CLI process meter also supports
 outcomes on its bound thread and native requests. Keep the export outside
 the data repository. Specify the dataset, data repository and Run.
@@ -3806,10 +3814,3 @@ records, never the declaration, and `validate --base` reports any change to it
 With `--json`, application errors are objects on stderr whose `kind` is
 `runtime` or `validation`. Invalid arguments also produce a validation
 diagnostic. Check the diagnostic locally, and stop publication on any error.
-
-## 6. Not built
-
-- `art wrap -- <CMD>...`: a subprocess wrapper that starts and ends a Run and
-  imports the output of the child harness when it exits.
-- `art listen-otel`: a local OTLP/HTTP collector endpoint for real-time
-  streaming from harnesses that support OTel.

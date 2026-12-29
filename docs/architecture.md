@@ -1,21 +1,25 @@
 # Architecture & Data Flow
 
-This document describes the internals of `agent-run-tracker` (`art`): its
-modules, the storage invariants, how reports add up usage, the redaction gate,
-the mapping of commits after a rebase, the identity and write model, and
-publication. Command syntax is in the [CLI design](cli-design.md), and the
-format of each source is on its page in the [adapter guide](adapters.md).
+Follow a record from a [source file](adapters.md) to a report or a
+published dataset. See the [CLI guide](cli-design.md) for commands and
+the [upgrade guide](compatibility.md) for changes to existing reports.
+
+| Question | Where to look |
+| --- | --- |
+| What goes into Git? | [Storage](#2-core-storage-invariant-jsonl-is-the-sole-source-of-truth) · [Redaction](#4-redaction-gate-redactionrs) · [Publication](#7-publication-publishrs) |
+| Which measurements count? | [Usage bounds](#32-usage-bounds--parentchild-scopes) · [Tools](#33-tool-time-accounting) · [Prices](#35-read-only-pricelist-cost-recomputation-pricingrs) · [Requests](#37-request-membership) |
+| What makes a replay safe? | [Record identities](#62-source-anchor-and-record-identity) · [Transactions](#64-write-and-projection-transactions) · [Multiple sources](#69-multi-source-merge) |
+| Where does a commit link point after a rebase? | [Rebase mapping](#5-deterministic-rebase-sha-backfill-git_syncrs) · [Run links](#run-links-across-branch-rebases) |
 
 Code comments and error messages cite the sections below by number, so a number
 stays with its subject.
 
 ## 1. Module Layout
 
-The workspace holds two crates. `agent-run-registry`, in `registry/`, embeds
-the harness registry, the model registry and the public reference pricelist,
-with their integrity rules and strict lookup ([Harness and Model
-Registries](registry.md)). `agent-run-tracker`, in `src/`, is a library and the
-`art` binary built on it.
+The workspace holds two crates. `agent-run-registry` embeds the
+[harness, runtime and model registries](registry.md) and the public
+reference pricelist. It checks data integrity and exact ID matches.
+`agent-run-tracker` provides the library in `src/` and the `art` binary.
 
 Records, identity and rules:
 
@@ -673,9 +677,9 @@ the registry does not hold, such as a harness's own name for an internal call
 decision.
 
 The registry holds canonical IDs taken from models.dev (MIT), local
-registrations and aliases, each with its source. [Harness and Model
-Registries](registry.md) states how a model is registered and how the snapshot
-is refreshed. A registry change changes reports only, never records.
+registrations and aliases, each with its source. The [model registry guide](registry.md#3-model-registry)
+explains registration and snapshot updates. Resolving an ID with a newer
+registry can change the report while the recorded value stays intact.
 
 ### 3.5 Read-Only Pricelist Cost Recomputation (`pricing.rs`)
 

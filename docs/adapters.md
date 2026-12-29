@@ -12,13 +12,28 @@ is [Log Ingestion in the CLI design](cli-design.md#log-ingestion-art-ingest).
 
 ## Hosting a native engine
 
-Verify the entry surface and engine separately with
-`ingest capabilities --harness <ID> --runtime <ID>`. T3 Code Desktop
-can preview an explicitly authorized Codex App Server session log or
-Antigravity transcript. Both expose `guarded_import` for
-[bounded requests](cli-design.md#guarded-t3-imports). Check the execution
-evidence and the selected native members separately. Neither combination
-enables directory discovery. Direct imports keep their existing interfaces.
+T3 Code Desktop is the entry point. The engine determines which native
+log to supply. Check each engine used in the task, for example with
+`art --json ingest capabilities --harness t3tools/t3code/desktop --runtime openai/codex`.
+This reads no logs. T3 requires explicitly selected files and offers no
+directory discovery.
+
+| Runtime ID | File for [`art ingest t3`](cli-design.md#collect-a-t3-task-across-engines) | Other supported selections |
+| --- | --- | --- |
+| `openai/codex` | Native session JSONL and matching T3 activity | [One root turn](cli-design.md#select-a-codex-turn-from-t3) or a [verified launch](cli-design.md#import-a-verified-launch) |
+| `anthropic/claude-code` | Main session transcript | Use the task timeline even for one segment. |
+| `google/antigravity` | Planner transcript and, when needed, the full transcript and [ACP server log](sources/antigravity_transcript.md#steps) | [Verified launch](cli-design.md#import-a-verified-launch) |
+
+Check `sources[].timeline.schema_version = 5` for all three. For Antigravity
+with ACP receipts also check `timeline.acp_log_index`. Timeline and launch
+versions describe the private inputs. Public records use schema v3.
+
+For [guarded imports](cli-design.md#guarded-t3-imports), read
+`sources[].guarded_import`. Codex supports launch versions 1, 3 and 4.
+Antigravity supports 1 and 2. Codex turn selection needs `turn_evidence`.
+Check `sampling_versions`, `history_versions` and `code_mode.runtime_version`
+independently. Mixed tool ranges require `native_tools = "scoped_attempts"`.
+Cross-source tool matching needs `desktop_call = "codex-desktop-tools-1"`.
 
 When the launch proves the native scope but the acting agent is unresolved,
 use the explicit `unassigned` path described in the guarded import contract.
@@ -27,9 +42,10 @@ The original adapter still owns the native key and all late results.
 A changed task assignment does not authorize a second import.
 
 The separate [evidence reader](cli-design.md#independent-request-evidence)
-accepts an authorized projection from an independent inventory or a
-matched OpenAI response. It can also record [tool attempts and retry edges](cli-design.md#request-outcomes-and-retries)
-within a verified scope. It has no locator, network access or ability to
+can attach an independent inventory, a matched OpenAI response,
+[tool attempts and retry edges](cli-design.md#request-outcomes-and-retries),
+[assignment corrections](cli-design.md#member-attribution-and-corrections)
+or [work results](cli-design.md#work-results-and-handoffs) to verified work. It has no locator, network access or ability to
 create requests. The launch evidence file binds a selection and cannot
 serve as its own complete inventory. For Antigravity, accept an independently
 matched [Gemini response](sources/antigravity_transcript.md#provider-model-evidence)

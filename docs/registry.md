@@ -1,84 +1,54 @@
 # Harness, Runtime and Model Registries
 
-ART carries separate registries for harnesses, execution runtimes and
-models, and a list of public reference prices for the models. They are the one
-source of this data for `art` and for every project that checks IDs, such as
-LaneFlow's `Harness` / `Model` commit trailers. No consumer keeps a registry or
-registrations of its own.
+ART embeds its registries in `agent-run-registry`. Lookup is offline.
+The CLI and downstream consumers such as commit validators see the
+snapshot in the release they pin. Use the same release locally and in CI.
 
-An ID that a person or an agent declares is never free text: it must be
-registered, exactly as the registry spells it. A case variant, a display name,
-an alias or a hint is never accepted in its place. A check never rewrites a
-value; it can only point to candidates that the declarer must verify.
-
-The data belongs to the `agent-run-registry` crate of this repository:
-
-| File in `registry/data/` | Content |
-| --- | --- |
-| `harness-registry.json` | [Harness IDs](#2-harness-registry) and hints |
-| `runtime-registry.json` | [Execution engine IDs](#25-runtime-ids) and hints |
-| `model-registry.json` | [Model IDs](#3-model-registry) and aliases |
-| `pricelist.json` | [Public reference prices](#4-public-reference-pricelist-pricelistjson) |
-
-The files are versioned with ART, embedded in the build and read without network
-access, so every check of one release sees the same data. A registration or a
-price reaches a consumer through the next ART release that the consumer adopts.
+| Question | Example | Data under `registry/data/` |
+| --- | --- | --- |
+| Where did the user interact with the agent? | `t3tools/t3code/desktop` | [Harnesses](#2-harness-registry) in `harness-registry.json` |
+| Which engine ran the work? | `openai/codex` | [Runtimes](#25-runtime-ids) in `runtime-registry.json` |
+| Which model did the provider report? | `openai/gpt-6.3-astra` | [Models](#3-model-registry) in `model-registry.json` |
+| Which public rate applied on the request date? | USD per million tokens | [Prices](#4-public-reference-pricelist-pricelistjson) in `pricelist.json` |
 
 ## 1. Where IDs Are Checked
 
-| Value | Declared or observed | Check |
-| --- | --- | --- |
-| `art run start --harness`, `art run restore --harness` | Declared | Rejected before any write unless the harness registry holds the exact ID. |
-| `harness_id` of a Run's `run_started` record | Declared at `run start` | `art validate` fails a Run that names an unregistered harness (`unregistered_harness`). |
-| `art run start --runtime` and `root_runtime_declared` | Declared for the root agent | Both start and validation require an exact runtime ID. |
-| `run_registration` | Worktree transfer or retrospective session receipt | The new Run uses an exact registered harness and an optional registered root runtime. A session anchor cannot select a model or prove measured usage. |
-| `t3_run` | A launch in an explicit T3 task interval | Each measured launch must agree with its Run's root engine and provider instance. A measured owner change ends a segment. Antigravity planner witnesses can constrain other imports without measuring additional work. |
-| `planner_origin` | Opaque Antigravity tool and user-input references | One tool identifies one native step. Mapped T3 messages and selected steps must share an input interval. One interval cannot identify different launches across imports. |
-| `planner_binding` | A verified Antigravity response and optional ACP send | Bind the response to a single step in its session. A send cannot identify two launches. |
-| `hosted_member` | An independent launch or T3 activity item matched to a native request | The declared engine must match the selected reader and the native key. Only root work is constrained by the root declaration. |
-| `codex_meter` | A verified direct `openai/codex/cli` process running `openai/codex` 0.179.0 | Both native formats can describe one process. Its primary source establishes neither a different entry surface nor a provider model. |
-| `codex_sampling` | Configuration and client selection on a bound Codex 0.179.0 or 0.180.0 request | Resolve each layer independently. A missing selection stays unknown even if the adapter found a turn model. |
-| `member_change` | Independent evidence for a fixed request or tool attempt | Check the original owner, target Run and declared dataset. Reassignment never substitutes an engine, provider model or commit identity. |
-| `backfill_import` | Verified JSONL import | Receipt and record digests bind measurements to one retrospective registration. They declare no model or amount. |
-| `work_result` | Independent observation of an output or handoff | Resolve the original members and any other endpoint in the declared dataset. A verdict cannot change the executing agent or establish a provider model. |
-| `gemini_response` | A GenerateContent response matched to one Antigravity planner step | Resolve `modelVersion` through the embedded registry. Retain disagreements and withhold the disputed estimate. |
-| `planner_usage` | Later usage for a bound Antigravity step | Check the subject and any predecessor. A usage revision cannot establish a model or change the runtime. |
-| `run_inventory` | Independent enumeration of a closed Run | Check the root, interval and active sets after explicit supersessions. Inventory membership cannot supply usage or execution identity. |
-| `outcome` | A bound request or a scoped tool attempt | Only the matching runtime and subject support a result. A result cannot establish a model, entry surface or usage. |
-| `openai_response` | A provider receipt for one bound response | Canonicalize the reported model through the embedded registry. Different canonical IDs at this layer withhold model attribution and reference pricing for that request. |
-| Model name in a request record (`raw_model_id`) | Observed: what the upstream log wrote | Never rejected. Reports name the model by the registry (architecture section 3.4) and list `unregistered_models`; `art report doctor` lists them as models to register. |
-| A consumer's own value, such as a commit trailer | Declared | Strict lookup: the exact ID, or an error with candidates. Whether to reject is the consumer's decision. |
-
-A strict lookup reports candidates from case-insensitive matches of
-registered IDs, from hints (harnesses and runtimes) and from aliases and model names
-without their lab (models). It lists every candidate and never picks one.
-
 ### Query the embedded registries
 
+Use `lookup` to find candidates. Verify the actual session before using
+`check`. The three identity flags work separately or together.
+
 ```sh
-art --json registry lookup --harness "MiniMax Code" --model MiniMax-M4
-art --json registry lookup --runtime Codex
+art --json registry lookup --harness "T3 Code" --runtime Codex
 art --json registry check --harness t3tools/t3code/desktop --runtime openai/codex
-art --json registry check --harness minimax/minimax-code/desktop --model minimax/MiniMax-M4
+art --json registry check --model openai/gpt-6.3-astra
+art --json registry pricelist --model openai/gpt-6.3-astra --date 2026-12-29
 ```
 
-`lookup` finds candidates, here from a harness hint and a model short name.
-`check` accepts only exact IDs. Verify the actual session before you use a
-candidate. Each command accepts the three options separately or together and needs no
-worktree, ART configuration, a data repository or a network connection. Compare
-`registry_version` with the release that the consuming project pins.
+Only `exact` is valid for declarations. A case variant, display name, hint,
+alias or short name can produce candidates. ART lists all strict candidates
+in ID order. If a model alias also matches a short name, the result reports
+`alias` and includes both sets. With no strict suggestions, `lookup` can
+search fragments. It never chooses a candidate. See the
+[CLI response and exit codes](cli-design.md#registry-discovery-and-checks).
 
-- Only the match `exact` is valid for a declaration.
-- `lookup` reports all strict suggestions in ID order. Where an alias also
-  matches a short name, the reason is `alias` and both sets of IDs are included.
-- Without suggestions, `lookup` can search a fragment of an ID or of a harness
-  display name. A fragment of a family name never selects a model.
-- For harnesses, `harness.adapters` lists the readers that this build ships for
-  each candidate ID, possibly none. It comes from the
-  [capability query](cli-design.md#log-ingestion-art-ingest). It neither affects
-  registration nor probes the local machine.
+### Declarations and observations
 
-See the [CLI output](cli-design.md#registry).
+- **Run and commit declarations.** `run start` and `run restore` require an
+  exact harness. Validation rejects an unregistered `run_started.harness_id`.
+  Check an optional root runtime independently. Consumers decide whether
+  to reject a commit trailer. A valid spelling alone proves no execution.
+- **Native logs.** Preserve the observed `raw_model_id` even if the model
+  is unknown. Reports can resolve an alias or show `unregistered_models`.
+  Use `art report doctor` to find missing registrations. Do not substitute
+  a family name, configured model or price.
+- **Hosted requests.** A registration, file path, inventory or tool result
+  cannot prove a provider model. Resolve matched OpenAI and Gemini receipts
+  separately. Conflicting provider identities withhold attribution and
+  reference pricing. See [request evidence](cli-design.md#independent-request-evidence).
+- **Readers.** `harness.adapters` lists candidate readers. A registered
+  surface may have none. Query [engine capabilities](adapters.md#hosting-a-native-engine)
+  for the source file, selectors and proof needed for a particular import.
 
 ## 2. Harness Registry
 
@@ -169,44 +139,21 @@ prove which session, model or tool was actually used.
 
 ### 2.5 Runtime IDs
 
-An execution engine uses `publisher/product`, with the same slug, hint,
-display name and dated HTTPS source rules as a harness. Check its own
-registry. A model vendor, a file format or a harness ID alone gives no
-evidence of which runtime executed a request. The registered engines are
-`anthropic/claude-code`, `google/antigravity` and `openai/codex`. Adding a source combination requires
-a separate reader and capability check.
+A runtime uses `publisher/product` with the same slug, hint, display-name
+and dated HTTPS source rules as a harness. Check the runtime registry
+independently. Trimming a surface from a harness ID cannot prove which
+engine executed a request.
 
-In reports, `metric_coverage.harness` counts Runs with an identified
-entry point. `runtime` counts measurements with a known execution engine.
-`model` counts attributable measurements. For hosted requests use
-`provider_model` to check provider-reported evidence. A configured or
-requested model alone cannot supply a missing provider identity. The
-registry does not assign unaccounted usage to any model.
+For example, all segments of a T3 Code Desktop task use the harness
+`t3tools/t3code/desktop`. When the root engine changes, start a new Run
+with its actual runtime. The [adapter guide](adapters.md#hosting-a-native-engine)
+lists supported combinations and the capabilities each needs. Adding a
+registry entry alone does not add a reader.
 
-For T3 Code Desktop use `t3tools/t3code/desktop` only after verifying the
-actual surface. The hints `T3 Code` and `T3 Code Desktop` require confirmation.
-No web surface is registered for this product. Commit trailers keep their
-existing meaning and spelling.
-
-Check the reader separately with `ingest capabilities`. For this surface
-`guarded_import.launch_versions` advertises versions 1, 3 and 4 for Codex
-and versions 1 and 2 for Antigravity. Check `timeline.schema_version`
-for version 5 across all three engines. Claude Code uses `ingest t3`
-exclusively on this host. The numbers describe private
-launch formats. They are independent of the registry and public event
-schema versions. For mixed Codex ranges check for
-`guarded_import.native_tools = "scoped_attempts"` in addition to the
-launch version. For cross-source call identity check
-`guarded_import.desktop_call = "codex-desktop-tools-1"`.
-Consumers must join each such digest to its native attempt before
-checking uniqueness within the provider instance, session and thread.
-For version 4 check `guarded_import.turn_evidence`
-before [selecting a Codex turn](cli-design.md#select-a-codex-turn-from-t3).
-The reader needs a projection of the host activity and an explicit
-native file. Check `sampling_versions`, `history_versions` and
-`code_mode.runtime_version` independently under `guarded_import`. For
-Antigravity with ACP receipts check `timeline.acp_log_index`. Session
-discovery stays disabled.
+In [metric coverage](cli-design.md#effective-coverage), `harness` counts
+Runs with an identified entry point. `runtime` and `model` count attributable
+measurements. Use `provider_model` to check provider-reported evidence
+on hosted requests.
 
 ## 3. Model Registry
 

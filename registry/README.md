@@ -1,49 +1,64 @@
 # agent-run-registry
 
-Canonical harness, runtime and model IDs of AI coding agent runs, and public reference
-prices of the models. This crate is the one source of this data for
-[`agent-run-tracker`](https://github.com/illusion-tech/agent-run-tracker)
-(`art`) and for every project that checks the IDs, such as commit trailers that
-name the harness and model of a change.
+Use this crate to validate declarations such as Git commit trailers and
+to look up public model prices. It embeds the same data as the matching
+version of [ART](https://github.com/illusion-tech/agent-run-tracker).
+All lookups work offline. For consistent results, pin the same version
+in the CLI and the consumer.
 
-- **Harnesses**: `<publisher>/<product>/<surface>`, such as
-  `openai/codex/desktop`, each registered with a display name and dated
-  sources, plus hints for display names.
-- **Runtimes** use `<publisher>/<product>`, such as `openai/codex`. Query
-  `agent_run_registry::runtimes()` independently of the harness. The
-  registry never derives one ID by trimming another.
-- **Models**: `<lab>/<model>`, such as `anthropic/claude-opus-5-5`: a
-  snapshot of the [models.dev](https://models.dev) catalog, local
-  registrations with sources, and aliases.
-- **Pricelist**: public API list prices in USD per 1M tokens (`input`,
-  `cache_read`, `cache_write` and `output`) for registered models, each with the
-  day it took effect and its source.
+## Check an identity
 
-A declared ID must be registered exactly. `check` accepts only the exact ID
-and otherwise lists candidates (case variants, hint or alias targets) that
-the declarer verifies; it never accepts or rewrites them.
+A T3 session can run several engines and models. Check each identifier
+independently against evidence from the session.
+
+| Registry | What it identifies | Example |
+| --- | --- | --- |
+| `harnesses()` | Entry point, including the surface | `t3tools/t3code/desktop` |
+| `runtimes()` | Engine executing the work | `openai/codex` |
+| `models()` | Model, including its variant | `openai/gpt-6.3-astra` |
 
 ```rust
-let harnesses = agent_run_registry::harnesses()?;
-if let Err(unregistered) = harnesses.check("Codex") {
-    // `Codex` is a hint: every registered surface of the product.
-    assert!(unregistered.candidates.contains(&"openai/codex/cli".to_owned()));
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    use agent_run_registry::{harnesses, models, runtimes};
+
+    harnesses()?.check("t3tools/t3code/desktop")?;
+    runtimes()?.check("openai/codex")?;
+    models()?.check("openai/gpt-6.3-astra")?;
+
+    // A display name can suggest several surfaces.
+    let hint = harnesses()?.check("Codex").unwrap_err();
+    assert!(hint.candidates.iter().any(|id| id == "openai/codex/cli"));
+    Ok(())
 }
 ```
 
-`pricelist` returns the price in effect on a given day:
+Only an exact registered ID passes `check`. An alias, case variant or
+hint can suggest candidates. Verify the intended ID before using it.
+
+## Find the rate for the request date
+
+The price list uses USD per million tokens. The date is in UTC. Each
+entry gives the effective date, source and separate rates for input,
+cache reads, cache writes and output. A missing entry or rate leaves
+the relevant cost unknown.
 
 ```rust
-let prices = agent_run_registry::pricelist()?;
-if let Some(price) = prices.lookup("anthropic/claude-opus-5-5", "2026-12-21") {
-    println!("{:?} USD per 1M output tokens", price.entry.output);
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let prices = agent_run_registry::pricelist()?;
+    let price = prices.lookup("tencent/hy4.1-flash", "2026-12-29");
+    match price.and_then(|p| p.entry.output) {
+        Some(rate) => println!("{rate} USD per million output tokens"),
+        None => println!("Output price unknown"),
+    }
+    Ok(())
 }
 ```
 
-The data is embedded in the build and read without network access. A file that
-breaks its integrity rules fails to load. To register a harness or a model, or to
-add a price, follow the
-[registration rules](https://github.com/illusion-tech/agent-run-tracker/blob/main/docs/registry.md)
-and open a pull request. The data is usable from the release that includes it.
+## Update the data
 
-Model data: [models.dev](https://github.com/anomalyco/models.dev) (MIT).
+Follow the [registration and pricing rules](https://github.com/illusion-tech/agent-run-tracker/blob/main/docs/registry.md)
+and open a pull request. New entries become available in the release
+that includes them. A registry that fails its integrity checks returns
+a load error.
+
+The model catalog comes from [models.dev](https://github.com/anomalyco/models.dev) (MIT).
