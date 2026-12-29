@@ -277,3 +277,6 @@ help-run-backfill = 预览或确认历史漏记工作的追溯登记。保留当
 arg-run-backfill-evidence-file = 会话、工作项和来源区间的私有凭据，须指定 --repo 和 --data-repo。
 arg-run-backfill-file = 凭据指定的私有 JSONL 来源。
 arg-run-backfill-expect-selection = 只读预检得到的补录选区。
+backfill-source-mismatch = 请核对本次补录的原始 JSONL 内容、换行符和会话
+backfill-position-mismatch = 请使用登记行范围内的 Codex 原始序号
+backfill-jsonl-required = 请提供本次补录的原始 JSONL 文件

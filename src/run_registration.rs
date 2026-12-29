@@ -59,7 +59,17 @@ struct Request<D> {
 
 fn error(cli: &GlobalOpts, code: &'static str) -> CliError {
     let reason = cli.error_message(code.to_owned(), |lang| {
-        format!("{} ({code})", lang.text("registration-rejected"))
+        let key = match code {
+            "unverified_backfill_source" | "backfill_session_mismatch" => {
+                "backfill-source-mismatch"
+            }
+            "backfill_selection_outside_interval" | "unverified_backfill_positions" => {
+                "backfill-position-mismatch"
+            }
+            "backfill_requires_jsonl" => "backfill-jsonl-required",
+            _ => "registration-rejected",
+        };
+        format!("{} ({code})", lang.text(key))
     });
     CliError::Detailed(WriteError::Validation(reason), json!({"code":code}))
 }

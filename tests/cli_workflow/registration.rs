@@ -461,3 +461,201 @@ fn concurrent_backfills_publish_one_identity_and_leave_the_worktree_idle() {
     assert_eq!(success(read(&w, &["validate"]))["files_checked"], 1);
     assert!(!w.pointer().exists());
 }
+
+#[test]
+fn backfill_import_binds_only_the_selected_bytes_across_replay_and_rebuild() {
+    use agent_run_tracker::{schema::EventEnvelope, store::TelemetryDb};
+
+    let w = Workspace::new("history-binding");
+    w.commit();
+    success(w.start(&w.tree, "one"));
+    let pointer = fs::read(w.pointer()).unwrap();
+    let header = json!({"ordinal":0,"type":"session_meta","payload":{"id":"private-past"}});
+    let request = |n: u64| {
+        json!({"ordinal":n,"timestamp_ms":1_600_000_000_000_u64+n*1000,
+        "type":"token_usage_record","payload":{"response_id":format!("r{n}"),"model":"gpt-6-astra",
+        "usage":{"input_tokens":11,"output_tokens":3,"cached_input_tokens":0,"cache_write_input_tokens":0}}})
+    };
+    let selected = format!("{header}\r\n{}\r\n", request(1));
+    let proof = history(&w, &selected);
+    save(&w, "history.json", &proof);
+    let key = success(backfill(&w, None));
+    let hist = success(backfill(&w, key["selection"].as_str()));
+    let id = hist["run_id"].as_str().unwrap();
+    let month = hist["year_month"].as_str().unwrap();
+    let destination =
+        agent_run_tracker::write::resolve_run_file(&w.data, "demo", month, id).unwrap();
+    let prior = fs::read(&destination).unwrap();
+    let input = w.tree.join("past.jsonl");
+    let full = format!("{selected}{}\n", request(2));
+    let import = |extra: &[&str]| {
+        read(
+            &w,
+            &[
+                &[
+                    "ingest",
+                    "codex",
+                    "--file",
+                    "past.jsonl",
+                    "--run",
+                    id,
+                    "--year-month",
+                    month,
+                ][..],
+                extra,
+            ]
+            .concat(),
+        )
+    };
+    for invalid in [
+        full.replace("private-past", "private-other"),
+        full.replace("r1", "changed"),
+    ] {
+        fs::write(&input, invalid).unwrap();
+        assert_eq!(refused(import(&[])), "unverified_backfill_source");
+    }
+    fs::write(&input, &full).unwrap();
+    assert_eq!(
+        refused(import(&["--from-ordinal", "0", "--to-ordinal", "2"])),
+        "backfill_selection_outside_interval"
+    );
+    assert_eq!(
+        refused(import(&["--source-anchor", "other"])),
+        "backfill_session_mismatch"
+    );
+    assert_eq!(fs::read(&destination).unwrap(), prior);
+    assert_eq!(fs::read(w.pointer()).unwrap(), pointer);
+
+    let selection = ["--from-ordinal", "0", "--to-ordinal", "1"];
+    assert!(
+        success(import(&selection))["events_written"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    let written = fs::read_to_string(&destination).unwrap();
+    assert!(!written.contains("private-past"));
+    assert!(written.contains("backfill_import"));
+    assert_eq!(success(import(&selection))["events_written"], 0);
+    // Even an unfiltered adapter cannot see a tail outside the registered bytes.
+    assert_eq!(success(import(&[]))["events_written"], 0);
+    assert_eq!(fs::read_to_string(&destination).unwrap(), written);
+    let detail = || {
+        success(read(
+            &w,
+            &["report", "runs", &work_item("task"), "--run", id],
+        ))["runs"][0]
+            .clone()
+    };
+    let row = detail();
+    assert_eq!(row["metric_coverage"]["total_tokens"]["value"], 14);
+    assert_eq!(row["timing"]["observed_requests"], 1);
+    assert_eq!(row["timing"]["backfill_coverage"]["unverified_records"], 0);
+    assert!(
+        row["timing"]["backfill_coverage"]["verified_records"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    success(read(&w, &["validate"]));
+    success(read(&w, &["sync", "rebuild"]));
+    assert_eq!(row, detail());
+    assert_eq!(fs::read(w.pointer()).unwrap(), pointer);
+
+    // Old, otherwise valid data stays readable. Import evidence can only
+    // verify the exact previously stored rows of this registration.
+    let rows: Vec<EventEnvelope> = written
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    let (last, earlier) = rows.split_last().unwrap();
+    let mut db = TelemetryDb::open(&w.root.join("incremental.db")).unwrap();
+    db.ingest_events(earlier).unwrap();
+    let timing = |db: &TelemetryDb| db.list_runs(None, None).unwrap().remove(0).timing;
+    let unverified = timing(&db);
+    assert_eq!(unverified.diagnostics, ["unverified_backfill_usage"]);
+    assert!(
+        unverified
+            .backfill_coverage
+            .as_ref()
+            .unwrap()
+            .unverified_records
+            > 0
+    );
+    use agent_run_tracker::{
+        identity::PublicAnchor,
+        schema::{EventPayload, ExecutionFact},
+    };
+    let EventPayload::ExecutionEvidence {
+        fact: ExecutionFact::BackfillImport(receipt),
+    } = &last.payload
+    else {
+        panic!("missing receipt")
+    };
+    for wrong_registration in [true, false] {
+        let mut bad = receipt.clone();
+        let other = PublicAnchor::derive("test", "unrelated");
+        if wrong_registration {
+            bad.registration = other;
+        } else {
+            bad.records = vec![other];
+        }
+        let event = ExecutionFact::BackfillImport(bad).event(id, last.recorded_at_ms.unwrap());
+        assert!(
+            db.ingest_events(&[event])
+                .unwrap_err()
+                .contains("invalid_backfill_import")
+        );
+        assert_eq!(timing(&db), unverified);
+    }
+    assert_eq!(db.ingest_events(&rows).unwrap(), 1);
+    assert_eq!(db.ingest_events(&rows).unwrap(), 0);
+    assert_eq!(serde_json::to_value(timing(&db)).unwrap(), row["timing"]);
+}
+
+#[test]
+fn backfill_preserves_native_ordinals_without_reading_an_unrelated_prefix_or_tail() {
+    let w = Workspace::new("ordinal-subset");
+    w.commit();
+    w.declare(&w.tree);
+    let selected = concat!(
+        "{\"ordinal\":70,\"type\":\"session_meta\",\"payload\":{\"id\":\"private-past\"}}\n",
+        "{\"ordinal\":72,\"type\":\"token_usage_record\",\"payload\":{\"response_id\":\"R\",\"model\":\"gpt-6-astra\",\"usage\":{\"input_tokens\":12,\"output_tokens\":3}}}\n"
+    );
+    let mut proof = history(&w, selected);
+    proof["source"]["first"] = json!(2);
+    proof["source"]["last"] = json!(3);
+    save(&w, "history.json", &proof);
+    fs::write(
+        w.tree.join("past.jsonl"),
+        format!("outside\n{selected}outside"),
+    )
+    .unwrap();
+    let preview = success(backfill(&w, None));
+    let hist = success(backfill(&w, preview["selection"].as_str()));
+    let id = hist["run_id"].as_str().unwrap();
+    let import = |from: &str| {
+        read(
+            &w,
+            &[
+                "ingest",
+                "codex",
+                "--run",
+                id,
+                "--year-month",
+                hist["year_month"].as_str().unwrap(),
+                "--file",
+                "past.jsonl",
+                "--from-ordinal",
+                from,
+                "--to-ordinal",
+                "72",
+            ],
+        )
+    };
+    assert_eq!(refused(import("2")), "backfill_selection_outside_interval");
+    assert!(success(import("70"))["events_written"].as_u64().unwrap() > 0);
+    assert_eq!(success(import("70"))["events_written"], 0);
+    success(read(&w, &["validate"]));
+    assert!(!w.pointer().exists());
+}

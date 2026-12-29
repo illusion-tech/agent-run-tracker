@@ -795,8 +795,29 @@ Confirmation registers a fresh Run at the current time and UTC storage month.
 It leaves the active pointer untouched and the retrospective Run open for
 explicit collection and closure. Import usage with the normal adapter and the
 returned `--run` and `--year-month`, then `run end` with that same target.
-Registration adds no measured usage. Keeping the original receipt and selected
-bytes gives a repeatable result even after closure. Conflicting evidence IDs
+Registration adds no measured usage.
+
+Ordinary log import checks the original physical lines, including line
+endings, against the registered digest. It passes only those bytes to the
+adapter. Keep the original file and line positions. Changes outside the
+interval do not extend it. A change inside it, another session or a conflicting
+explicit source anchor fails before append. An adapter filter may narrow the
+selection further. Codex Desktop ordinal bounds must lie within the selected
+source ordinals. A slice starting after line one needs explicit original
+ordinals to avoid renumbering. Rotated watcher snapshots and database files
+cannot serve as registered JSONL. Handoff ranges do not limit late evidence.
+
+Each successful bound import that adds measurements appends a
+`backfill_import` receipt. Check `timing.backfill_coverage` for
+`verified_records` and `unverified_records`. These count persisted
+measurement records, including updates. Request counts and token totals
+have their own units. A hosted observation or earlier import without
+a matching receipt remains visible with `unverified_backfill_usage`.
+The registered interval cannot establish the attribution of those records.
+Do not claim a fully verified historical total while any remain unverified.
+
+Keeping the original receipt and selected bytes gives a repeatable result
+even after closure. Conflicting evidence IDs
 and overlapping backfills of the same stream fail. Correct existing published
 evidence through the corresponding append-only evidence path.
 

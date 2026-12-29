@@ -318,6 +318,7 @@ fn check_raw_event_json(raw: &Value, frozen: bool) -> Result<(), Vec<String>> {
                         Some("outcome") => crate::outcomes::KEYS,
                         Some("member_change") => crate::attribution::KEYS,
                         Some("work_result") => crate::work::KEYS,
+                        Some("backfill_import") => &["kind", "registration", "records"],
                         Some("run_registration") => &[
                             "kind",
                             "dataset",

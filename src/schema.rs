@@ -548,6 +548,8 @@ pub enum ExecutionFact {
     RootRuntimeDeclared(RootRuntime),
     /// A new registration created by an explicit handoff or retrospective receipt.
     RunRegistration(Box<crate::registration::Registration>),
+    /// Bind newly imported records to a verified historical interval.
+    BackfillImport(crate::registration::BackfillImport),
     /// An independently supplied host observation joined to a native record.
     HostedMember(Box<crate::execution::HostedMember>),
     /// Only the native turn configuration and sampling selection.

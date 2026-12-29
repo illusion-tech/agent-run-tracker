@@ -264,7 +264,9 @@ pub(crate) fn cross_run(e: &EventEnvelope) -> bool {
         || matches!(
             &e.payload,
             EventPayload::ExecutionEvidence {
-                fact: ExecutionFact::GeminiResponse(_) | ExecutionFact::PlannerBinding(_)
+                fact: ExecutionFact::GeminiResponse(_)
+                    | ExecutionFact::PlannerBinding(_)
+                    | ExecutionFact::BackfillImport(_)
             }
         )
 }
@@ -300,6 +302,8 @@ pub(crate) struct Seed {
 pub(crate) struct Header {
     #[serde(default)]
     pub(crate) registration: Option<Box<crate::registration::Registration>>,
+    #[serde(default)]
+    pub(crate) imports: crate::registration::Imports,
     #[serde(default)]
     pub(crate) registered: Option<i64>,
     #[serde(default)]
@@ -617,6 +621,7 @@ impl Run {
     }
 
     pub fn observe(&mut self, e: &EventEnvelope) -> Result<()> {
+        self.header.imports.observe(e)?;
         self.header.sample.observe(e);
         let mut request = None;
         let mut attempt = None;
