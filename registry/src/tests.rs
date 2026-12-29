@@ -306,6 +306,9 @@ mod model {
             "openai/gpt-6.1-sol",
             "xiaomi/mimo-v2.6-pro",
             "xiaomi/mimo-v2.6-pro-ultraspeed",
+            "inclusionai/ling-3.3-flash",
+            "tencent/hy4-flash",
+            "tencent/hy4.1-flash",
             "minimax/MiniMax-M4",
         ] {
             assert!(registry.check(id).is_ok(), "{id}");
@@ -549,6 +552,20 @@ mod pricelist {
         );
         // A price is never assumed before the day it took effect.
         assert!(pl.lookup("openai/gpt-6.3-astra", "2026-12-10").is_none());
+    }
+
+    #[test]
+    fn hy41_list_price_applies_only_to_the_new_model_from_its_first_verified_day() {
+        let pl = pricelist().unwrap();
+        let model = "tencent/hy4.1-flash";
+        assert!(pl.lookup(model, "2026-12-23").is_none());
+        let price = pl.lookup(model, "2026-12-24").unwrap().entry;
+        assert_eq!(price.input, Some(0.07));
+        assert_eq!(price.cache_read, Some(0.003));
+        assert_eq!(price.cache_write, None);
+        assert_eq!(price.output, Some(0.281));
+        // Tencent reused an API name. The two canonical IDs stay separate.
+        assert!(pl.lookup("tencent/hy4-flash", "2026-12-24").is_none());
     }
 
     #[test]
