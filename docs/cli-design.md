@@ -3668,3 +3668,22 @@ art --json --repo demo --data-repo DATA run handoff --evidence-file release.json
 Preview reads the specified evidence and registered data without opening a native log. Use stable, provider-qualified session IDs. A known inclusive source range yields `sealed`. Omit the range for `range_pending` when the source is unavailable. A terminal predecessor still holding the pointer yields `ended`. Keep the private file through recovery. Only blinded anchors, approved metadata and the original bounds enter the new Run. The disposition describes the time of transfer. Later results stay with the original call. Use the old `--run` and `--year-month` for guarded imports and explicit closure. The normal finalization and publication checks still apply.
 
 Confirmation locks the worktree and data repository, records a private ticket in the old pointer, writes the successor, then replaces the pointer atomically. On interruption use `run status` and repeat with the same evidence and `resume_selection`. A pending ticket blocks ordinary pointer changes. A confirmed retry after publication writes zero additional records. A changed selection before confirmation requires another preview.
+
+### Register missed work
+
+Use `run restore` for a known original Run. For previously unregistered work, select an explicit private JSONL file and an independent receipt. Use the same top-level fields and target as for handoff, with a unique evidence ID and the following replacement for `source`.
+
+```json
+{"first":1,"last":9,"sha256":"<lowercase SHA-256 of the selected bytes>","work_ended_at_ms":1796083186000}
+```
+
+```sh
+art --json --repo demo --data-repo DATA run backfill --evidence-file receipt.json --file source.jsonl
+art --json --repo demo --data-repo DATA run backfill --evidence-file receipt.json --file source.jsonl --expect-selection SELECTION
+```
+
+The bounds are inclusive, one-based physical lines, independent of any adapter ordinals. Hash the selected bytes including their existing line terminators. Each row must be a JSON object. At least one must identify the target session by `session_id`, `sessionId`, `payload.session_id` or the ID in a session metadata row. All stated session and work item identities must agree. A private, authorized projection may carry those fields when the native format lacks them. The caller is responsible for the truth of this evidence and stable session IDs across snapshots. ART cannot authenticate an operator's assertion.
+
+Omit unknown `work_started_at_ms`, `work_ended_at_ms`, `base_oid` and `output_oid` independently. Times must be attested UTC Unix milliseconds. Use full lowercase commit IDs in the current checkout. To attribute a contribution without an original trailer, the selected source must additionally contain a `commit_created` row with the exact `session_id`, `task_id` and `oid`. A commit object alone establishes existence. ART never changes Git history.
+
+Confirmation registers a fresh Run at the current time and UTC storage month. It leaves the active pointer untouched and the retrospective Run open for explicit collection and closure. Import usage with the normal adapter and the returned `--run` and `--year-month`, then `run end` with that same target. Registration adds no measured usage. Keeping the original receipt and selected bytes gives a repeatable result even after closure. Conflicting evidence IDs and overlapping backfills of the same stream fail. Correct existing published evidence through the corresponding append-only evidence path.

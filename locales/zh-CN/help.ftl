@@ -272,3 +272,8 @@ arg-run-handoff-expect-selection = 确认预览，或恢复同一笔中断的交
 handoff-pending = 交接待恢复
 registration-preview = 核对范围后重复命令并附上 --expect-selection
 registration-rejected = 请核对登记证据和运行状态
+
+help-run-backfill = 预览或确认历史漏记工作的追溯登记。保留当前工作树指针。
+arg-run-backfill-evidence-file = 会话、工作项和来源区间的私有凭据，须指定 --repo 和 --data-repo。
+arg-run-backfill-file = 凭据指定的私有 JSONL 来源。
+arg-run-backfill-expect-selection = 只读预检得到的补录选区。

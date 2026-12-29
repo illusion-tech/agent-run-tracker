@@ -186,3 +186,153 @@ fn competing_handoffs_cannot_fork_or_replace_the_winner() {
     );
     assert_eq!(success(read(&w, &["validate"]))["files_checked"], 2);
 }
+
+fn history(w: &Workspace, records: &str) -> Value {
+    use sha2::{Digest, Sha256};
+    fs::write(
+        w.tree.join("past.jsonl"),
+        format!("{records}ignored private tail\n"),
+    )
+    .unwrap();
+    json!({"schema_version":1,"dataset":"demo","task_id":work_item("task"),"evidence_id":"proof-history",
+        "target":{"session_id":"private-past","harness_id":"openai/codex/desktop","harness_version":"unknown","role":"review"},
+        "source":{"first":1,"last":records.lines().count(),"sha256":format!("{:x}",Sha256::digest(records.as_bytes()))}})
+}
+fn backfill(w: &Workspace, key: Option<&str>) -> Output {
+    let mut args = vec![
+        "backfill",
+        "--file",
+        "past.jsonl",
+        "--evidence-file",
+        "history.json",
+    ];
+    if let Some(k) = key {
+        args.extend(["--expect-selection", k])
+    }
+    w.run(&w.tree, &args)
+}
+
+#[test]
+fn backfill_preserves_unknowns_and_never_claims_an_unrelated_head_or_pointer() {
+    let w = Workspace::new("history");
+    let head = w.commit();
+    let active = success(w.start(&w.tree, "one"));
+    let pointer = fs::read(w.pointer()).unwrap();
+    let records = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"private-past\"}}\n";
+    let mut h = history(&w, records);
+    h["source"]["work_ended_at_ms"] = json!(500);
+    save(&w, "history.json", &h);
+    let pre = success(backfill(&w, None));
+    assert!(pre["scope"]["base_oid"].is_null());
+    assert_eq!(success(read(&w, &["validate"]))["files_checked"], 1);
+    let key = pre["selection"].as_str();
+    let run = success(backfill(&w, key));
+    assert_ne!(active["run_id"], run["run_id"]);
+    assert!(run["registered_at_ms"].as_i64().unwrap() > 500);
+    assert!(run["origin"]["work_started_at_ms"].is_null());
+    assert_eq!(run["origin"]["work_ended_at_ms"], 500);
+    let file = agent_run_tracker::write::resolve_run_file(
+        &w.data,
+        "demo",
+        run["year_month"].as_str().unwrap(),
+        run["run_id"].as_str().unwrap(),
+    )
+    .unwrap();
+    let text = fs::read_to_string(&file).unwrap();
+    for secret in [
+        &head,
+        "private-past",
+        "proof-history",
+        "ignored private tail",
+        "commit_linked",
+    ] {
+        assert!(!text.contains(secret));
+    }
+    let replay = success(backfill(&w, key));
+    assert_eq!(replay["written"], 0);
+    assert_eq!(replay["run_id"], run["run_id"]);
+    h["source"]["work_started_at_ms"] = json!(200);
+    save(&w, "history.json", &h);
+    assert_eq!(
+        refused(backfill(&w, None)),
+        "registration_evidence_conflict"
+    );
+    h["evidence_id"] = json!("fresh-but-overlapping");
+    save(&w, "history.json", &h);
+    assert_eq!(refused(backfill(&w, None)), "backfill_overlap");
+    assert_eq!(fs::read(w.pointer()).unwrap(), pointer);
+    assert_eq!(fs::read_to_string(file).unwrap(), text);
+    success(read(&w, &["sync", "rebuild"]));
+}
+
+#[test]
+fn backfill_validates_selected_bytes_session_and_output_before_writing() {
+    let w = Workspace::new("history-commit");
+    w.declare(&w.tree);
+    let base = w.commit();
+    let head = w.commit();
+    let records = format!(
+        "{}\n{}\n",
+        json!({"session_id":"private-past"}),
+        json!({"type":"commit_created","task_id":work_item("task"),"session_id":"private-past","oid":head})
+    );
+    let mut h = history(&w, &records);
+    h["source"]["base_oid"] = json!(base);
+    h["source"]["work_started_at_ms"] = json!(100);
+    h["source"]["work_ended_at_ms"] = json!(200);
+    for (field, value, code) in [
+        (
+            "output_oid",
+            json!(&head[..9]),
+            "unverified_backfill_commit",
+        ),
+        (
+            "output_oid",
+            json!("0000000000000000000000000000000000000000"),
+            "unverified_backfill_commit",
+        ),
+        ("output_oid", json!(base), "missing_commit_receipt"),
+        ("last", json!(3), "invalid_backfill_interval"),
+        ("sha256", json!("invalid"), "unverified_backfill_source"),
+        ("work_started_at_ms", json!(201), "invalid_run_registration"),
+    ] {
+        let mut wrong = h.clone();
+        wrong["source"][field] = value;
+        save(&w, "history.json", &wrong);
+        assert_eq!(refused(backfill(&w, None)), code);
+    }
+    h["source"]["output_oid"] = json!(head);
+    save(&w, "history.json", &h);
+    let pre = success(backfill(&w, None));
+    let key = pre["selection"].as_str();
+    assert!(!w.pointer().exists());
+    assert!(!w.runs().parent().unwrap().exists());
+    fs::write(
+        w.tree.join("past.jsonl"),
+        records.replace("private-past", "another"),
+    )
+    .unwrap();
+    assert_eq!(refused(backfill(&w, key)), "backfill_session_mismatch");
+    fs::write(w.tree.join("past.jsonl"), records).unwrap();
+    let run = success(backfill(&w, key));
+    assert_eq!(run["written"], 4);
+    assert_eq!(run["origin"]["output_oid"], head);
+    assert_eq!(run_git(&w.tree, &["rev-parse", "HEAD"]), head);
+    assert_eq!(run_git(&w.tree, &["log", "-1", "--format=%s"]), "work");
+    assert!(!w.pointer().exists());
+    success(w.run(
+        &w.tree,
+        &[
+            "end",
+            "--run",
+            run["run_id"].as_str().unwrap(),
+            "--year-month",
+            run["year_month"].as_str().unwrap(),
+            "--status",
+            "succeeded",
+        ],
+    ));
+    assert_eq!(success(backfill(&w, key))["written"], 0);
+    success(read(&w, &["validate"]));
+    success(read(&w, &["sync", "rebuild"]));
+}

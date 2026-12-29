@@ -272,3 +272,8 @@ arg-run-handoff-expect-selection = Confirm the preview or resume its interrupted
 handoff-pending = Resume handoff
 registration-preview = Review the scope and repeat with --expect-selection
 registration-rejected = Check registration evidence and run status
+
+help-run-backfill = Preview or confirm a retrospective Run for previously unregistered work. Leave the active pointer unchanged.
+arg-run-backfill-evidence-file = Private session, work item and source interval receipt. Specify --repo and --data-repo.
+arg-run-backfill-file = Private JSONL source covered by this receipt.
+arg-run-backfill-expect-selection = Confirm the backfill scope from a read-only preview.

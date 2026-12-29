@@ -403,6 +403,14 @@ enum CliAdapterKind {
 
 #[derive(Subcommand)]
 enum RunCommand {
+    Backfill {
+        #[arg(long)]
+        evidence_file: PathBuf,
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        expect_selection: Option<String>,
+    },
     Handoff {
         #[arg(long)]
         evidence_file: PathBuf,
@@ -2072,6 +2080,17 @@ fn handle_run(
             })
         }
 
+        RunCommand::Backfill {
+            evidence_file,
+            file,
+            expect_selection,
+        } => run_registration::backfill::register(
+            cwd,
+            cli,
+            &evidence_file,
+            &file,
+            expect_selection.as_deref(),
+        ),
         RunCommand::Handoff {
             evidence_file,
             expect_selection,

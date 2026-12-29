@@ -701,3 +701,18 @@ pub(crate) fn thousand_bucket(number: u64) -> String {
     let high = u128::from(low) + 999;
     format!("{low:04}-{high:04}")
 }
+
+/// A declared dataset may have no records yet. Read-only preparation must
+/// not create directories, and only absence counts as an empty history.
+pub(crate) fn existing_runs(root: &Path, dataset: &str) -> Result<Vec<PathBuf>, &'static str> {
+    validate_repo_key(dataset).map_err(|_| "invalid_member_dataset")?;
+    let repos = repos_dir(root);
+    let repo = repos.join(dataset);
+    if matches!(fs::symlink_metadata(&repo),Err(e) if e.kind()==std::io::ErrorKind::NotFound) {
+        return Ok(vec![]);
+    }
+    let mut layout = ReadLayout::new(&repos);
+    repo_sources(&mut layout, Some(&repo))
+        .map(|s| s.runs)
+        .map_err(|_| "invalid_member_dataset")
+}

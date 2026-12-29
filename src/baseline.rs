@@ -210,6 +210,13 @@ pub fn check_against_base(root: &Path, rev: &str) -> Result<BaseCheck, String> {
                         "{}: 基线中的记录被改写或删除，文件不再以基线中的记录开头 (run_record_rewritten)",
                         shown.display()
                     ));
+                } else if added_events(&base, &current)
+                    .any(|e| crate::registration::fact(&e).is_some())
+                {
+                    violations.push(format!(
+                        "{}: 已有 Run 不能事后追加登记身份 (late_run_registration)",
+                        shown.display()
+                    ));
                 } else if adds_root_declaration(&base, &current) {
                     violations.push(format!(
                         "{}: 已有 Run 不能事后追加启动声明 (late_root_declaration)",
@@ -237,21 +244,27 @@ pub fn check_against_base(root: &Path, rev: &str) -> Result<BaseCheck, String> {
     })
 }
 
-/// An append cannot retroactively declare the runtime of a published
-/// Run. Check only added lines, using the same LF boundaries as the writer.
+/// A new root declaration or registration can only ship with a new Run.
 /// The full validator handles malformed records.
-fn adds_root_declaration(base: &[u8], current: &[u8]) -> bool {
-    use crate::schema::{EventEnvelope, EventPayload, ExecutionFact};
+fn added_events<'a>(
+    base: &[u8],
+    current: &'a [u8],
+) -> impl Iterator<Item = crate::schema::EventEnvelope> + 'a {
     let previous = base.split_inclusive(|b| *b == b'\n').count();
-    current.split(|b| *b == b'\n').skip(previous).any(|line| {
-        serde_json::from_slice::<EventEnvelope>(line).is_ok_and(|event| {
-            matches!(
-                event.payload,
-                EventPayload::ExecutionEvidence {
-                    fact: ExecutionFact::RootRuntimeDeclared(_),
-                }
-            )
-        })
+    current
+        .split(|b| *b == b'\n')
+        .skip(previous)
+        .filter_map(|line| serde_json::from_slice(line).ok())
+}
+fn adds_root_declaration(base: &[u8], current: &[u8]) -> bool {
+    use crate::schema::{EventPayload, ExecutionFact};
+    added_events(base, current).any(|event| {
+        matches!(
+            event.payload,
+            EventPayload::ExecutionEvidence {
+                fact: ExecutionFact::RootRuntimeDeclared(_),
+            }
+        )
     })
 }
 

@@ -40,7 +40,7 @@ pub enum Origin {
     },
     Backfill {
         interval: Interval,
-        content: PublicAnchor,
+        source_digest: PublicAnchor,
         work_started_at_ms: Option<i64>,
         work_ended_at_ms: Option<i64>,
         output_oid: Option<String>,
@@ -189,7 +189,17 @@ pub(crate) fn check(
                     return Err("invalid_run_handoff");
                 }
             }
-            Origin::Backfill { interval, .. } => {
+            Origin::Backfill {
+                interval,
+                output_oid,
+                ..
+            } => {
+                if output_oid
+                    .as_ref()
+                    .is_some_and(|oid| !header.linked_commits.contains(oid))
+                {
+                    return Err("missing_commit_receipt");
+                }
                 intervals
                     .entry(&interval.source)
                     .or_default()
@@ -219,4 +229,49 @@ pub(crate) fn check(
         seen.extend(path);
     }
     Ok(())
+}
+
+/// Locate a confirmed proof without inventing an ID or consulting a cache.
+/// Call again under the data-repository lock before committing a new Run.
+pub fn lookup(
+    root: &std::path::Path,
+    dataset: &str,
+    evidence: &PublicAnchor,
+) -> Result<Option<(String, Registration)>, &'static str> {
+    let mut existing = None;
+    for file in crate::layout::existing_runs(root, dataset)? {
+        let text = std::fs::read_to_string(&file).map_err(|_| "unreadable_member_run")?;
+        let mut records = vec![];
+        let mut matched = false;
+        for line in text.lines().filter(|s| !s.trim().is_empty()) {
+            let e: EventEnvelope = serde_json::from_str(line).map_err(|_| "invalid_member_run")?;
+            if let Some(r) = fact(&e)
+                && &r.evidence == evidence
+            {
+                if existing.is_some()
+                    || !matches!(r.origin, Origin::Backfill { .. })
+                    || dataset != r.dataset
+                    || file.file_stem().and_then(|s| s.to_str()) != Some(&e.run_id)
+                    || file
+                        .parent()
+                        .and_then(std::path::Path::file_name)
+                        .and_then(|s| s.to_str())
+                        != Some(&r.year_month)
+                {
+                    return Err("registration_evidence_conflict");
+                }
+                existing = Some((e.run_id.clone(), r.clone()));
+                matched = true;
+            }
+            records.push(e);
+        }
+        if matched {
+            let id = &records[0].run_id;
+            if records.iter().any(|e| &e.run_id != id) {
+                return Err("invalid_member_run");
+            }
+            crate::attribution::preflight_append(root, dataset, id, &[], records.iter())?;
+        }
+    }
+    Ok(existing)
 }
