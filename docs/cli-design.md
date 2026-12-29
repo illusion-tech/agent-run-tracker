@@ -3674,6 +3674,9 @@ Run rows include a `timing` object. Look at each clock separately.
   projection. `timed_requests` counts those with usable source timestamps.
   This includes individual Claude Code transcript requests marked
   `run_self`. A Codex Desktop metadata revision updates one request.
+  The Codex process meter counts named native requests after reconciliation
+  on both incremental import and rebuild. Without a source timestamp a
+  request contributes only to `observed_requests`.
   Summaries, cumulative snapshots, turn totals and descendant records do
   not add observations. `first_observed_at_ms` and `last_observed_at_ms` bound
   available source evidence. `observation_span_ms` needs at least two timed

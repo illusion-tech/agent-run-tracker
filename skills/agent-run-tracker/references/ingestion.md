@@ -549,7 +549,9 @@ separate worktrees. Reserve parent links for actual delegation.
    attributing all measured usage to the historical interval.
    Check registration and observation times separately in `report runs`.
    Count each direct request once, including an individual Claude transcript
-   request. A metadata update or a summary adds no request. Report any gaps.
+   request. A metadata update or a summary adds no request. A native Codex
+   meter request without a timestamp counts as observed. Leave its timing
+   unknown and report any gaps.
    Do not infer effort or delivery from an administrative interval.
 
 ## Finish once

@@ -80,8 +80,27 @@ impl TelemetryDb {
             .unwrap_or_else(|| Ok(Run::default()))
     }
 
-    pub(super) fn save_scope(&self, id: &str, run: &Run) -> Result<(), String> {
+    fn timing_json(&self, id: &str, run: &Run) -> Result<String, String> {
         let sample = self.request_sample(id).map_err(sql)?;
+        serde_json::to_string(&crate::registration::Timing::from_header(
+            &run.header,
+            &sample,
+        ))
+        .map_err(|e| e.to_string())
+    }
+
+    pub(super) fn refresh_timing(&self, id: &str) -> Result<(), String> {
+        let run = self.member_scope(id)?;
+        self.conn
+            .execute(
+                "UPDATE member_scopes SET timing=?2 WHERE owner=?1",
+                params![id, self.timing_json(id, &run)?],
+            )
+            .map_err(sql)?;
+        Ok(())
+    }
+
+    pub(super) fn save_scope(&self, id: &str, run: &Run) -> Result<(), String> {
         let encoded = serde_json::to_string(run).map_err(|e| e.to_string())?;
         self.conn
             .execute(
@@ -92,11 +111,7 @@ impl TelemetryDb {
                     // revise member attribution or the selected cost basis.
                     run.changed() || run.header.registration.is_some(),
                     encoded,
-                    serde_json::to_string(&crate::registration::Timing::from_header(
-                        &run.header,
-                        &sample
-                    ))
-                    .map_err(|e| e.to_string())?
+                    self.timing_json(id, run)?
                 ],
             )
             .map_err(sql)?;

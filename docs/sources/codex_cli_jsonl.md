@@ -74,6 +74,10 @@ import to force a second measurement through.
   omitted compaction adds work only once. A disagreement withdraws
   disputed exact fields and keeps the stronger proven lower bound.
   A response inventory determines request coverage independently.
+  Run timing counts each named native request after reconciling all
+  launches, including when a predecessor arrives late. The process meter
+  supplies no request timestamps. Its requests contribute to
+  `observed_requests` and leave `timed_requests` and the span unchanged.
 - In the [controlled example](#context-compaction), the CLI endpoint
   stays at 28,336 when native evidence establishes 29,092 of work.
   The next process contributes 31,461 − 28,336 = 3,125. The two
