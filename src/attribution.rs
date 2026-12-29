@@ -220,9 +220,6 @@ pub(crate) fn check_append<'a>(
     events: impl Iterator<Item = &'a EventEnvelope>,
     datasets: Option<&Datasets>,
 ) -> Result<()> {
-    use crate::layout::{ReadLayout, repo_sources, repos_dir};
-    let repos = repos_dir(root);
-    let mut layout = ReadLayout::new(&repos);
     let mut graph = Graph::default();
     let mut run = Run::default();
     for event in events {
@@ -238,10 +235,7 @@ pub(crate) fn check_append<'a>(
         run.observe(event)?;
     }
     graph.add(owner, &run);
-    for file in repo_sources(&mut layout, Some(&repos.join(dataset)))
-        .map_err(|_| "invalid_member_dataset")?
-        .runs
-    {
+    for file in crate::layout::existing_runs(root, dataset)? {
         let id = file
             .file_stem()
             .and_then(|s| s.to_str())
@@ -310,6 +304,10 @@ pub(crate) struct Header {
     pub(crate) registered: Option<i64>,
     #[serde(default)]
     pub(crate) ended: bool,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) linked_commits: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) base_oid: Option<String>,
     pub start: Option<PublicAnchor>,
     pub(crate) parent: Option<String>,
     t3: bool,
@@ -623,14 +621,20 @@ impl Run {
         let tool = match &e.payload {
             EventPayload::RunStarted {
                 parent_run_id,
+                base_oid,
                 started_at_ms,
                 harness_id,
                 ..
             } => {
+                self.header.base_oid.clone_from(base_oid);
                 self.header.registered = e.recorded_at_ms.filter(|ms| ms == started_at_ms);
                 self.header.parent.clone_from(parent_run_id);
                 self.header.start = Some(record_digest(e));
                 self.header.t3 = harness_id == T3_DESKTOP;
+                return Ok(());
+            }
+            EventPayload::CommitLinked { original_oid, .. } => {
+                self.header.linked_commits.insert(original_oid.clone());
                 return Ok(());
             }
             EventPayload::RunEnded { .. } => {

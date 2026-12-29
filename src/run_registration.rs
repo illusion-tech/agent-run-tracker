@@ -1,5 +1,7 @@
 //! Preview never takes a writer lock. Confirmation checks the complete
 //! selection again under the same worktree -> data repository lock order as start.
+#[path = "run_backfill.rs"]
+pub(super) mod backfill;
 use super::*;
 use agent_run_tracker::{
     config::{ActiveState, active_state, current_git_dir},
@@ -164,6 +166,19 @@ impl<D: serde::de::DeserializeOwned> Request<D> {
             events.iter(),
         )
         .map_err(|e| error(cli, e))?;
+        let mut checker = agent_run_tracker::rules::RunChecker::new(&events[0].run_id);
+        for (index, e) in events.iter().enumerate() {
+            if !agent_run_tracker::rules::record_violations(e).is_empty()
+                || check_public_redaction(e).is_err()
+                || agent_run_tracker::redaction::check_raw_public_event_json(&json!(e)).is_err()
+            {
+                return Err(error(cli, "invalid_registration_record"));
+            }
+            checker.push(index + 1, e);
+        }
+        if !checker.finish().is_empty() {
+            return Err(error(cli, "invalid_registration_record"));
+        }
         let r = events.iter().find_map(registration::fact).unwrap();
         let base = match &events[0].payload {
             EventPayload::RunStarted { base_oid, .. } => base_oid,
