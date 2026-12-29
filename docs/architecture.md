@@ -684,7 +684,7 @@ Reports estimate the cost of requests that state none from the public
 The computation runs when a report is queried and changes no stored data:
 
 - Published Run files are never rewritten.
-- The projection (`CACHE_SCHEMA_VERSION = 51`) stores only the facts of the
+- The projection (`CACHE_SCHEMA_VERSION = 52`) stores only the facts of the
   records, such as `cost_basis`, `started_at_ms`, `ended_at_ms` and
   `recorded_at_ms`.
 - Version 1 link bindings (`TelemetryDb::binding_measurements`) never read the
@@ -792,9 +792,11 @@ same for every source. What the records prove depends on the source:
   nonblank response ID missing from the entire file leaves the admitting
   Run with `missing_compaction_response`, even without a usage summary.
   Each direct Desktop revision replaces the full set of missing response
-  anchors for that source and Run. The projection adds the latest counts
-  across sources. Hosted snapshots count distinct unresolved responses
-  within their owner. In
+  anchors for that source and Run. In the latest revision of each source,
+  zero means no missing response and NULL means a historical gap with
+  unknown cardinality. Add the known counts and one per Run with any
+  such historical gap. Hosted snapshots count distinct unresolved
+  responses within their owner. In
   [CLI 0.179.0](sources/codex_cli_jsonl.md#context-compaction), `turn.completed`
   counts local summarization but can omit remote compaction without a visible
   marker. A CLI reading without an exhausted matching native interval
@@ -1455,6 +1457,12 @@ skipping a duplicate, even after rebuilding or receiving later evidence.
 An exact replay adds nothing. A different declaration, including adding
 or dropping the scope, rolls back the batch. Keep the historical ID-only
 rule when neither end declares a scope.
+
+Keep a digest for each direct Desktop usage revision, even after a later
+revision replaces its contribution to the report. Compare the typed record
+including the required source anchor, adapter version and complete set of
+missing responses. Only the importing producer may differ. A conflict on
+any revision rolls back the batch on incremental import or file replay.
 
 The unordered incremental API requires the named initiations and evidence
 for each stated gap in the batch or the previous projection. Check the

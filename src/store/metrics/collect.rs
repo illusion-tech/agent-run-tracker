@@ -204,9 +204,9 @@ impl Evidence {
                     Some(code),
                 )
             {
-                // A declaration without identifiable objects counts once.
+                // A standalone declaration can name a gap without a source record.
                 let affected = match code {
-                    "missing_compaction_response" => run.missing_compactions.max(1),
+                    "missing_compaction_response" => run.minimum_missing_compactions.max(1),
                     _ => 1,
                 };
                 self.field(Field::Usage).reason(code, affected);

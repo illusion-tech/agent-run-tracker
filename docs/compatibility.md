@@ -38,7 +38,7 @@ can reject the new fields or miss their meaning. Skip publication until all
 consumers can read and validate them. Event IDs and the schema version are
 unchanged. No other event is required to end a Run.
 
-Rebuild the derived SQLite cache with `art sync rebuild` (layout 51). No raw
+Rebuild the derived SQLite cache with `art sync rebuild` (layout 52). No raw
 logs, pending files or earlier caches are needed for replay. Existing v3 files
 without the array remain valid. A historical `missing_response_records` can
 cover more than one kind of missing work. A later tool result cannot cancel
@@ -66,12 +66,22 @@ Two historical unscoped ends keep the previous ID-only replay rule.
 Direct Desktop usage revisions from `codex-desktop-0.4` enumerate missing
 compaction responses by opaque source-scoped identity. Each revision
 replaces the set, even when the selected token usage stays the same.
-A historical reason alone counts once per affected Run. Rebuilding cannot
-recover the identities. Reimport the original range from the native file
-to append evidence. A matching response outside the range can clear its
+If a Run also has older sources with only a reason, they contribute one
+additional gap together. Two known missing responses plus those older
+sources mean at least three. Rebuilding cannot recover the identities.
+Reimport each original range from the native file to append a new
+revision. A matching response outside the range can clear its
 gap without adding its tokens to that range. Keep the original markers.
 A missing or replaced reference to an outstanding response makes the
 reimport fail with `ambiguous_usage_overlap`.
+
+A Desktop usage revision is immutable. Replaying the same record from
+another producer writes zero events. Reusing a revision ID with different
+evidence returns `conflicting_desktop_usage` from `TelemetryDb::ingest_events`
+and rolls back the whole batch. The missing identities must agree even
+when the counts match or one set is empty. A 0.4 record cannot reuse the
+revision ID of a 0.3 record. Rebuilds check every revision, including
+those superseded by later evidence.
 
 Old reports can show fewer duplicate codes, additional gaps from guarded
 attempts and clearer missing or partial tool times. An open Run keeps
@@ -105,7 +115,7 @@ make that report `PartialEq` only.
 Version 0.11.0 cannot validate T3 Code Desktop or read the new
 `execution_evidence` event. Upgrade readers and validators, then move the
 data repository pin before publishing either change. Rebuild the local
-projection for layout 51. Writers refresh the derived claim catalog at
+projection for layout 52. Writers refresh the derived claim catalog at
 version 21. Released v3 events, their identities and v1 link
 bindings require no migration. A Run without an explicit root declaration
 keeps that field absent. Its models and file formats cannot establish the
@@ -202,7 +212,7 @@ revert evidence. Code Mode result decoding still requires 0.180.0.
 Existing observations retain their meaning. Re-preview the source
 before adding newly supported evidence. Require
 `guarded_import.native_tools = "scoped_attempts"` on the Codex source. The member projection stores verified thread and position
-references. Layout 51 stores admission claims for shared prefixes,
+references. Layout 52 stores admission claims for shared prefixes,
 direct and guarded tools, and planner evidence alongside per-task launch
 coverage. Rebuild even if you used an earlier development layout.
 Direct Desktop imports keep their ordinal keys. An existing ordinal
@@ -340,8 +350,8 @@ Guarded Codex locators can now include the optional digest described above.
 Rust callers using `TelemetryDb::ingest_events` must supply the original
 call before or in the same batch as any update. A T3 locator with a
 Desktop digest also requires its native attempt in that batch or a
-previous one. Rebuild development caches from layouts 43 through 50
-before importing updates. Layout 51 retains the original direct
+previous one. Rebuild development caches from layouts 43 through 51
+before importing updates. Layout 52 retains the original direct
 evidence, T3 call and attempt owners, verified rollback positions
 and the scope and digest of each identified native attempt. An orphan,
 a conflicting update or a second owner rejects the whole batch, even after

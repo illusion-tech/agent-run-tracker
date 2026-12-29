@@ -474,10 +474,14 @@ carry the adapter version `codex-desktop-0.4`.
   opaque anchors. Omit the field when none are missing. Even on a delta,
   the set replaces the previous set. A change to this set alone advances
   the revision. No raw response ID is published.
-- Earlier records may give only a reason. Rebuild counts that reason
-  once per affected Run. Reimport the original range from the source to
-  append the available evidence without editing the old record.
-- The same evidence and selection give the same revision again.
+- Earlier records may give only a reason. Count one extra gap per Run
+  while any source still has such a reason. For example, two known missing
+  responses plus a historical source mean at least three. Reimport the
+  original range of each historical source to append the available evidence.
+- The same evidence and selection give the same revision again. Replaying
+  it from a different producer is safe. The same Run, source anchor and
+  revision must agree on all other evidence, even for an empty missing
+  set. A conflict rejects the batch during import or rebuild.
 
 Preview uses only the given range. An import can also use the ranges that the
 Run already holds.
