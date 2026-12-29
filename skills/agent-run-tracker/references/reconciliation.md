@@ -499,9 +499,15 @@ art --repo "$repo" --data-repo "$data" --json ingest codex --file "$log" --run "
 Keep the original selection and the complete source prefix when checking
 for missing compaction responses. If a recorded marker is missing, recover
 the original file before retrying. A rebuild alone cannot enumerate a
-historical reason. After reimport, check `metric_coverage.requests.reasons`
-for the remaining distinct responses. Never widen the range just to
+historical reason. Check `metric_coverage.requests.reasons` after each
+reimport. The count includes one extra gap per Run with any remaining
+historical reasons from these sources. Never widen the range just to
 resolve a marker.
+
+If `conflicting_desktop_usage` is reported, stop. Two copies disagree on
+the same revision. Preserve both copies, check the published history and
+reimport the original range against the authoritative copy. Never edit
+or renumber a published revision.
 
 **Codex CLI export**
 

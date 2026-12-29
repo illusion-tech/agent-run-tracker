@@ -47,8 +47,9 @@ are described on their GitHub Release pages.
   responses now show two gaps. Keep the original markers when you
   reimport. A lost marker cannot clear a gap. A matching response can
   clear its gap even when it lies outside the range. Its tokens stay
-  outside the selection. Older files with only a reason still show one
-  affected Run until reimport.
+  outside the selection. If older sources on the same Run give only a
+  reason, they add one gap together until reimport. Two identified gaps
+  plus any such sources now show a lower bound of three.
 - **Keep open Codex Desktop calls** (#185). Direct imports now save each
   tool attempt as soon as it starts. Preview, import and task reports
   distinguish pending calls, outputs of unknown status and confirmed
@@ -139,14 +140,17 @@ are described on their GitHub Release pages.
 - **Upgrade before publishing new coverage evidence** (#186). Upgrade
   readers, validators and the data repository's CI pin before publishing
   a v3 `run_ended` with `tool_gaps` or a `desktop_usage` revision with
-  `missing_compaction_responses`. Run `art sync rebuild` for layout 51.
+  `missing_compaction_responses`. Run `art sync rebuild` for layout 52.
   When calling `TelemetryDb::ingest_events`, include the original call
   and its source bindings in the same batch or an earlier committed batch.
   An orphan result, a conflicting root runtime or a Codex CLI meter
   used as evidence for a T3 tool rejects the batch. File replay checks
   scoped declarations at their position in the file. Replaying a scoped
   end with a different declaration now rejects the entire batch with
-  `conflicting_run_end`. An exact replay still writes zero events.
+  `conflicting_run_end`. Reusing a Desktop usage revision ID with
+  different evidence also rejects the batch with `conflicting_desktop_usage`,
+  including on rebuild. An exact replay still writes zero events. Changing
+  only the importing producer on a Desktop revision is safe.
   Update Rust literals for `RunEnded`, `DesktopUsage`, transcript `Pending`
   and reports.
   See [compatibility](docs/compatibility.md#metric-coverage-and-end-declarations)
@@ -199,7 +203,7 @@ are described on their GitHub Release pages.
   projection with `art sync rebuild`. Existing Run files and links stay as
   written. Older Runs have no declared root runtime. Historical default
   statuses do not count as confirmation in the new outcome report.
-  Refresh the projection to layout 51. For member changes and work results,
+  Refresh the projection to layout 52. For member changes and work results,
   review the files and dependencies with `publish --dry-run` and confirm
   with `--expect-scope`. Keep the original cohort and acceptance snapshot.
   Compare the new member totals separately from historical Run labels.

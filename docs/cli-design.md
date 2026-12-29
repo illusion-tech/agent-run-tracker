@@ -3013,8 +3013,11 @@ For `missing_compaction_response`, count distinct missing responses per Run.
 Repeated snapshots or direct Desktop markers naming the same response
 contribute one gap. Reimporting the original range can clear a matching
 gap even if the response lies outside the range. Its tokens belong only
-to a selection that includes the response. A historical Desktop reason
-without response identities counts once per affected Run until reimport.
+to a selection that includes the response. If any Desktop sources on the
+Run still report a historical gap without response identities, add one
+for the Run to the known count. Two known missing responses and one or
+more such historical sources give a lower bound of three. Reimport each
+original range to replace its source's historical estimate.
 
 The older `request_coverage.gaps` describes the union of selected Runs.
 It can report `unexpected_members` only with a consistent inventory for

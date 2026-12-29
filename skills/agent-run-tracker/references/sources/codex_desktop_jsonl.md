@@ -96,7 +96,8 @@ range names a response absent from the whole file, ART records
 `missing_compaction_response`. Repeated markers for the same response
 count once. Each missing response keeps the total at a lower bound.
 Reimport the original range when the log grows. A response outside the
-range can clear its own gap without adding its usage. A historical
-reason counts once per affected Run until that reimport. End the Run as
-partial if evidence is still missing.
+range can clear its own gap without adding its usage. Add one to the
+known count if any source on the Run still has only a historical reason.
+This is a lower bound until you reimport each such source. End the Run
+as partial if evidence is still missing.
 Markers with no usable response ID do not establish a call.

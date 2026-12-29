@@ -813,14 +813,7 @@ fn a_legacy_compaction_gap_is_unenumerated_until_the_original_range_is_read() {
     t.json(&options(IMPORT, &["--to-ordinal", "4"]));
     t.json(&["run", "end", "--status", "succeeded"]);
     let mut events = t.events();
-    let row = events
-        .iter_mut()
-        .find(|e| e["event_type"] == "desktop_usage")
-        .unwrap();
-    row.as_object_mut()
-        .unwrap()
-        .remove("missing_compaction_responses");
-    row["provenance"]["adapter_version"] = json!("codex-desktop-0.3");
+    as_legacy_usage(&mut events);
     rewrite(&t, &events);
     let before = fs::read(&t.run).unwrap();
     let legacy = t.rebuilt();
@@ -897,21 +890,29 @@ fn conflicting_scoped_ends_roll_back_in_either_order_and_after_reopen() {
         .as_object_mut()
         .unwrap()
         .remove("tool_gaps");
+    check_conflicting_replays(
+        &t,
+        "conflicting_run_end",
+        &[
+            ("change reason", &one, &reason),
+            ("restore reason", &reason, &one),
+            ("add gap", &one, &both),
+            ("drop gap", &both, &one),
+            ("change status", &one, &status),
+            ("restore status", &status, &one),
+            ("drop scope", &one, &legacy),
+            ("add scope", &legacy, &one),
+        ],
+    );
+}
+
+fn check_conflicting_replays(t: &Desktop, error: &str, cases: &[(&str, &[Value], &[Value])]) {
     let other = Desktop::new();
     let unrelated = as_events(&other.events());
     let mut db_number = 0;
-    for (case, first, second) in [
-        ("change reason", &one, &reason),
-        ("restore reason", &reason, &one),
-        ("add gap", &one, &both),
-        ("drop gap", &both, &one),
-        ("change status", &one, &status),
-        ("restore status", &status, &one),
-        ("drop scope", &one, &legacy),
-        ("add scope", &legacy, &one),
-    ] {
+    for &(case, first, second) in cases {
         // Every alternative is valid in isolation, including at its file position.
-        rewrite(&t, first);
+        rewrite(t, first);
         let expected = t.rebuilt();
         let first = as_events(first);
         let second = as_events(second);
@@ -944,7 +945,7 @@ fn conflicting_scoped_ends_roll_back_in_either_order_and_after_reopen() {
             batch.extend_from_slice(&second);
             assert_eq!(
                 db.ingest_events(&batch),
-                Err("conflicting_run_end".into()),
+                Err(error.into()),
                 "{case}, {mode}"
             );
             assert_eq!(db.task_summary(DEMO).unwrap(), before);
@@ -957,5 +958,156 @@ fn conflicting_scoped_ends_roll_back_in_either_order_and_after_reopen() {
             );
             assert_eq!(db.ingest_events(&unrelated).unwrap(), unrelated.len());
         }
+    }
+}
+
+fn as_legacy_usage(events: &mut [Value]) {
+    for row in events
+        .iter_mut()
+        .filter(|e| e["event_type"] == "desktop_usage")
+    {
+        row.as_object_mut()
+            .unwrap()
+            .remove("missing_compaction_responses");
+        row["provenance"]["adapter_version"] = json!("codex-desktop-0.3");
+    }
+}
+
+#[test]
+fn mixed_sources_count_one_unenumerated_run_beside_identified_responses() {
+    let t = Desktop::new();
+    let id = end_id(&t.events()).to_owned();
+    let a = compaction_markers();
+    let b = a.replace("PRIVATE-", "SECOND-");
+    let c = a.replace("PRIVATE-", "THIRD-");
+    for source in [&a, &b] {
+        replay(&t, &id, source, "0", "4");
+    }
+    t.json(&["run", "end", "--status", "succeeded"]);
+    let mut old = t.events();
+    as_legacy_usage(&mut old);
+    rewrite(&t, &old);
+    let prefix = fs::read(&t.run).unwrap();
+    let check = |expected: usize| {
+        let current = reports(&t, &[DEMO]);
+        for metric in ["requests", "total_tokens", "estimated_cost_usd"] {
+            assert_eq!(
+                current["metric_coverage"][metric]["reasons"]["missing_compaction_response"],
+                expected,
+                "{metric}"
+            );
+        }
+        assert_eq!(
+            current["metric_coverage"]["total_tokens"]["state"],
+            "lower_bound"
+        );
+        t.json(&["sync", "rebuild"]);
+        assert_eq!(t.json(TASK), current);
+        assert!(fs::read(&t.run).unwrap().starts_with(&prefix));
+    };
+    check(1);
+    // C adds two known identities. A and B still contribute one Run together.
+    for (source, count) in [(&c, 3), (&a, 5), (&b, 6)] {
+        replay(&t, &id, source, "0", "4");
+        check(count);
+    }
+}
+
+fn usage_fork(t: &Desktop, prefix: &[Value], first: &str, second: &str) -> Vec<Value> {
+    rewrite(t, prefix);
+    let receipt = |ordinal: u64, id: &str| {
+        let mut row: Value = serde_json::from_str(LATE).unwrap();
+        row["ordinal"] = json!(ordinal);
+        row["payload"]["response_id"] = json!(id);
+        row.to_string()
+    };
+    let src = [compaction_markers(), receipt(6, first), receipt(7, second)].join("\n");
+    replay(t, end_id(prefix), &src, "0", "4");
+    let events = t.events();
+    assert_eq!(events.len(), prefix.len() + 1);
+    events
+}
+
+#[test]
+fn conflicting_desktop_revisions_abort_the_batch_in_either_order() {
+    let t = Desktop::new();
+    replay(&t, end_id(&t.events()), &compaction_markers(), "0", "4");
+    let base = t.events();
+    let mut legacy = base.clone();
+    as_legacy_usage(&mut legacy);
+    let a = usage_fork(&t, &base, "PRIVATE-A", "other");
+    let b = usage_fork(&t, &base, "PRIVATE-B", "other");
+    let both = usage_fork(&t, &base, "PRIVATE-A", "PRIVATE-B");
+    let mut normalized = a.clone();
+    let key = "missing_compaction_responses";
+    normalized.last_mut().unwrap()[key] = b.last().unwrap()[key].clone();
+    assert_eq!(normalized, b, "only the outstanding identity differs");
+    assert!(both.last().unwrap().get(key).is_none());
+    let mut longer = both.clone();
+    longer.last_mut().unwrap()["source_last_ordinal"] = json!(8);
+    check_conflicting_replays(
+        &t,
+        "conflicting_desktop_usage",
+        &[
+            ("different identity", &a, &b),
+            ("reverse identity", &b, &a),
+            ("settled", &a, &both),
+            ("unsettled", &both, &a),
+            ("change clear revision", &both, &longer),
+            ("restore clear revision", &longer, &both),
+            ("old first", &legacy, &base),
+            ("new first", &base, &legacy),
+        ],
+    );
+}
+
+#[test]
+fn desktop_replay_ignores_producer_but_checks_old_revisions_and_cold_files() {
+    let t = Desktop::new();
+    replay(&t, end_id(&t.events()), &compaction_markers(), "0", "4");
+    let base = t.events();
+    let partial = usage_fork(&t, &base, "PRIVATE-A", "other");
+    let full = usage_fork(&t, &base, "PRIVATE-A", "PRIVATE-B");
+    let mut db = TelemetryDb::open_in_memory().unwrap();
+    let original = as_events(&full);
+    assert_eq!(db.ingest_events(&original).unwrap(), original.len());
+    // The producer belongs to provenance, even on an explicitly clear revision.
+    let mut other = full.clone();
+    for e in other
+        .iter_mut()
+        .filter(|e| e["event_type"] == "desktop_usage")
+    {
+        e["provenance"]["producer_instance_id"] = json!("prod_01m9t077mgftpd8f0vn49n2v94");
+    }
+    let equivalent = as_events(&other);
+    assert_ne!(original, equivalent);
+    assert!(
+        original
+            .iter()
+            .zip(&equivalent)
+            .all(|(a, b)| a.same_record(b))
+    );
+    assert_eq!(db.ingest_events(&equivalent).unwrap(), 0);
+    let mut legacy = base;
+    as_legacy_usage(&mut legacy);
+    let old = as_events(&legacy);
+    assert_eq!(
+        db.ingest_events(&old[old.len() - 1..]),
+        Err("conflicting_desktop_usage".into())
+    );
+    for (first, second) in [(&full, &partial), (&partial, &full)] {
+        let mut bad = first.clone();
+        bad.push(second.last().unwrap().clone());
+        rewrite(&t, &bad);
+        let data = t.root.join("data");
+        let validation = agent_run_tracker::validate::validate_data_repo(&data).unwrap();
+        assert!(!validation.errors.is_empty());
+        let mut cold = TelemetryDb::open_in_memory().unwrap();
+        let error = cold
+            .load_repo_dir(&data.join("data/v1/repos/demo"))
+            .unwrap_err();
+        assert!(error.contains("conflicting_desktop_usage"), "{error}");
+        assert_eq!(cold.task_summary(DEMO).unwrap().total_runs, 0);
+        assert!(!t.command(&["sync", "rebuild"]).status.success());
     }
 }

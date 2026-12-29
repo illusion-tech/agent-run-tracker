@@ -421,7 +421,8 @@ pub struct TelemetryDb {
 // Layout 49 separates the original end declaration from current tool gaps.
 // Layout 50 replays initial gaps and verifies the sources of scoped results.
 // Layout 51 keeps the latest direct compaction count and scoped end identities.
-const CACHE_SCHEMA_VERSION: u32 = 51;
+// Layout 52 tracks unenumerated gaps and binds each Desktop usage revision.
+const CACHE_SCHEMA_VERSION: u32 = 52;
 
 /// The fewest hexadecimal digits by which the cache resolves an abbreviated
 /// commit link: Git's shortest default abbreviation.
@@ -686,7 +687,7 @@ impl TelemetryDb {
                 "
                 CREATE TABLE IF NOT EXISTS ingested_events (
                     ingest_event_id TEXT PRIMARY KEY,
-                    scoped_end_digest BLOB
+                    replay_digest TEXT
                 );
                 CREATE TABLE IF NOT EXISTS member_scopes (
                     owner TEXT PRIMARY KEY, changed INTEGER NOT NULL, projection TEXT NOT NULL
@@ -942,7 +943,8 @@ impl TelemetryDb {
                     source_anchor TEXT NOT NULL,
                     revision INTEGER NOT NULL,
                     has_summary INTEGER NOT NULL,
-                    missing_compactions INTEGER NOT NULL,
+                    -- NULL means an older writer knew of a gap but could not enumerate it.
+                    missing_compactions INTEGER,
                     completeness TEXT NOT NULL,
                     gap_reason TEXT,
                     input_tokens INTEGER,
@@ -1857,6 +1859,9 @@ impl TelemetryDb {
     /// this or a previous batch. The digest identifies one attempt per scope.
     /// A scoped Run end can only replay the same typed declaration, including
     /// its original tool gaps. A different end with that ID aborts the batch.
+    /// A Desktop usage revision must match the original evidence except
+    /// for the importing producer. A conflict on any revision, including one
+    /// superseded by later evidence, aborts the batch with `conflicting_desktop_usage`.
     pub fn ingest_events(&mut self, events: &[EventEnvelope]) -> Result<usize, String> {
         // Reject the whole batch before projecting any of it.
         for (idx, event) in events.iter().enumerate() {
@@ -1928,45 +1933,56 @@ impl TelemetryDb {
         result
     }
 
-    /// A Run has one end ID irrespective of what was declared. Bind a scoped
-    /// end to its complete typed event in the same transaction as the ID, also
-    /// on rebuild. Later tool evidence changes only the current projection.
+    /// End and Desktop revision IDs identify positions in the event history.
+    /// Bind the evidence to the ID in the same transaction, including on
+    /// rebuild. A newer revision must not hide conflicts on an older one.
     fn register_event(&self, event: &EventEnvelope) -> Result<bool, String> {
-        let digest = match &event.payload {
-            EventPayload::RunEnded { tool_gaps, .. } if !tool_gaps.is_empty() => {
-                use sha2::{Digest, Sha256};
-                let mut hash = Sha256::new();
-                serde_json::to_writer(&mut hash, event).map_err(|e| e.to_string())?;
-                Some(hash.finalize())
+        let (digest, conflict) = match &event.payload {
+            EventPayload::RunEnded { tool_gaps, .. } => {
+                let digest = if tool_gaps.is_empty() {
+                    None
+                } else {
+                    // Scoped ends preserve the complete typed declaration.
+                    use sha2::{Digest, Sha256};
+                    let mut hash = Sha256::new();
+                    serde_json::to_writer(&mut hash, event).map_err(|e| e.to_string())?;
+                    Some(format!("{:x}", hash.finalize()))
+                };
+                (digest, Some("conflicting_run_end"))
             }
-            _ => None,
+            // Desktop revisions require a source anchor. Only the importing
+            // producer may differ, even when the missing set is empty.
+            EventPayload::DesktopUsage { .. } => (
+                Some(crate::execution::record_digest(event).to_string()),
+                Some("conflicting_desktop_usage"),
+            ),
+            _ => (None, None),
         };
-        let binding = params![
-            event.ingest_event_id,
-            digest.as_ref().map(|bytes| &bytes[..])
-        ];
+        let binding = params![event.ingest_event_id, digest];
         let inserted = self
             .conn
             .execute(
-                "INSERT INTO ingested_events (ingest_event_id, scoped_end_digest)
+                "INSERT INTO ingested_events (ingest_event_id, replay_digest)
                  VALUES (?1, ?2) ON CONFLICT(ingest_event_id) DO NOTHING",
                 binding,
             )
             .map_err(|err| format!("写入幂等键失败: {err}"))?;
-        if inserted == 0 && matches!(event.payload, EventPayload::RunEnded { .. }) {
+        if inserted == 0
+            && let Some(conflict) = conflict
+        {
             // SQL IS also rejects changing between scoped and unscoped ends
             // in either direction. Two historical unscoped ends retain their
             // existing ID-only replay rule.
             let same: bool = self
                 .conn
                 .query_row(
-                    "SELECT scoped_end_digest IS ?2 FROM ingested_events WHERE ingest_event_id=?1",
+                    "SELECT replay_digest IS ?2 FROM ingested_events WHERE ingest_event_id=?1",
                     binding,
                     |row| row.get(0),
                 )
                 .map_err(|err| err.to_string())?;
             if !same {
-                return Err("conflicting_run_end".into());
+                return Err(conflict.into());
             }
         }
         Ok(inserted != 0)
@@ -2360,6 +2376,15 @@ impl TelemetryDb {
                 let revision =
                     i64::try_from(*revision).map_err(|_| "Codex Desktop 修订序号溢出")?;
                 let tokens = usage.as_ref().cloned().unwrap_or_default();
+                let missing = if missing_compaction_responses.is_empty()
+                    && crate::pending_state::names(
+                        provenance.gap_reason.as_deref(),
+                        "missing_compaction_response",
+                    ) {
+                    None
+                } else {
+                    Some(missing_compaction_responses.len())
+                };
                 self.conn
                     .execute(
                         "INSERT INTO desktop_usage (
@@ -2391,7 +2416,7 @@ impl TelemetryDb {
                             tokens.cache_write_input_tokens.map(|v| v as i64),
                             tokens.output_tokens.map(|v| v as i64),
                             tokens.reasoning_output_tokens.map(|v| v as i64),
-                            missing_compaction_responses.len(),
+                            missing,
                         ],
                     )
                     .map_err(|err| format!("索引 Codex Desktop 用量失败: {err}"))?;

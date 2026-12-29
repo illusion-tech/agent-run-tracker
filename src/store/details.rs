@@ -265,7 +265,8 @@ pub(super) struct RunInfo {
     pub ended_at_ms: Option<i64>,
     pub known_wait_time_ms: Option<u64>,
     pub missing_usage: bool,
-    pub missing_compactions: usize,
+    /// Distinct known responses plus one if this Run has any unenumerated sources.
+    pub minimum_missing_compactions: usize,
     /// Original Run declaration, including the start while there is no end.
     pub declared_reason: Option<String>,
     /// The v1 link digest predates the CLI compaction coverage check.
@@ -383,10 +384,13 @@ impl TelemetryDb {
                         (SELECT COUNT(1) FROM commit_links c WHERE c.run_id = r.run_id) AS commits,
                         r.harness_id, r.started_at_ms, r.ended_at_ms, r.gap_reason, r.parent_run_id,
                         r.root_runtime_id, r.root_runtime_version, r.completeness, r.end_tool_gaps,
-                        r.known_wait_time_ms, COALESCE(c.missing, 0) + COALESCE((
-                            SELECT SUM(d.missing_compactions) FROM desktop_usage d
-                            WHERE d.run_id=r.run_id
-                        ), 0)
+                        r.known_wait_time_ms, COALESCE(c.missing, 0) + (
+                            -- NULL counts from historical sources contribute one
+                            -- affected Run alongside the enumerated responses.
+                            SELECT COALESCE(SUM(d.missing_compactions), 0)
+                                 + (COUNT(*) > COUNT(d.missing_compactions))
+                            FROM desktop_usage d WHERE d.run_id = r.run_id
+                        )
                  FROM run_coverage r
                  LEFT JOIN missing_hosted_compactions c ON c.owner=r.run_id
                  WHERE (?1 IS NULL OR EXISTS (
@@ -443,7 +447,7 @@ impl TelemetryDb {
                         started_at_ms: row.get(9)?,
                         ended_at_ms: row.get(10)?,
                         known_wait_time_ms: row.get::<_, Option<i64>>(17)?.map(|v| v as u64),
-                        missing_compactions: row.get(18)?,
+                        minimum_missing_compactions: row.get(18)?,
                         binding_missing_usage,
                         missing_usage: measurements::report_missing_usage(
                             &row.get::<_, String>(8)?,
