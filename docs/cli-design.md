@@ -3649,3 +3649,22 @@ One Git worktree has one active pointer. Keep it for a proven continuation of th
 - Restore an existing identity only with its original records. An unregistered historical segment needs a fresh retrospective identity.
 
 The JSON start receipt includes `registered_at_ms`, `started_at_ms` and `year_month`. The two times agree on a normal start. The storage month may be explicitly selected. Keep these separate from provider event times, attested working limits and administrative closure. A missing boundary stays unknown. First and last observations bound a sample only. Status and refused starts expose `pointer_state`, including `ended_pending_cleanup` for a terminal Run that still owns its pointer.
+
+### Hand off a worktree
+
+Prepare a private JSON file from explicit release evidence. The source identifies the outgoing execution, the target identifies the incoming execution. ART checks this assertion against its own records. The host or operator must first establish that the executor has relinquished control. A source still flushing output is allowed. An executor still working cannot be released by this command.
+
+```json
+{"schema_version":1,"dataset":"demo","task_id":"gh:example/demo#187","evidence_id":"unique-release",
+ "source":{"run_id":"run_01m9t0761tqytddpqpf3y53tbg","year_month":"2026-11","session_id":"old-session","released":true,"range":{"first":1,"last":7}},
+ "target":{"session_id":"new-session","harness_id":"t3tools/t3code/desktop","harness_version":"unknown","role":"review","runtime":{"runtime_id":"anthropic/claude-code"}}}
+```
+
+```sh
+art --json --repo demo --data-repo DATA run handoff --evidence-file release.json
+art --json --repo demo --data-repo DATA run handoff --evidence-file release.json --expect-selection SELECTION
+```
+
+Preview reads the specified evidence and registered data without opening a native log. Use stable, provider-qualified session IDs. A known inclusive source range yields `sealed`. Omit the range for `range_pending` when the source is unavailable. A terminal predecessor still holding the pointer yields `ended`. Keep the private file through recovery. Only blinded anchors, approved metadata and the original bounds enter the new Run. The disposition describes the time of transfer. Later results stay with the original call. Use the old `--run` and `--year-month` for guarded imports and explicit closure. The normal finalization and publication checks still apply.
+
+Confirmation locks the worktree and data repository, records a private ticket in the old pointer, writes the successor, then replaces the pointer atomically. On interruption use `run status` and repeat with the same evidence and `resume_selection`. A pending ticket blocks ordinary pointer changes. A confirmed retry after publication writes zero additional records. A changed selection before confirmation requires another preview.

@@ -147,7 +147,30 @@ pub fn active_runs_in_repository(cwd: &Path, run_id: &str) -> Vec<ActiveRun> {
         .collect()
 }
 
+/// A prepared transfer retains its original pointer until the successor
+/// file is durable. Readers needing a writable owner must use load_active_run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveState {
+    #[serde(flatten)]
+    pub active: ActiveRun,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_handoff: Option<serde_json::Value>,
+}
+
+pub fn active_state(cwd: &Path) -> Result<Option<ActiveState>, String> {
+    read_state(&active_run_path(cwd)?)
+}
+
 fn read_active_run(path: &Path) -> Result<Option<ActiveRun>, String> {
+    match read_state(path)? {
+        Some(state) if state.pending_handoff.is_some() => {
+            Err("handoff_pending: art run status".into())
+        }
+        other => Ok(other.map(|s| s.active)),
+    }
+}
+
+fn read_state(path: &Path) -> Result<Option<ActiveState>, String> {
     // 只有路径确实不存在才是空闲。不可读文件、目录和悬空链接均不得覆盖。
     match fs::symlink_metadata(path) {
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
@@ -159,7 +182,7 @@ fn read_active_run(path: &Path) -> Result<Option<ActiveRun>, String> {
     }
     let text = fs::read_to_string(path)
         .map_err(|err| format!("读取活动运行指针 {} 失败: {err}", path.display()))?;
-    let active: ActiveRun = serde_json::from_str(&text)
+    let active: ActiveState = serde_json::from_str(&text)
         .map_err(|err| format!("解析活动运行指针 {} 失败: {err}", path.display()))?;
     Ok(Some(active))
 }
@@ -274,6 +297,23 @@ impl ActiveRunLock {
             .map_err(|err| format!("序列化活动运行失败: {err}"))?;
         write_bytes_atomic(&self.path, format!("{text}\n").as_bytes())?;
         Ok(self.path.clone())
+    }
+
+    /// Save the prepared ticket or publish its successor in a single replacement.
+    /// Compare the whole pointer and ticket under the same worktree lock.
+    pub fn transfer(&self, expected: &ActiveState, next: &ActiveState) -> Result<(), String> {
+        if read_state(&self.path)?.as_ref() != Some(expected)
+            || expected.active.data_repo != next.active.data_repo
+            || expected.active.repo != next.active.repo
+            || !matches!((&expected.pending_handoff,&next.pending_handoff),
+                (None,Some(_)) if expected.active == next.active)
+                && !matches!((&expected.pending_handoff,&next.pending_handoff),
+                (Some(_),None) if expected.active.run_id != next.active.run_id)
+        {
+            return Err("handoff_pointer_changed".into());
+        }
+        let text = serde_json::to_string_pretty(next).map_err(|e| e.to_string())?;
+        write_bytes_atomic(&self.path, format!("{text}\n").as_bytes())
     }
 
     /// 只清理归属仍与预期一致的活动指针。

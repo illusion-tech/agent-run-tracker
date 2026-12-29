@@ -1281,3 +1281,53 @@ fn a_retry_keeps_its_native_actor_but_a_request_position_cannot_transfer_a_tool(
         }
     }
 }
+
+#[test]
+fn handoff_does_not_move_a_pending_call_or_its_late_result() {
+    let (w, id) = started("handoff-pending");
+    source(&w, &[call(2, "private-call", CALL)]);
+    proof(&w, &id, 1, 2, &[(1, "private-response")]);
+    let import = || {
+        let dry = success(read(&w, &id, "1", "2", None, false));
+        success(read(&w, &id, "1", "2", dry["selection"].as_str(), false))
+    };
+    import();
+    let release = json!({"schema_version":1,"evidence_id":"a-b","dataset":"demo","task_id":work_item("one"),
+        "source":{"run_id":id,"year_month":MONTH,"session_id":"private-session","range":{"first":1,"last":2},"released":true},
+        "target":{"session_id":"private-b","harness_id":T3,"harness_version":"unknown","role":"review"}});
+    fs::write(w.tree.join("release.json"), release.to_string()).unwrap();
+    let mut args = vec!["handoff", "--evidence-file", "release.json"];
+    let dry = success(w.run(&w.tree, &args));
+    args.extend(["--expect-selection", dry["selection"].as_str().unwrap()]);
+    let next = success(w.run(&w.tree, &args));
+    assert_eq!(
+        task(&w)["outcomes"]["tools"]["results"],
+        json!({"pending":1})
+    );
+    source(
+        &w,
+        &[
+            call(2, "private-call", CALL),
+            result(3, "private-call", CALL, Some(false)),
+        ],
+    );
+    import();
+    assert_eq!(import()["events_written"], 0);
+    rebuild(&w);
+    assert_eq!(
+        task(&w)["outcomes"]["tools"]["results"],
+        json!({"failed":1})
+    );
+    assert_eq!(
+        success(w.run(&w.tree, &["status"]))["active"]["run_id"],
+        next["run_id"]
+    );
+    let path = agent_run_tracker::write::resolve_run_file(
+        &w.data,
+        "demo",
+        next["year_month"].as_str().unwrap(),
+        next["run_id"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert!(!fs::read_to_string(path).unwrap().contains("tool_invoked"));
+}

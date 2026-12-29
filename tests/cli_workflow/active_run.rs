@@ -14,6 +14,8 @@ use super::{art_bin, run_git, temp_dir};
 
 #[path = "hosted.rs"]
 mod hosted;
+#[path = "registration.rs"]
+mod registration;
 
 const MONTH: &str = "2026-12";
 
