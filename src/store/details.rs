@@ -265,6 +265,9 @@ pub(super) struct RunInfo {
     pub ended_at_ms: Option<i64>,
     pub known_wait_time_ms: Option<u64>,
     pub missing_usage: bool,
+    pub missing_compactions: usize,
+    /// Original Run declaration, including the start while there is no end.
+    pub declared_reason: Option<String>,
     /// The v1 link digest predates the CLI compaction coverage check.
     pub binding_missing_usage: bool,
 }
@@ -380,8 +383,9 @@ impl TelemetryDb {
                         (SELECT COUNT(1) FROM commit_links c WHERE c.run_id = r.run_id) AS commits,
                         r.harness_id, r.started_at_ms, r.ended_at_ms, r.gap_reason, r.parent_run_id,
                         r.root_runtime_id, r.root_runtime_version, r.completeness, r.end_tool_gaps,
-                        r.known_wait_time_ms
+                        r.known_wait_time_ms, COALESCE(c.missing, 0)
                  FROM run_coverage r
+                 LEFT JOIN missing_compactions c ON c.owner=r.run_id
                  WHERE (?1 IS NULL OR EXISTS (
                            SELECT 1 FROM run_tasks t WHERE t.run_id = r.run_id AND t.task_id = ?1))
                    AND (?2 IS NULL OR r.status = ?2)
@@ -436,12 +440,14 @@ impl TelemetryDb {
                         started_at_ms: row.get(9)?,
                         ended_at_ms: row.get(10)?,
                         known_wait_time_ms: row.get::<_, Option<i64>>(17)?.map(|v| v as u64),
+                        missing_compactions: row.get(18)?,
                         binding_missing_usage,
                         missing_usage: measurements::report_missing_usage(
                             &row.get::<_, String>(8)?,
                             declared.as_deref(),
                             gap_reason.as_deref(),
                         ),
+                        declared_reason: declared,
                         row: RunListRow {
                             end_declaration,
                             run_id: row.get(0)?,

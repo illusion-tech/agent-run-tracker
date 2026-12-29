@@ -1364,6 +1364,14 @@ impl TelemetryDb {
                                      AND k.ordinal BETWEEN e.first AND e.last))
                     GROUP BY s.task_id,s.thread,s.lo,s.hi
                     HAVING s.hi-s.lo+1 != COUNT(DISTINCT k.ordinal);
+                -- Repeated snapshots can name the same missing response. Only
+                -- a receipt from the same owner can settle that identity.
+                CREATE TEMP VIEW IF NOT EXISTS missing_compactions AS
+                    SELECT t.owner, COUNT(DISTINCT t.compaction) AS missing
+                    FROM hosted_turns t
+                    WHERE t.compaction IS NOT NULL AND NOT EXISTS (
+                        SELECT 1 FROM hosted_members m WHERE m.response=t.compaction AND m.owner=t.owner
+                    ) GROUP BY t.owner;
                 CREATE TEMP VIEW IF NOT EXISTS run_gaps AS
                         SELECT run_id, 'ambiguous_usage_overlap' AS reason, request_id
                         FROM unpaired_codex
@@ -1420,10 +1428,7 @@ impl TelemetryDb {
                         SELECT owner, 'uncollected_tail', NULL FROM hosted_turns
                         GROUP BY owner, native_turn HAVING MAX(closed) = 0
                         UNION ALL
-                        SELECT DISTINCT t.owner, 'missing_compaction_response', NULL FROM hosted_turns t
-                        WHERE t.compaction IS NOT NULL AND NOT EXISTS (
-                            SELECT 1 FROM hosted_members m WHERE m.response=t.compaction AND m.owner=t.owner
-                        )
+                        SELECT owner, 'missing_compaction_response', NULL FROM missing_compactions
                         UNION ALL
                         -- A coverage-only Desktop revision has no summary row
                         -- in projected_requests. Its gap still applies to the Run.
@@ -1976,8 +1981,13 @@ impl TelemetryDb {
                 .expect("loaded scope")
                 .observe(event)?;
         }
-        for owner in hosted_tools {
-            self.check_tool_bindings(owner, &scopes[owner])?;
+        if !self.defer_recompute {
+            for (id, scope) in &scopes {
+                // A later declaration can also contradict an earlier attempt.
+                if hosted_tools.contains(id.as_str()) || scope.has_native_attempts() {
+                    self.check_tool_bindings(id, scope)?;
+                }
+            }
         }
         tools.save(self)?;
         for (owner, scope) in scopes {

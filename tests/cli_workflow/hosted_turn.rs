@@ -933,3 +933,93 @@ fn member_coverage_uses_effective_recipients_in_both_directions() {
         }
     }
 }
+
+#[test]
+fn compaction_reasons_count_distinct_missing_responses_across_snapshots() {
+    let (w, id) = started("compaction-counts");
+    let mut log = rows()[..6].to_vec();
+    for name in ["private-A", "private-B", "private-A"] {
+        log.push(json!({"ordinal":log.len(),"type":"compacted","payload":{
+            "compaction_response_id":name,"latest_token_usage_record":log[5]["payload"]}}));
+    }
+    log.push(message(9, ITEM));
+    let second = "msg_private-unique-0002";
+    for missing in (0..=2).rev() {
+        let mut proof = proof(&id, missing == 0);
+        if missing != 2 {
+            proof["item"]["itemId"] =
+                json!(format!("turn-item:provider:codex:native-item:{second}"));
+            if missing == 1 {
+                log.push(usage(10, TURN, "private-A"));
+                log.push(message(11, second));
+            } else {
+                log.push(usage(12, TURN, "private-B"));
+                log.push(event(13, "task_complete", TURN));
+            }
+        }
+        source(&w, &log);
+        let dry = success(read(&w, &id, &proof, None, &[]));
+        let token = dry["selection"].as_str();
+        success(read(&w, &id, &proof, token, &[]));
+        assert_eq!(
+            success(read(&w, &id, &proof, token, &[]))["events_written"],
+            0
+        );
+        if missing == 2 {
+            close(&w);
+            let without_inventory = task(&w);
+            assert_eq!(
+                without_inventory["metric_coverage"]["requests"]["reasons"]["missing_compaction_response"],
+                2
+            );
+            let entries = ["private-first", "private-A", "private-B"]
+                .into_iter()
+                .map(|name| {
+                    let mut member = root();
+                    member["response_id"] = json!(name);
+                    member
+                })
+                .collect();
+            append(&w, &id, &inventory(&w, &id, entries));
+        }
+        let before = task(&w);
+        rebuild(&w);
+        let report = task(&w);
+        assert_eq!(before, report);
+        let metrics = &report["metric_coverage"];
+        let runs = success(command(
+            &w,
+            &["report", "runs", &work_item("one"), "--run", &id],
+        ));
+        let breakdown = success(command(&w, &["report", "breakdown", &work_item("one")]));
+        let doctor = success(command(&w, &["report", "doctor"]));
+        for view in [&runs["runs"][0], &breakdown, &compare(&w), &doctor] {
+            assert_eq!(view["metric_coverage"], *metrics);
+        }
+        for field in ["requests", "total_tokens", "estimated_cost_usd"] {
+            let count = metrics[field]["reasons"].get("missing_compaction_response");
+            assert_eq!(
+                count,
+                (missing > 0).then(|| json!(missing)).as_ref(),
+                "{field}"
+            );
+        }
+        // Inventory and compaction both describe the same missing objects.
+        // Each reason loses one count per receipt, including after rebuild.
+        for (field, reason) in [
+            ("requests", "missing_members"),
+            ("total_tokens", "unmeasured_requests"),
+        ] {
+            assert_eq!(
+                metrics[field]["reasons"].get(reason),
+                (missing > 0).then(|| json!(missing)).as_ref(),
+                "{field}: {reason}"
+            );
+        }
+        assert_eq!(metrics["total_tokens"]["value"], (3 - missing) * 400);
+        assert_eq!(
+            metrics["total_tokens"]["state"],
+            if missing > 0 { "lower_bound" } else { "exact" }
+        );
+    }
+}

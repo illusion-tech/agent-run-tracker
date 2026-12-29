@@ -219,23 +219,26 @@ impl HostedMember {
             }
     }
 
+    pub(crate) fn native_source(
+        &self,
+        anchor: Option<&str>,
+    ) -> Option<(&'static str, MetricScope)> {
+        match self.runtime_id.as_str() {
+            CODEX => Some((CODEX_DESKTOP, MetricScope::Request)),
+            CLAUDE if anchor == Some(self.session.as_str()) => {
+                Some((crate::identity::CLAUDE_TRANSCRIPT, MetricScope::RunSelf))
+            }
+            ANTIGRAVITY_RUNTIME => Some((ANTIGRAVITY, MetricScope::RunSelf)),
+            _ => None,
+        }
+    }
+
     pub(crate) fn matches(&self, record: &EventEnvelope) -> bool {
         let EventPayload::RequestCompleted { provenance, .. } = &record.payload else {
             return false;
         };
-        let native = match provenance.source.as_str() {
-            CODEX_DESKTOP => provenance.scope == MetricScope::Request && self.runtime_id == CODEX,
-            crate::identity::CLAUDE_TRANSCRIPT => {
-                provenance.scope == MetricScope::RunSelf
-                    && self.runtime_id == CLAUDE
-                    && record.source_anchor() == Some(self.session.as_str())
-            }
-            ANTIGRAVITY => {
-                provenance.scope == MetricScope::RunSelf && self.runtime_id == ANTIGRAVITY_RUNTIME
-            }
-            _ => false,
-        };
-        native
+        self.native_source(record.source_anchor())
+            == Some((provenance.source.as_str(), provenance.scope))
             && provenance.metric_mode == MetricMode::Delta
             && self.record_digest == record_digest(record)
     }
@@ -425,18 +428,9 @@ pub(crate) fn check_run(
     if !t3 {
         return Err("host_mismatch");
     }
-    let timeline = timeline::validate(records)?;
-    let mut root = timeline.thread;
     let mut declaration = None;
     let mut targets = HashSet::new();
-    let mut agents = HashMap::new();
-    let mut host_threads = HashMap::new();
-    let mut anchors = HashMap::new();
-    let mut delegations = HashMap::new();
-    let mut responses = HashSet::new();
-    let mut native_root = None;
-    let mut branches = ownership::Branches::default();
-    let mut positions = HashSet::new();
+    let mut hosts = Vec::new();
     let mut subjects = HashMap::new();
     for event in records.values() {
         if let EventPayload::ExecutionEvidence {
@@ -455,7 +449,42 @@ pub(crate) fn check_run(
         if !m.valid_shape() || !m.matches(target) || !targets.insert(&m.record_id) {
             return Err("invalid_hosted_member");
         }
-        let anchor = target.source_anchor().ok_or("missing_hosted_anchor")?;
+        hosts.push((m, target.source_anchor().ok_or("missing_hosted_anchor")?));
+    }
+    let root = check_host_sources(
+        declaration,
+        hosts.into_iter(),
+        records.values().filter_map(crate::outcomes::fact),
+    )?;
+    crate::observations::check_targets(records, &subjects, root)?;
+    if records.values().any(|e| {
+        e.source()
+            .is_some_and(|src| src != crate::identity::ART_CLI)
+            && !targets.contains(&e.ingest_event_id)
+    }) {
+        return Err("unverified_host_selection");
+    }
+    Ok(())
+}
+
+/// Both readers bind native records first. Validate the resulting graph as
+/// a unit so an unrelated delegated child never determines the root runtime.
+pub(crate) fn check_host_sources<'a>(
+    declaration: Option<&str>,
+    hosts: impl Iterator<Item = (&'a HostedMember, &'a str)> + Clone,
+    facts: impl Iterator<Item = &'a crate::outcomes::Fact> + Clone,
+) -> Result<Option<&'a PublicAnchor>, &'static str> {
+    let timeline = timeline::validate(hosts.clone().map(|(m, _)| m), facts)?;
+    let mut root = timeline.thread;
+    let mut agents = HashMap::new();
+    let mut host_threads = HashMap::new();
+    let mut anchors = HashMap::new();
+    let mut delegations = HashMap::new();
+    let mut responses = HashSet::new();
+    let mut native_root = None;
+    let mut branches = ownership::Branches::default();
+    let mut positions = HashSet::new();
+    for (m, anchor) in hosts {
         let observed = timeline.assigned.contains(&m.subject());
         if m.runtime_id == CLAUDE && !observed {
             return Err("invalid_t3_timeline");
@@ -535,13 +564,5 @@ pub(crate) fn check_run(
         return Err("conflicting_native_parent");
     }
     branches.check()?;
-    crate::observations::check_targets(records, &subjects, root)?;
-    if records.values().any(|e| {
-        e.source()
-            .is_some_and(|src| src != crate::identity::ART_CLI)
-            && !targets.contains(&e.ingest_event_id)
-    }) {
-        return Err("unverified_host_selection");
-    }
-    Ok(())
+    Ok(root)
 }

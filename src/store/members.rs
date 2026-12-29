@@ -4,7 +4,7 @@ pub mod analysis;
 use super::{RunFilter, TelemetryDb, breakdown::Amount, outcomes::Accumulator};
 use crate::{
     attribution::{Cursor, Graph, Run, Value},
-    coverage::Cost,
+    coverage::{Cost, RunNode, walk_forest},
     pricing::CostEvidence,
     usage::Bounds,
 };
@@ -241,6 +241,9 @@ pub struct Report {
     pub request_count_known: bool,
     pub total_tokens: Option<u64>,
     pub assigned: Amounts,
+    /// A partial comparison cannot promote its assigned subtotal to a total.
+    #[serde(skip)]
+    pub(super) cost_lower_bound: Option<CostEvidence>,
     pub boundary: Amounts,
     #[serde(skip)]
     pub(super) revised: bool,
@@ -301,6 +304,36 @@ impl Report {
 
     pub fn no_members(&self) -> bool {
         self.members.is_empty()
+    }
+}
+
+struct OwnerReading {
+    id: String,
+    parent: Option<String>,
+    empty: bool,
+    tree: bool,
+}
+
+impl OwnerReading {
+    fn any_uncovered(readings: &[Self]) -> bool {
+        if !readings.iter().any(|r| r.empty) {
+            return false;
+        }
+        let nodes: Vec<_> = readings
+            .iter()
+            .map(|r| RunNode {
+                run_id: &r.id,
+                parent_run_id: r.parent.as_deref(),
+                missing_usage: r.empty,
+            })
+            .collect();
+        let mut uncovered = false;
+        walk_forest(
+            &nodes,
+            |i| readings[i].tree,
+            |i, _, covered| uncovered |= !covered && nodes[i].missing_usage,
+        );
+        uncovered
     }
 }
 
@@ -400,6 +433,7 @@ impl TelemetryDb {
         let mut observed = crate::request_coverage::RequestCoverage::default();
         let mut limits = [0_u64; crate::usage::FIELDS];
         let mut proofs = Vec::new();
+        let mut readings = Vec::new();
         let mut same_scope = !missing;
         let mut current_tasks = BTreeSet::new();
         let (mut assigned, mut shared, mut pooled, mut unassigned) = (
@@ -464,17 +498,32 @@ impl TelemetryDb {
                 .map_err(sql)?;
             let mut states = Accumulator::default();
             states.load(self, &id)?;
-            if relevant {
-                let mut proof = self.run_proof(&id)?;
-                proof.missing_turn = false;
-                usage_gap |= gap || proof.unmeasured_requests > 0;
-                proofs.push(proof);
-            }
             let mut measured: BTreeMap<_, _> = self
                 .measurements(&id)?
                 .into_iter()
                 .map(|r| (r.request_id.clone(), r))
                 .collect();
+            if relevant {
+                let mut proof = self.run_proof(&id)?;
+                proof.missing_turn = false;
+                usage_gap |= gap || proof.unmeasured_requests > 0;
+                // A closed, empty inventory can prove an empty member set.
+                // A Run with no readings and no such proof cannot.
+                let empty_inventory = !has_requests
+                    && !proof.manifests.is_empty()
+                    && proof.manifests.iter().all(BTreeSet::is_empty);
+                let empty = !empty_inventory && !measured.values().any(|m| m.row.usage.is_some());
+                let tree = measured
+                    .values()
+                    .any(|m| m.row.scope.is_tree() && m.row.usage.is_some());
+                readings.push(OwnerReading {
+                    id: id.clone(),
+                    parent: run.header.parent.clone(),
+                    empty,
+                    tree,
+                });
+                proofs.push(proof);
+            }
             for (record_id, seed) in &run.seeds {
                 let item = if seed.tool {
                     None
@@ -637,6 +686,11 @@ impl TelemetryDb {
         }
         usage_gap |= out.gaps.missing_t3_turn;
         same_scope &= !out.gaps.missing_t3_turn;
+        // Traverse only the current owners. A historical Run that no longer
+        // contributes any members must not reopen this group's bounds.
+        // No request was assigned for an empty Run. Keep the independently
+        // attributable subtotal, and withhold the whole population's total.
+        missing |= OwnerReading::any_uncovered(&readings);
         out.assigned = assigned.finish();
         if usage_gap {
             let exact = out.assigned.tokens.take();

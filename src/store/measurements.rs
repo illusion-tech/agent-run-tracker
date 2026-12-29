@@ -305,14 +305,19 @@ impl<'a> TaskCounters<'a> {
         // increment below a summary cannot simply be added to that summary.
         let mut covered = HashSet::new();
         if !self.shares.is_empty() && usage.values().any(RunUsage::covers_tree) {
-            walk_forest(nodes, usage, |i, parent| {
-                if let Some(parent) = parent {
-                    let id = nodes[parent].run_id;
-                    if covered.contains(id) || usage.get(id).is_some_and(RunUsage::covers_tree) {
+            walk_forest(
+                nodes,
+                |i| {
+                    usage
+                        .get(nodes[i].run_id)
+                        .is_some_and(RunUsage::covers_tree)
+                },
+                |i, _, inherited| {
+                    if inherited {
                         covered.insert(nodes[i].run_id);
                     }
-                }
-            });
+                },
+            );
         }
         let joint = self.join(db, &covered)?;
         for (id, bounds) in self.shares.into_values() {

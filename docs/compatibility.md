@@ -50,14 +50,21 @@ coverage, including resolving the last named attempt, do not enter that digest.
 `TelemetryDb::ingest_events` checks tool evidence against the combined
 batch and stored records before committing. For hosted tools supply the
 original request and hosted membership, or the matching Codex meter
-evidence, alongside or before the attempt. Previously accepted incomplete
-batches can now fail. Rebuild from the complete published Run files. A
-Desktop supplement alone cannot establish a call before a scoped end.
+evidence, alongside or before the attempt. A hosted root must match its
+declared runtime. A Codex CLI meter cannot authenticate a T3 tool even
+when both use Codex. A later declaration that conflicts with an existing
+tool rejects the new batch. Previously accepted incomplete batches can now
+fail. Rebuild from the complete published Run files. A Desktop supplement
+alone cannot establish a call before a scoped end.
 
 Old reports can show fewer duplicate codes, additional gaps from guarded
 attempts and clearer missing or partial tool times. An open Run keeps
-its initial gaps. An uncovered Run without usage can change an exact
-task or breakdown total to a bound. Missing Run API readings can clear
+its initial tool and usage gaps. Repeated snapshots count a missing
+compaction response once per Run. Different responses count separately.
+An uncovered Run without usage can change a task, breakdown or comparison
+total to a bound. The `member_work.assigned` subtotal can remain known
+while `member_work.total_tokens` is null and per-acceptance token and
+cost rates are lower bounds. Missing Run API readings can clear
 `run_api_duration_ms` while preserving `observed_run_api_duration_ms`.
 Comparison rows with `member_scope` use the new
 `member_work.analysis.model_quality` for the effective sample. The

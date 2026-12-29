@@ -495,6 +495,42 @@ mod tests {
         }))
         .event(run, 4);
         db.ingest_events(&[rollout]).unwrap();
+        assert_eq!(
+            db.ingest_events(&events).unwrap_err(),
+            "invalid_codex_entry"
+        );
+        // Supply the missing CLI entry before retrying the same batch.
+        use crate::schema::{
+            Completeness, EVENT_SCHEMA_VERSION, EventEnvelope, EventPayload, MetricMode,
+            MetricScope, Provenance, RunRole,
+        };
+        let entry = EventEnvelope {
+            schema_version: EVENT_SCHEMA_VERSION,
+            ingest_event_id: format!("art_cli:{run}:run_started"),
+            native_event_id: None,
+            run_id: run.into(),
+            recorded_at_ms: Some(1),
+            payload: EventPayload::RunStarted {
+                parent_run_id: None,
+                role: RunRole::Implementation,
+                harness_id: meter::HARNESS.into(),
+                harness_version: meter::VERSION.into(),
+                base_oid: None,
+                service_tier: None,
+                started_at_ms: 1,
+                provenance: Provenance {
+                    source: "art_cli".into(),
+                    producer_instance_id: run.into(),
+                    source_anchor: None,
+                    metric_mode: MetricMode::Delta,
+                    scope: MetricScope::RunSelf,
+                    completeness: Completeness::Complete,
+                    gap_reason: None,
+                    adapter_version: "test".into(),
+                },
+            },
+        };
+        db.ingest_events(&[entry]).unwrap();
         db.ingest_events(&events).unwrap();
         let mut times = db.attempt_times(run).unwrap();
         assert_eq!(times.len(), 2);

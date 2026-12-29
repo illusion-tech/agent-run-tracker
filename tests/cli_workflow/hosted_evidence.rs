@@ -265,6 +265,12 @@ fn explicit_empty_inventory_is_distinct_from_unobserved_and_late_work_reopens_it
     ));
     close(&w);
     for report in [task(&w), compare(&w)] {
+        // The legacy gap list describes the union. Only the per-Run metric
+        // can establish an unexpected member without a complete union.
+        assert_eq!(
+            report["request_coverage"]["gaps"],
+            json!(["missing_manifest"])
+        );
         let counts = &report["metric_coverage"]["requests"];
         assert_eq!(counts["reasons"]["missing_manifest"], 1);
         assert_eq!(counts["reasons"]["unexpected_members"], 1);

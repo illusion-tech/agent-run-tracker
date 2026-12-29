@@ -1018,17 +1018,22 @@ fn an_existing_delegation_refuses_the_entire_incompatible_timeline_before_writin
 
 /// Synthetic two-request launch. The client label differs from the
 /// independently reported provider model on both outcomes.
-fn labeled_pair(w: &Workspace, run: &str) {
+fn labeled_pair(w: &Workspace, run: &str, inputs: [u64; 2]) {
     use super::super::{CODEX, collect_range, cx};
     let mut launch = cx(run);
     let mut log = CODEX.lines().next().unwrap().to_owned();
     launch["requests"] = json!([]);
     launch["to"] = json!(2);
-    for (position, id, input, output) in [(1, "private-ok", 11, 3), (2, "private-failed", 30, 5)] {
+    for (position, id, input, output) in [
+        (1, "private-ok", inputs[0], 3),
+        (2, "private-failed", inputs[1], 5),
+    ] {
         let mut request: Value = serde_json::from_str(CODEX.lines().nth(1).unwrap()).unwrap();
         request["ordinal"] = json!(position);
         request["payload"]["response_id"] = json!(id);
-        request["payload"]["usage"] = json!({"input_tokens":input,"output_tokens":output});
+        request["timestamp_ms"] = json!(1797900000000_i64 + position);
+        request["payload"]["usage"] = json!({"input_tokens":input,"output_tokens":output,
+            "cached_input_tokens":0,"cache_write_input_tokens":0});
         log.push('\n');
         log.push_str(&request.to_string());
         launch["requests"]
@@ -1057,7 +1062,7 @@ fn labeled_pair(w: &Workspace, run: &str) {
 fn corrected_quality_follows_the_same_requests_as_the_comparison_amount() {
     use super::super::{CODEX, SESSION, cx};
     let (w, p) = started("corrected-quality");
-    labeled_pair(&w, &p);
+    labeled_pair(&w, &p, [11, 30]);
     close(&w);
     let failed = rows(&w)
         .into_iter()
@@ -1160,6 +1165,10 @@ fn corrected_quality_follows_the_same_requests_as_the_comparison_amount() {
 }
 
 fn comparison_text(w: &Workspace, lang: &str, pretty: bool) -> String {
+    cohort_text(w, lang, pretty, "two-groups.json")
+}
+
+fn cohort_text(w: &Workspace, lang: &str, pretty: bool, cohort: &str) -> String {
     let mut args = vec![
         "--lang",
         lang,
@@ -1170,7 +1179,7 @@ fn comparison_text(w: &Workspace, lang: &str, pretty: bool) -> String {
         "report",
         "compare",
         "--cohort",
-        "two-groups.json",
+        cohort,
     ];
     args.push(if pretty { "--pretty" } else { "--compact" });
     let out = crate::run_art(&w.tree, &w.root.join("config.json"), &args);
@@ -1194,7 +1203,7 @@ fn two_groups(w: &Workspace) -> Value {
 #[test]
 fn splitting_a_shared_run_populates_each_groups_model_sample_once() {
     let (w, p) = started("split-quality");
-    labeled_pair(&w, &p);
+    labeled_pair(&w, &p, [11, 30]);
     success(w.run(
         &w.tree,
         &[
@@ -1238,4 +1247,82 @@ fn splitting_a_shared_run_populates_each_groups_model_sample_once() {
         plain.contains("id=A verified=1/1") && plain.contains("id=B verified=1/1"),
         "{plain}"
     );
+}
+
+#[test]
+fn an_empty_failed_run_limits_the_current_member_amount_and_cost() {
+    let (w, run) = started("member-empty-attempt");
+    labeled_pair(&w, &run, [0, 0]);
+    close(&w);
+    let acceptance = || {
+        super::work::declared(
+            &w,
+            json!([{"role":"implementation","runtime_id":CX,"harness":T3}]),
+        )
+    };
+    let baseline = acceptance();
+    assert_eq!(baseline["all"]["per_accepted"]["numerator"], 8);
+    assert_eq!(
+        baseline["all"]["per_accepted_cost"]["numerator_usd"],
+        0.00032
+    );
+    for field in ["per_accepted", "per_accepted_cost"] {
+        assert_eq!(baseline["all"][field]["lower_bound"], false);
+    }
+
+    success(w.run(
+        &w.tree,
+        &[
+            "start",
+            "--harness",
+            T3,
+            "--runtime",
+            CX,
+            "--year-month",
+            MONTH,
+            "--task",
+            &work_item("one"),
+        ],
+    ));
+    success(w.run(&w.tree, &["end", "--status", "failed"]));
+    let before = report(&w, "one");
+    rebuild(&w);
+    let after = report(&w, "one");
+    assert_eq!(before, after);
+    assert_eq!(
+        after["metric_coverage"]["total_tokens"]["reasons"]["unmeasured_run"],
+        1
+    );
+    let c = acceptance();
+    for row in [&c["groups"][0], &c["all"]] {
+        assert!(row["included"]["tokens"].is_null());
+        assert_eq!(row["included"]["observed_tokens"], 8);
+        assert_eq!(
+            row["per_accepted"],
+            json!({"denominator":1,"lower_bound":true,"numerator":8})
+        );
+        assert_eq!(
+            row["per_accepted_cost"],
+            json!({"denominator":1,"lower_bound":true,"numerator_usd":0.00032})
+        );
+    }
+    let plain = cohort_text(&w, "en", false, "plan.json");
+    for id in ["A", "all"] {
+        let group = plain
+            .lines()
+            .find(|line| line.contains(&format!("id={id} accepted=")))
+            .unwrap();
+        assert!(group.contains("tokens=≥8 per_accepted=≥8"), "{group}");
+        assert!(
+            group.contains("total_usd=unknown observed_usd=0.00032"),
+            "{group}"
+        );
+    }
+    for parent in [&after, &c["all"], &c["groups"][0]] {
+        let work = &parent["member_work"];
+        assert!(work["total_tokens"].is_null());
+        assert_eq!(work["assigned"]["tokens"], 8);
+        assert_eq!(work["assigned"]["estimated_cost_usd"], 0.00032);
+        assert_eq!(work["analysis"]["model_quality"]["observed_requests"], 2);
+    }
 }
