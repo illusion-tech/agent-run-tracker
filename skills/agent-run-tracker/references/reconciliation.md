@@ -496,6 +496,13 @@ If the preview passes:
 art --repo "$repo" --data-repo "$data" --json ingest codex --file "$log" --run "$run" --year-month "$month" --from-ordinal "$first" --to-ordinal "$last"
 ```
 
+Keep the original selection and the complete source prefix when checking
+for missing compaction responses. If a recorded marker is missing, recover
+the original file before retrying. A rebuild alone cannot enumerate a
+historical reason. After reimport, check `metric_coverage.requests.reasons`
+for the remaining distinct responses. Never widen the range just to
+resolve a marker.
+
 **Codex CLI export**
 
 Set `$exec` to the execution ID saved at the first import. Stop if it cannot be

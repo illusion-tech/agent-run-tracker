@@ -383,9 +383,12 @@ impl TelemetryDb {
                         (SELECT COUNT(1) FROM commit_links c WHERE c.run_id = r.run_id) AS commits,
                         r.harness_id, r.started_at_ms, r.ended_at_ms, r.gap_reason, r.parent_run_id,
                         r.root_runtime_id, r.root_runtime_version, r.completeness, r.end_tool_gaps,
-                        r.known_wait_time_ms, COALESCE(c.missing, 0)
+                        r.known_wait_time_ms, COALESCE(c.missing, 0) + COALESCE((
+                            SELECT SUM(d.missing_compactions) FROM desktop_usage d
+                            WHERE d.run_id=r.run_id
+                        ), 0)
                  FROM run_coverage r
-                 LEFT JOIN missing_compactions c ON c.owner=r.run_id
+                 LEFT JOIN missing_hosted_compactions c ON c.owner=r.run_id
                  WHERE (?1 IS NULL OR EXISTS (
                            SELECT 1 FROM run_tasks t WHERE t.run_id = r.run_id AND t.task_id = ?1))
                    AND (?2 IS NULL OR r.status = ?2)

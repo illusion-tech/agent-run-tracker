@@ -684,7 +684,7 @@ Reports estimate the cost of requests that state none from the public
 The computation runs when a report is queried and changes no stored data:
 
 - Published Run files are never rewritten.
-- The projection (`CACHE_SCHEMA_VERSION = 50`) stores only the facts of the
+- The projection (`CACHE_SCHEMA_VERSION = 51`) stores only the facts of the
   records, such as `cost_basis`, `started_at_ms`, `ended_at_ms` and
   `recorded_at_ms`.
 - Version 1 link bindings (`TelemetryDb::binding_measurements`) never read the
@@ -790,7 +790,11 @@ same for every source. What the records prove depends on the source:
   readings of the thread. A [matched compaction between flat readings](sources/codex_desktop_jsonl.md#context-compaction)
   counts once and cannot absorb later ordinary growth. A marker with a
   nonblank response ID missing from the entire file leaves the admitting
-  Run with `missing_compaction_response`, even without a usage summary. In
+  Run with `missing_compaction_response`, even without a usage summary.
+  Each direct Desktop revision replaces the full set of missing response
+  anchors for that source and Run. The projection adds the latest counts
+  across sources. Hosted snapshots count distinct unresolved responses
+  within their owner. In
   [CLI 0.179.0](sources/codex_cli_jsonl.md#context-compaction), `turn.completed`
   counts local summarization but can omit remote compaction without a visible
   marker. A CLI reading without an exhausted matching native interval
@@ -1445,6 +1449,13 @@ Validate the snapshot against the exact file prefix at the end, including
 on a cold rebuild of a direct Desktop file. A supplement alone cannot
 establish that the original call preceded the end. Native timestamps
 can repeat, so timestamps alone cannot identify later receipts.
+The projection binds each scoped end ID to a digest of the complete
+typed event in the transaction that admits it. Check the digest before
+skipping a duplicate, even after rebuilding or receiving later evidence.
+An exact replay adds nothing. A different declaration, including adding
+or dropping the scope, rolls back the batch. Keep the historical ID-only
+rule when neither end declares a scope.
+
 The unordered incremental API requires the named initiations and evidence
 for each stated gap in the batch or the previous projection. Check the
 merged Run's tool graph against the verified hosting records and request

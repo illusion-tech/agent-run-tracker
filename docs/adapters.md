@@ -60,7 +60,7 @@ reader to the CLI surface.
 
 Two kinds of records carry a version of their own: the coverage proofs of a
 Claude Code transcript import (`claude-code-transcript-0.3`) and the usage
-projections of Codex Desktop (`codex-desktop-0.3`).
+projections of Codex Desktop (`codex-desktop-0.4`).
 
 `art ingest inspect` takes the name and the options of an import command and
 previews that import without writing. The two Copilot sources differ: their

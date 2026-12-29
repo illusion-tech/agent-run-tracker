@@ -1052,10 +1052,16 @@ impl<'a> Rollout<'a> {
         }
         self.settle_tool_results()?;
         for (ordinal, id) in &self.compactions {
-            if let Some(&index) = self.response_ids.get(id) {
+            let response = self.response_ids.get(id);
+            if let Some(&index) = response {
                 self.totals.compaction(self.responses[index].at.ordinal);
-            } else {
-                diag.missing_compactions.push(*ordinal);
+            }
+            if let Some(anchor) = &self.public_anchor {
+                diag.compaction_markers.push(super::CompactionMarker {
+                    ordinal: *ordinal,
+                    response: crate::observations::codex_response(anchor.as_str(), id),
+                    matched: response.is_some(),
+                });
             }
         }
         for response in &self.responses {
@@ -1111,9 +1117,9 @@ impl<'a> Rollout<'a> {
         // A standalone read also needs a coverage record when a response
         // is missing, even if there is no residual snapshot usage to emit.
         let needs_coverage = diag
-            .missing_compactions
+            .compaction_markers
             .iter()
-            .any(|&n| self.filter.includes(n));
+            .any(|marker| !marker.matched && self.filter.includes(marker.ordinal));
         if !defer_usage && !needs_coverage {
             let projection = self.totals.project(self.first.unwrap_or(0), self.filter)?;
             diag.snapshot_audit = projection.audit;

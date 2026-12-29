@@ -784,6 +784,10 @@ pub enum EventPayload {
         update: DesktopUsageUpdate,
         ranges: Vec<OrdinalRange>,
         credits: Vec<DesktopUsageCredit>,
+        /// Complete, sorted set for the admitted ranges at this revision, even
+        /// on a delta. Earlier writers could state the gap without naming it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        missing_compaction_responses: Vec<crate::identity::PublicAnchor>,
         usage: Option<NormalizedUsage>,
         provenance: Provenance,
     },

@@ -36,9 +36,39 @@ struct Revision<'a> {
     credits: BTreeMap<CreditKey, &'a DesktopUsageCredit>,
     usage: Option<&'a NormalizedUsage>,
     gap_reason: Option<&'a str>,
+    missing_compaction_responses: &'a [PublicAnchor],
 }
 
 impl Revision<'_> {
+    fn check_compaction_markers(&self, markers: &[super::CompactionMarker]) -> Result<(), String> {
+        if !crate::pending_state::names(self.gap_reason, "missing_compaction_response") {
+            return Ok(());
+        }
+        // Only the original ranges can witness the previously admitted
+        // markers. A historical unenumerated reason proves at least one.
+        let retained: BTreeSet<_> = markers
+            .iter()
+            .filter(|m| {
+                self.admitted
+                    .range(..=m.ordinal)
+                    .next_back()
+                    .is_some_and(|(_, last)| m.ordinal <= *last)
+            })
+            .map(|m| &m.response)
+            .collect();
+        if retained.is_empty()
+            || self
+                .missing_compaction_responses
+                .iter()
+                .any(|id| !retained.contains(id))
+        {
+            return Err(format!(
+                "Codex Desktop 原选区缺少已记录的压缩标记 ({OVERLAP})"
+            ));
+        }
+        Ok(())
+    }
+
     fn ranges(&self) -> Vec<OrdinalRange> {
         self.admitted
             .iter()
@@ -79,6 +109,7 @@ fn latest_revisions(events: &[EventEnvelope]) -> Result<BTreeMap<&str, Revision<
             update,
             ranges,
             credits,
+            missing_compaction_responses,
             usage,
             provenance,
             ..
@@ -144,6 +175,7 @@ fn latest_revisions(events: &[EventEnvelope]) -> Result<BTreeMap<&str, Revision<
                 credits: known,
                 usage: usage.as_ref(),
                 gap_reason: provenance.gap_reason.as_deref(),
+                missing_compaction_responses,
             },
         );
     }
@@ -258,17 +290,26 @@ impl Diagnostics {
                 "Codex Desktop 日志早于已发布的用量证据 ({OVERLAP})"
             ));
         }
+        if let Some(old) = previous {
+            old.check_compaction_markers(&self.compaction_markers)?;
+        }
         let ranges = include_admission(previous, current);
         let credits = source.measurements(first, &ranges);
         let projected = source.project_ranges(first, &ranges)?;
         let totals::UsageBounds { usage, mut gaps } = projected.bounds()?;
         // Check all admitted ranges on every revision. A new slice cannot
         // clear an older gap, but a response anywhere in the grown file can.
-        if self
-            .missing_compactions
+        let mut missing_compaction_responses: Vec<_> = self
+            .compaction_markers
             .iter()
-            .any(|&ordinal| ranges.iter().any(|range| range.includes(ordinal)))
-        {
+            .filter(|marker| {
+                !marker.matched && ranges.iter().any(|range| range.includes(marker.ordinal))
+            })
+            .map(|marker| marker.response.clone())
+            .collect();
+        missing_compaction_responses.sort_unstable();
+        missing_compaction_responses.dedup();
+        if !missing_compaction_responses.is_empty() {
             gaps.insert("missing_compaction_response");
         }
         if let Some(previous) = previous {
@@ -346,6 +387,7 @@ impl Diagnostics {
             && credits.is_empty()
             && old.usage == usage.as_ref()
             && old.gap_reason == gap_reason.as_deref()
+            && old.missing_compaction_responses == missing_compaction_responses
         {
             // A matched result can coexist with an independently bound
             // request only when no claim, credit or usage is being added.
@@ -376,6 +418,7 @@ impl Diagnostics {
                 update: DesktopUsageUpdate::Delta,
                 ranges,
                 credits,
+                missing_compaction_responses,
                 usage,
                 provenance: Provenance {
                     source: DESKTOP_SOURCE.into(),
@@ -389,7 +432,7 @@ impl Diagnostics {
                         Completeness::Partial
                     },
                     gap_reason,
-                    adapter_version: "codex-desktop-0.3".into(),
+                    adapter_version: super::DESKTOP_USAGE_VERSION.into(),
                 },
             },
         }))
