@@ -422,7 +422,8 @@ pub struct TelemetryDb {
 // Layout 50 replays initial gaps and verifies the sources of scoped results.
 // Layout 51 keeps the latest direct compaction count and scoped end identities.
 // Layout 52 tracks unenumerated gaps and binds each Desktop usage revision.
-const CACHE_SCHEMA_VERSION: u32 = 52;
+// Layout 53 binds registration times and cross-Run handoffs to the original Run starts.
+const CACHE_SCHEMA_VERSION: u32 = 53;
 
 /// The fewest hexadecimal digits by which the cache resolves an abbreviated
 /// commit link: Git's shortest default abbreviation.
@@ -2168,7 +2169,8 @@ impl TelemetryDb {
             EventPayload::ExecutionEvidence {
                 fact:
                     crate::schema::ExecutionFact::MemberChange(_)
-                    | crate::schema::ExecutionFact::WorkResult(_),
+                    | crate::schema::ExecutionFact::WorkResult(_)
+                    | crate::schema::ExecutionFact::RunRegistration(_),
             } => {}
             EventPayload::ExecutionEvidence { fact } => {
                 if let Some(crate::outcomes::Fact::T3Run(r)) = crate::outcomes::fact(event) {
@@ -3615,6 +3617,17 @@ impl TelemetryDb {
                     }
                     if let Some(c) = crate::attribution::change(e) {
                         c.check_dataset(dataset, datasets)?;
+                    }
+                    if let Some(r) = crate::registration::fact(e) {
+                        r.check_dataset(dataset, datasets)?;
+                        if file
+                            .parent()
+                            .and_then(Path::file_name)
+                            .and_then(|s| s.to_str())
+                            != Some(&r.year_month)
+                        {
+                            return Err("registration_month_mismatch".into());
+                        }
                     }
                     if let Some(w) = crate::work::fact(e) {
                         w.check_dataset(dataset, datasets)?;

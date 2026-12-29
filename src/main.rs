@@ -1685,6 +1685,87 @@ fn work_item_ids(tasks: Vec<String>) -> Result<Vec<String>, CliError> {
     Ok(ids)
 }
 
+fn opening(
+    active: &ActiveRun,
+    tasks: &[String],
+    base_oid: Option<String>,
+    parent: Option<String>,
+) -> Vec<EventEnvelope> {
+    let run_id = &active.run_id;
+    let started_at_ms = active.started_at_ms;
+    let event = EventEnvelope {
+        schema_version: EVENT_SCHEMA_VERSION,
+        ingest_event_id: RecordKey::ArtCli {
+            run: run_id.clone(),
+            event: ArtCliEvent::RunStarted,
+        }
+        .encode(),
+        native_event_id: None,
+        run_id: run_id.clone(),
+        recorded_at_ms: Some(started_at_ms),
+        payload: EventPayload::RunStarted {
+            parent_run_id: parent,
+            role: active.role,
+            harness_id: active.harness_id.clone(),
+            harness_version: active.harness_version.clone(),
+            base_oid,
+            service_tier: None,
+            started_at_ms,
+            provenance: Provenance {
+                source: "art_cli".to_string(),
+                producer_instance_id: run_id.clone(),
+                source_anchor: None,
+                metric_mode: MetricMode::Delta,
+                scope: MetricScope::RunSelf,
+                completeness: Completeness::Complete,
+                gap_reason: None,
+                adapter_version: env!("CARGO_PKG_VERSION").to_string(),
+            },
+        },
+    };
+
+    let mut events = vec![event];
+    if let Some(root) = &active.declared_root_runtime {
+        let fact = agent_run_tracker::schema::ExecutionFact::RootRuntimeDeclared(root.clone());
+        events.push(fact.event(run_id, started_at_ms));
+    }
+    events.extend(tasks.iter().map(|task| task_linked(run_id, task)));
+    events
+}
+
+fn pointer_state(active: &ActiveRun) -> &'static str {
+    let Ok(contents) = resolve_run_file(
+        &active.data_repo,
+        &active.repo,
+        &active.year_month,
+        &active.run_id,
+    )
+    .and_then(|path| fs::read_to_string(path).map_err(|e| e.to_string())) else {
+        return "unverified";
+    };
+    let Ok(events) = contents
+        .lines()
+        .filter(|s| !s.trim().is_empty())
+        .map(serde_json::from_str::<EventEnvelope>)
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        return "unverified";
+    };
+    if events.iter().any(|e| e.run_id != active.run_id)
+        || !matches!(events.first().map(|e|&e.payload),
+        Some(EventPayload::RunStarted{started_at_ms,role,harness_id,harness_version,..}) if *started_at_ms == active.started_at_ms && *role == active.role && *harness_id == active.harness_id && *harness_version == active.harness_version)
+    {
+        "unverified"
+    } else if events
+        .iter()
+        .any(|e| matches!(e.payload, EventPayload::RunEnded { .. }))
+    {
+        "ended_pending_cleanup"
+    } else {
+        "active"
+    }
+}
+
 /// The record that links `task_id` to `run_id`. It carries no time, so
 /// linking a work item again writes the same record, which the writer skips.
 fn task_linked(run_id: &str, task_id: &str) -> EventEnvelope {
@@ -1874,7 +1955,18 @@ fn handle_run(
                 validate_year_month(month).map_err(CliError::Validation)?;
             }
             let worktree = ActiveRunLock::acquire(cwd)?;
-            worktree.require_idle()?;
+            if let Err(err) = worktree.require_idle() {
+                let state = worktree
+                    .load()
+                    .ok()
+                    .flatten()
+                    .as_ref()
+                    .map_or("unverified", pointer_state);
+                return Err(CliError::Detailed(
+                    WriteError::Runtime(err),
+                    json!({"pointer_state":state}),
+                ));
+            }
             // Read before this start announces its own Run in the lock file, and
             // told even if it fails, because the lock is released either way.
             let interrupted = worktree.interrupted_start();
@@ -1900,44 +1992,6 @@ fn handle_run(
                 let base_oid = current_head_oid(cwd);
                 let run_role: RunRole = role.into();
 
-                let event = EventEnvelope {
-                    schema_version: EVENT_SCHEMA_VERSION,
-                    ingest_event_id: RecordKey::ArtCli {
-                        run: run_id.clone(),
-                        event: ArtCliEvent::RunStarted,
-                    }
-                    .encode(),
-                    native_event_id: None,
-                    run_id: run_id.clone(),
-                    recorded_at_ms: Some(started_at_ms),
-                    payload: EventPayload::RunStarted {
-                        parent_run_id: parent,
-                        role: run_role,
-                        harness_id: harness.clone(),
-                        harness_version: harness_version.clone(),
-                        base_oid: base_oid.clone(),
-                        service_tier: None,
-                        started_at_ms,
-                        provenance: Provenance {
-                            source: "art_cli".to_string(),
-                            producer_instance_id: run_id.clone(),
-                            source_anchor: None,
-                            metric_mode: MetricMode::Delta,
-                            scope: MetricScope::RunSelf,
-                            completeness: Completeness::Complete,
-                            gap_reason: None,
-                            adapter_version: env!("CARGO_PKG_VERSION").to_string(),
-                        },
-                    },
-                };
-
-                let mut events = vec![event];
-                if let Some(root) = &declared_root_runtime {
-                    let fact =
-                        agent_run_tracker::schema::ExecutionFact::RootRuntimeDeclared(root.clone());
-                    events.push(fact.event(&run_id, started_at_ms));
-                }
-                events.extend(tasks.iter().map(|task| task_linked(&run_id, task)));
                 let active = ActiveRun {
                     run_id: run_id.clone(),
                     role: run_role,
@@ -1949,6 +2003,7 @@ fn handle_run(
                     repo,
                     data_repo,
                 };
+                let events = opening(&active, &tasks, base_oid.clone(), parent);
                 // Told before the Run is written; it never stops the start.
                 let pin = pin::check_remote_head(&active.data_repo, &version::build().local());
                 if !cli.json && !cli.quiet {
@@ -1961,6 +2016,9 @@ fn handle_run(
                         "ok": true,
                         "run_id": run_id,
                         "task_ids": tasks,
+                        "registered_at_ms": started_at_ms,
+                        "started_at_ms": started_at_ms,
+                        "year_month": active.year_month,
                         "base_oid": base_oid,
                         "jsonl_path": jsonl_path,
                         "trailer": format!("Agent-Run: {run_id}"),
@@ -2011,7 +2069,10 @@ fn handle_run(
                     .and_then(|path| linked_tasks(&path).ok())
             });
             if cli.json {
-                println!("{}", json!({ "active": active, "task_ids": tasks }));
+                println!(
+                    "{}",
+                    json!({ "active": active, "task_ids": tasks, "pointer_state":active.as_ref().map_or("idle",pointer_state) })
+                );
             } else if let Some(a) = active {
                 let elapsed = u64::try_from((now_ms() - a.started_at_ms).max(0)).unwrap_or(0);
                 println!(

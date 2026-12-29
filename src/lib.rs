@@ -28,6 +28,7 @@ pub mod pin;
 pub mod pricing;
 pub mod publish;
 pub mod redaction;
+pub mod registration;
 pub mod request_coverage;
 pub mod rules;
 pub mod run_id;

@@ -318,6 +318,16 @@ fn check_raw_event_json(raw: &Value, frozen: bool) -> Result<(), Vec<String>> {
                         Some("outcome") => crate::outcomes::KEYS,
                         Some("member_change") => crate::attribution::KEYS,
                         Some("work_result") => crate::work::KEYS,
+                        Some("run_registration") => &[
+                            "kind",
+                            "dataset",
+                            "task_id",
+                            "year_month",
+                            "start",
+                            "registered_at_ms",
+                            "evidence",
+                            "origin",
+                        ],
                         Some("planner_origin") => &["kind", "subject", "interval", "tools"],
                         Some("planner_binding") => &["kind", "subject", "response", "send"],
                         Some("planner_usage") => {

@@ -546,6 +546,8 @@ impl CounterStreamKey {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ExecutionFact {
     RootRuntimeDeclared(RootRuntime),
+    /// A new registration created by an explicit handoff or retrospective receipt.
+    RunRegistration(Box<crate::registration::Registration>),
     /// An independently supplied host observation joined to a native record.
     HostedMember(Box<crate::execution::HostedMember>),
     /// Only the native turn configuration and sampling selection.
