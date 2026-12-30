@@ -268,8 +268,13 @@ incomplete batches can fail. Rebuild from complete Run files.
 - Supply a native child member in the same batch as its first child
   history or an earlier batch. Parent requests and subsequent native
   readings must agree with the usage witnessed in copied history.
-  This check applies in either import order. It leaves Runs without
-  child history unchanged.
+  This check applies in either import order.
+- For the child's own requests and the parent responses it copied,
+  reusing a request ID must preserve the original evidence. Only
+  `producer_instance_id` may differ. A mismatch returns
+  `conflicting_history` and rolls back the batch, even if the history
+  arrives later in that batch. Supply compatible extra fields as a
+  separate native reading. Other requests retain their replay rules.
 - A Claude Code compaction belongs to one Run across direct and T3
   imports. A second owner fails with `record_owned_by_other_run` on
   incremental import and on rebuild. Layout 55 remains valid. When an

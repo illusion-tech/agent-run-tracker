@@ -689,6 +689,12 @@ impl<'a> ChildHistories<'a> {
             .is_some_and(|id| self.inherited.contains_key(id))
     }
 
+    pub(crate) fn constrains(&self, member: &execution::HostedMember) -> bool {
+        self.copied(member)
+            || matches!(RecordKey::decode(&member.record_id),
+                Ok(RecordKey::CodexDesktop { anchor, .. }) if self.children.contains_key(&anchor))
+    }
+
     pub(crate) fn check_parent(
         &self,
         member: &execution::HostedMember,

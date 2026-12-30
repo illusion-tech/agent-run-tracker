@@ -1195,6 +1195,13 @@ native reading through a single-header replay. Independent provider
 receipts retain their usual reconciliation rules.
 Resolve compaction gaps against admitted responses on that thread.
 
+The incremental API retains duplicate Codex requests until it has
+seen the entire batch. For a copied parent response or a request on
+the inherited child thread, compare each replay with the original
+member digest, which excludes the importing producer. Check committed
+bindings even when the batch adds no rows. A mismatch rolls back all
+writes, including any new bindings and idempotency keys.
+
 For Codex, reserve the corresponding CLI thread anchor for the native
 source and claim the response within the native thread. This blocks
 ambiguous cross-format overlap and re-keying the same response at a new
