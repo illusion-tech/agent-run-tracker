@@ -558,6 +558,9 @@ art --json run status
    the Run file and `.art/drafts/` in the data repository. Use a compatible
    build everywhere. Never stage these files manually. A draft still owns
    its requests. Its disposition authorizes neither import nor publication.
+   A linked T3 child remains reportable. If publication requires a parent
+   that is only a local draft (`missing_member_endpoint`), leave the child
+   unpublished. Never invent a task or remove the parent reference.
 4. When a real issue or PR exists, verify the work and repository match
    and the original worktree is idle. Review the **new** selection for
    `resume_task` before confirming. For a dataset declaring `gh:example/demo`,

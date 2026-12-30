@@ -1203,6 +1203,12 @@ Keep its JSONL, the data repository's private `.art/drafts/` directory,
 and the original worktree including pending records. Do not stage the
 JSONL with Git. Do not use an older reader or writer on this checkout.
 
+A T3 child linked to its own task stays reportable if its parent becomes
+a draft, even if the child starts later. Local checks still verify the
+parent and thread. Publication requires the parent in the selected files
+or at the pinned base. If the parent is only a local draft, publication
+of the dependent child stops with `missing_member_endpoint`.
+
 When there is a real work item, verify it belongs to the original work and
 repository. ART checks the declaration and syntax offline. It cannot check
 that the issue exists. For example, a dataset declaring `gh:example/demo`

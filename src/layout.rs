@@ -511,6 +511,8 @@ pub(crate) fn run_source_repo<'a>(
 #[derive(Default)]
 pub(crate) struct RepoSources {
     pub runs: Vec<PathBuf>,
+    /// Same-dataset witnesses for local delegation checks only.
+    pub draft_endpoints: BTreeMap<String, crate::attribution::Header>,
     pub records: Vec<PathBuf>,
     /// Directories and entries that could not be read, when the walk was
     /// asked to continue past them.
@@ -552,7 +554,8 @@ pub(crate) fn report_sources(
     repo: Option<&Path>,
 ) -> Result<RepoSources, SourceError> {
     let mut sources = repo_sources(layout, repo)?;
-    crate::write::drafts::exclude(layout.root, &mut sources.runs).map_err(String::from)?;
+    sources.draft_endpoints =
+        crate::write::drafts::exclude(layout.root, &mut sources.runs).map_err(String::from)?;
     Ok(sources)
 }
 

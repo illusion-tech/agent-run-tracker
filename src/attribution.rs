@@ -334,6 +334,36 @@ pub(crate) struct Header {
     delegator: Option<PublicAnchor>,
 }
 
+impl Header {
+    /// The only evidence a local draft can supply to a delegation check.
+    /// Never copy task, commit, usage or registration data into this view.
+    pub(crate) fn observe_endpoint(&mut self, e: &EventEnvelope) {
+        match &e.payload {
+            EventPayload::RunStarted {
+                parent_run_id,
+                harness_id,
+                ..
+            } => {
+                self.parent.clone_from(parent_run_id);
+                self.start = Some(record_digest(e));
+                self.t3 = harness_id == T3_DESKTOP;
+            }
+            EventPayload::ExecutionEvidence {
+                fact: ExecutionFact::RootRuntimeDeclared(r),
+            } => self.runtime = Some(r.runtime_id.clone()),
+            EventPayload::ExecutionEvidence {
+                fact: ExecutionFact::HostedMember(m),
+            } => {
+                self.root = Some(m.run_thread().clone());
+                if let Some(thread) = m.delegated_root() {
+                    self.delegator = Some(thread.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Edge {
     proof: Delegation,
@@ -661,24 +691,20 @@ impl Run {
 
     pub fn observe(&mut self, e: &EventEnvelope) -> Result<()> {
         self.header.imports.observe(e)?;
+        self.header.observe_endpoint(e);
         let mut request = None;
         let mut attempt = None;
         let tool = match &e.payload {
             EventPayload::RunStarted {
-                parent_run_id,
                 base_oid,
                 started_at_ms,
                 provenance,
-                harness_id,
                 ..
             } => {
                 self.header.base_oid.clone_from(base_oid);
                 self.header.registered = e
                     .recorded_at_ms
                     .filter(|ms| ms == started_at_ms && provenance.source == "art_cli");
-                self.header.parent.clone_from(parent_run_id);
-                self.header.start = Some(record_digest(e));
-                self.header.t3 = harness_id == T3_DESKTOP;
                 return Ok(());
             }
             EventPayload::CommitLinked { original_oid, .. } => {
@@ -719,18 +745,8 @@ impl Run {
                 return Ok(());
             }
             EventPayload::ExecutionEvidence {
-                fact: ExecutionFact::RootRuntimeDeclared(r),
-            } => {
-                self.header.runtime = Some(r.runtime_id.clone());
-                return Ok(());
-            }
-            EventPayload::ExecutionEvidence {
                 fact: ExecutionFact::HostedMember(m),
             } => {
-                self.header.root = Some(m.run_thread().clone());
-                if let Some(thread) = m.delegated_root() {
-                    self.header.delegator = Some(thread.clone());
-                }
                 self.subjects.insert(m.subject(), m.record_id.clone());
                 if let Ok(RecordKey::CodexDesktop { anchor, .. }) = RecordKey::decode(&m.record_id)
                 {
@@ -890,9 +906,19 @@ impl Graph {
             .extend(run.edges.iter().cloned().map(|e| (id.to_owned(), e)));
     }
 
-    pub fn check(&self) -> Result<()> {
+    pub fn check(self) -> Result<()> {
+        self.check_with_drafts(BTreeMap::new())
+    }
+
+    pub(crate) fn check_with_drafts(mut self, drafts: BTreeMap<String, Header>) -> Result<()> {
         self.work.check(&self.headers)?;
         crate::registration::check(&self.headers, &self.tasks)?;
+        // Only delegation and ancestry may use local structural evidence.
+        for (id, header) in drafts {
+            if self.headers.insert(id, header).is_some() {
+                return Err("run_is_draft");
+            }
+        }
         // Siblings must agree even before the parent's first measurement.
         let mut parents = BTreeMap::new();
         for (id, child) in &self.headers {

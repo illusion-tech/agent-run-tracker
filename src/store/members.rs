@@ -149,7 +149,13 @@ impl TelemetryDb {
                 .map_err(|e| e.to_string())?;
             graph.add(&row.get::<_, String>(0).map_err(sql)?, &run);
         }
-        graph.check().map_err(str::to_string)
+        let drafts = self
+            .state(super::DRAFT_ENDPOINTS)?
+            .map(|raw| serde_json::from_str(&raw))
+            .transpose()
+            .map_err(|e| e.to_string())?
+            .unwrap_or_default();
+        graph.check_with_drafts(drafts).map_err(str::to_string)
     }
 
     /// Fingerprint of the immutable public Run start. A parent link alone

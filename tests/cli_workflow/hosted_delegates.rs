@@ -29,6 +29,10 @@ fn rethread(proof: &Value, raw: &str, encoded: &str) -> Value {
 }
 
 fn child_run(w: &Workspace, parent: Option<&str>) -> String {
+    child_in(w, &w.tree, parent)
+}
+
+fn child_in(w: &Workspace, tree: &std::path::Path, parent: Option<&str>) -> String {
     let task = work_item("one");
     let mut args = vec![
         "start",
@@ -46,11 +50,11 @@ fn child_run(w: &Workspace, parent: Option<&str>) -> String {
     if let Some(id) = parent {
         args.extend(["--parent", id]);
     }
-    let id = success(w.run(&w.tree, &args))["run_id"]
+    let id = success(w.run(tree, &args))["run_id"]
         .as_str()
         .unwrap()
         .to_owned();
-    success(w.run(&w.tree, &["end", "--status", "succeeded"]));
+    success(w.run(tree, &["end", "--status", "succeeded"]));
     id
 }
 
@@ -378,6 +382,147 @@ fn a_delegated_review_keeps_its_parent_without_joining_the_parent_thread() {
     assert_eq!(member["fact"]["root_thread"], thread(ROOT));
     assert_eq!(member["fact"]["host_thread"], thread(TASK_THREAD));
     assert!(member["fact"]["delegation"].is_string());
+}
+
+#[test]
+fn draft_parent_after_delegation() {
+    draft_parent(false);
+}
+
+#[test]
+fn draft_parent_before_delegation() {
+    draft_parent(true);
+}
+
+fn draft_parent(shelve_first: bool) {
+    let w = Workspace::new("delegate-draft");
+    w.declare(&w.tree);
+    let oid = w.commit();
+    let tree = w.root.join("review");
+    crate::run_git(
+        &w.tree,
+        &["worktree", "add", "--detach", tree.to_str().unwrap()],
+    );
+    evidence::members::baseline(&w);
+    let start = success(w.run(
+        &w.tree,
+        &[
+            "start",
+            "--harness",
+            T3,
+            "--runtime",
+            CX,
+            "--year-month",
+            MONTH,
+        ],
+    ));
+    let parent = start["run_id"].as_str().unwrap();
+    success(w.run(&w.tree, &["link-commit", "--oid", &oid]));
+    fs::write(w.tree.join("cx.jsonl"), CODEX).unwrap();
+    fs::write(w.tree.join("cx.json"), cx(parent).to_string()).unwrap();
+    let selection = preview(&w, parent, CX);
+    success(collect(&w, parent, CX, Some(&selection)));
+    let original = fs::read(start["jsonl_path"].as_str().unwrap()).unwrap();
+    let apply = |args: &[&str]| {
+        let dry = success(w.run(&w.tree, args));
+        let key = dry["selection"].as_str().unwrap();
+        success(w.run(&w.tree, &[args, &["--expect-selection", key]].concat()))
+    };
+    let shelve = ["shelve", "--expect-run", parent];
+    if shelve_first {
+        apply(&shelve);
+    }
+    let runs = [child_in(&w, &tree, Some(parent))];
+    save(&w, MSG, &transcript());
+    let proof = delegate(&runs[0], THREADS[4]);
+    let dry = success(ingest(&w, &runs, &proof, &[MSG], None));
+    success(ingest(&w, &runs, &proof, &[MSG], dry["selection"].as_str()));
+    let summary = ["report", "summary", "--db", "warm.sqlite"];
+    if !shelve_first {
+        assert_eq!(success(command(&w, &summary))["total_runs"], 2);
+        apply(&shelve);
+    }
+    success(command(&w, &["validate"]));
+    let child = snapshot(&w, &runs).remove(0);
+    let cold = success(command(&w, &["sync", "rebuild", "--db", "cold.sqlite"]));
+    assert_eq!(cold["events_ingested"], child.lines().count());
+    check_draft_cache(&w, parent, &oid, &runs[0], &child);
+    let visible = success(command(&w, &summary));
+    assert_eq!(visible["total_runs"], 1);
+    assert_eq!(visible["total_requests"], 2);
+    let task = work_item("one");
+    let report = ["report", "task", &task, "--members", "--db", "cold.sqlite"];
+    let delegated = success(command(&w, &report));
+    assert_eq!(delegated["observed_input_tokens"], 140);
+    assert_eq!(delegated["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(delegated["runs"][0]["run_id"], runs[0]);
+    let publish = ["publish", "--task", &task, "--via", "push", "--dry-run"];
+    reject_other(command(&w, &publish), "missing_member_endpoint");
+    reject_other(
+        command(
+            &w,
+            &["publish", "--run", parent, "--via", "push", "--dry-run"],
+        ),
+        "run_is_draft",
+    );
+    assert_eq!(
+        fs::read(start["jsonl_path"].as_str().unwrap()).unwrap(),
+        original
+    );
+    apply(&["resume", "--run", parent, "--task", &task]);
+    success(w.run(&w.tree, &["end", "--status", "succeeded"]));
+    let restored = success(command(&w, &report));
+    assert_eq!(restored["runs"].as_array().unwrap().len(), 2);
+    assert_eq!(restored["observed_input_tokens"], 440);
+    let db = agent_run_tracker::store::TelemetryDb::open(&w.tree.join("cold.sqlite")).unwrap();
+    assert!(db.member_endpoint(parent).unwrap().is_some());
+    db.commit_link_main_oid(parent, &oid).unwrap();
+    assert_eq!(success(command(&w, &summary))["total_requests"], 3);
+    assert_eq!(snapshot(&w, &runs)[0], child);
+    assert_eq!(
+        success(command(&w, &publish))["member_scope"]["required_runs"],
+        json!([parent])
+    );
+}
+
+fn check_draft_cache(w: &Workspace, parent: &str, oid: &str, id: &str, child: &str) {
+    let mut db = agent_run_tracker::store::TelemetryDb::open(&w.tree.join("cold.sqlite")).unwrap();
+    assert!(db.member_endpoint(parent).unwrap().is_none());
+    assert!(db.commit_link_main_oid(parent, oid).is_err());
+    let rows = db.list_runs(None, None).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].run_id, id);
+    // The draft's original thread still constrains the child. A failed
+    // rebuild must also roll back the private context for incremental replay.
+    use agent_run_tracker::{
+        identity::PublicAnchor,
+        schema::{EventEnvelope, EventPayload, ExecutionFact},
+    };
+    let replay: Vec<EventEnvelope> = child
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let mut wrong = String::new();
+    for mut event in replay.iter().cloned() {
+        if let EventPayload::ExecutionEvidence {
+            fact: ExecutionFact::HostedMember(mut member),
+        } = event.payload
+        {
+            member.root_thread = PublicAnchor::derive("art-t3-thread-v1", "private-stranger");
+            event = ExecutionFact::HostedMember(member).event(id, event.recorded_at_ms.unwrap());
+        }
+        wrong.push_str(&serde_json::to_string(&event).unwrap());
+        wrong.push('\n');
+    }
+    let path = w.runs().join(format!("{id}.jsonl"));
+    fs::write(&path, wrong).unwrap();
+    let dir = w.data.join("data/v1/repos/demo");
+    assert_eq!(
+        db.rebuild_repo_dir(&dir).unwrap_err(),
+        "invalid_member_endpoint"
+    );
+    fs::write(&path, child).unwrap();
+    assert_eq!(db.ingest_events(&replay).unwrap(), 0);
 }
 
 #[test]

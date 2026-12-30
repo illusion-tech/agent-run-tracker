@@ -16,6 +16,9 @@ original worktree's pending state together with the data. Copying only
 the dataset loses the local disposition. Do not discard the worktree
 or change the data root while a receipt is outstanding. Resolve any
 `draft_pending` operation with the same build and reviewed inputs.
+Rebuilding the cache preserves local T3 parent checks for linked children
+while excluding draft usage and links. Publication still requires a
+publishable parent or an existing endpoint at the pinned base.
 
 The next release can [plan from T3 pages](cli-design.md#plan-from-host-pages).
 Check `sources[].timeline.pages.schema_version = 1`. ART 0.12.1

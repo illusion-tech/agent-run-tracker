@@ -1,6 +1,6 @@
 //! Private receipts for unlinked work. A draft is a visibility decision,
 //! never a second copy of the Run. The catalog always sees the original.
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{DataRepo, RunOpen, RunRef, WriteError, resolve_run_file, runtime};
+use crate::attribution::Header;
 use crate::config::{ActiveRun, ActiveRunLock, active_state, current_git_dir};
 use crate::fs_atomic::{check_original, replace_verified};
 use crate::git_dir::common_git_dir;
@@ -199,7 +200,7 @@ fn receipts(root: &Path) -> Result<Vec<PathBuf>> {
 /// Walk receipts, not just files still on disk. A missing or truncated draft
 /// must not free any of its claims, even on a cold catalog rebuild. Resolve
 /// only inside the caller's data root, never a path supplied by a receipt.
-pub(super) fn verify_claim_sources(root: &Path) -> Result<HashMap<String, PathBuf>> {
+pub(super) fn verify_claim_sources(root: &Path) -> Result<HashMap<String, (PathBuf, Header)>> {
     let mut hidden = HashMap::new();
     for path in receipts(root)? {
         let (receipt, _) = load(&path)?;
@@ -207,18 +208,19 @@ pub(super) fn verify_claim_sources(root: &Path) -> Result<HashMap<String, PathBu
         let target = resolve_run_file(root, &a.repo, &a.year_month, &a.run_id)
             .map_err(WriteError::Validation)?;
         let contents = read_file(&target)?;
-        verify_start(a, receipt.original(&contents)?)?;
-        hidden.insert(a.run_id.clone(), target);
+        let verified = verify_start(a, receipt.original(&contents)?)?;
+        hidden.insert(a.run_id.clone(), (target, verified.endpoint));
     }
     Ok(hidden)
 }
 
 /// Do not turn a broken receipt into permission to hide unrelated records.
 /// No per-Run filesystem probes in the common case without any drafts.
-pub(crate) fn exclude(root: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
+pub(crate) fn exclude(root: &Path, files: &mut Vec<PathBuf>) -> Result<BTreeMap<String, Header>> {
     let hidden = verify_claim_sources(root)?;
+    let mut endpoints = BTreeMap::new();
     if hidden.is_empty() {
-        return Ok(());
+        return Ok(endpoints);
     }
     let mut visible = Vec::with_capacity(files.len());
     for file in files.drain(..) {
@@ -226,20 +228,22 @@ pub(crate) fn exclude(root: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or_default();
-        if let Some(target) = hidden.get(id) {
+        if let Some((target, endpoint)) = hidden.get(id) {
             if &file != target && !crate::catalog::same_file(&file, target) {
                 return Err(invalid("draft_target_mismatch"));
             }
+            endpoints.insert(id.to_owned(), endpoint.clone());
         } else {
             visible.push(file);
         }
     }
     *files = visible;
-    Ok(())
+    Ok(endpoints)
 }
 
 #[derive(Default)]
-struct Counts {
+struct VerifiedStart {
+    endpoint: Header,
     records: usize,
     commits: usize,
     requests: usize,
@@ -247,8 +251,8 @@ struct Counts {
 
 /// Only an ordinary CLI start may be detached. Check the producer as well
 /// as the fields visible in the pointer, including the optional root engine.
-fn verify_start(active: &ActiveRun, text: &str) -> Result<Counts> {
-    let mut counts = Counts::default();
+fn verify_start(active: &ActiveRun, text: &str) -> Result<VerifiedStart> {
+    let mut verified = VerifiedStart::default();
     let mut root = None;
     let failed = || invalid("draft_identity_mismatch");
     for line in text.lines().filter(|s| !s.trim().is_empty()) {
@@ -259,6 +263,7 @@ fn verify_start(active: &ActiveRun, text: &str) -> Result<Counts> {
         {
             return Err(failed());
         }
+        verified.endpoint.observe_endpoint(&event);
         match event.payload {
             EventPayload::RunStarted {
                 role,
@@ -267,7 +272,7 @@ fn verify_start(active: &ActiveRun, text: &str) -> Result<Counts> {
                 started_at_ms,
                 provenance,
                 ..
-            } if counts.records == 0
+            } if verified.records == 0
                 && active.role == role
                 && active.harness_id == harness_id
                 && active.harness_version == harness_version
@@ -282,7 +287,7 @@ fn verify_start(active: &ActiveRun, text: &str) -> Result<Counts> {
                     })
                     .encode() => {}
             EventPayload::RunStarted { .. } => return Err(failed()),
-            _ if counts.records == 0 => return Err(failed()),
+            _ if verified.records == 0 => return Err(failed()),
             EventPayload::TaskLinked { .. } | EventPayload::RunEnded { .. } => {
                 return Err(invalid("draft_not_unlinked"));
             }
@@ -293,16 +298,16 @@ fn verify_start(active: &ActiveRun, text: &str) -> Result<Counts> {
                     return Err(failed());
                 }
             }
-            EventPayload::CommitLinked { .. } => counts.commits += 1,
-            EventPayload::RequestCompleted { .. } => counts.requests += 1,
+            EventPayload::CommitLinked { .. } => verified.commits += 1,
+            EventPayload::RequestCompleted { .. } => verified.requests += 1,
             _ => {}
         }
-        counts.records += 1;
+        verified.records += 1;
     }
-    if counts.records == 0 || root != active.declared_root_runtime {
+    if verified.records == 0 || root != active.declared_root_runtime {
         return Err(failed());
     }
-    Ok(counts)
+    Ok(verified)
 }
 
 fn owner(cwd: &Path) -> Result<(PathBuf, String)> {
@@ -314,7 +319,7 @@ fn owner(cwd: &Path) -> Result<(PathBuf, String)> {
 fn summary(receipt: &Receipt, text: &str, git: &Path) -> Result<Summary> {
     let evidence = &receipt.evidence;
     let active = &evidence.active;
-    let counts = verify_start(active, receipt.original(text)?)?;
+    let verified = verify_start(active, receipt.original(text)?)?;
     let imports = pending_state::load(git, &active.run_id).map_err(runtime)?;
     if digest(&encode(&imports)?) != evidence.pending_digest {
         return Err(invalid("draft_pending_changed"));
@@ -324,9 +329,9 @@ fn summary(receipt: &Receipt, text: &str, git: &Path) -> Result<Summary> {
         year_month: active.year_month.clone(),
         disposition: evidence.disposition,
         selection: receipt.selection.clone(),
-        records: counts.records,
-        commits: counts.commits,
-        requests: counts.requests,
+        records: verified.records,
+        commits: verified.commits,
+        requests: verified.requests,
         pending_imports: imports.len(),
         pending_requests: imports.iter().map(|p| p.pending_requests).sum(),
         pending_tools: imports.iter().map(|p| p.pending_tools).sum(),
