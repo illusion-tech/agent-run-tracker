@@ -41,6 +41,7 @@ use crate::schema::{
 use crate::store::{RewriteSummary, TelemetryDb, parse_pr_source};
 use crate::work_item::{Datasets, dataset_violation, work_item_violation};
 
+pub mod drafts;
 mod rewrites;
 
 /// Why a write did not happen.
@@ -123,6 +124,11 @@ pub struct DataRepo {
     root: PathBuf,
 }
 
+enum Access {
+    Ordinary,
+    DraftTransition,
+}
+
 impl DataRepo {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self { root: root.into() }
@@ -144,12 +150,28 @@ impl DataRepo {
     /// data repo cannot be read, when the target is invalid or does not
     /// satisfy `mode`, and when the Run holds records of another contract.
     pub fn begin(&self, target: RunRef<'_>, mode: RunOpen) -> Result<RunTxn<'_>, WriteError> {
+        self.begin_locked(target, mode, Access::Ordinary)
+    }
+
+    fn begin_locked(
+        &self,
+        target: RunRef<'_>,
+        mode: RunOpen,
+        access: Access,
+    ) -> Result<RunTxn<'_>, WriteError> {
         let state = local_state_dir(&self.root).map_err(runtime)?;
         let lock = IngestLock::acquire(
             &state.join("ingest.lock"),
             std::time::Duration::from_secs(30),
         )
         .map_err(runtime)?;
+        // A stale explicit target can bypass the worktree but never this lock.
+        if matches!(access, Access::Ordinary) {
+            drafts::ensure_writable(&self.root, target.run_id)?;
+        }
+        // A catalog refresh forgets claims when a file disappears or shrinks.
+        // Require the evidence behind every outstanding receipt first.
+        drafts::verify_claim_sources(&self.root)?;
         let catalog = Catalog::open_complete(&self.root, &state).map_err(|err| match err {
             CatalogError::Invalid(message) => WriteError::Validation(message),
             other => runtime(other.message()),
@@ -717,9 +739,7 @@ fn replay(
     Ok((to_write, skipped))
 }
 
-/// Directory for local, rebuildable state of one data repository: the ingest
-/// lock and the catalog. It ignores itself in Git and lies outside `data/`,
-/// so readers and `validate` never see it.
+/// Local state outside Git. Draft receipts must survive catalog rebuilds.
 pub(crate) fn local_state_dir(data_root: &Path) -> Result<PathBuf, String> {
     let dir = data_root.join(".art");
     fs::create_dir_all(&dir).map_err(|err| format!("创建 {} 失败: {err}", dir.display()))?;

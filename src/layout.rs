@@ -545,6 +545,17 @@ pub(crate) fn repo_sources(
     walk_sources(layout, repo, false)
 }
 
+/// Projection and publication see the same records. Source validation and
+/// all ownership checks still use the full walk, including local drafts.
+pub(crate) fn report_sources(
+    layout: &mut ReadLayout<'_>,
+    repo: Option<&Path>,
+) -> Result<RepoSources, SourceError> {
+    let mut sources = repo_sources(layout, repo)?;
+    crate::write::drafts::exclude(layout.root, &mut sources.runs).map_err(String::from)?;
+    Ok(sources)
+}
+
 /// Like [`repo_sources`], but continues past directories and entries that
 /// cannot be read and lists them in [`RepoSources::unreadable`]. Readers use
 /// it to keep every readable record; writers need a complete view.

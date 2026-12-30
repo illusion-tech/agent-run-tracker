@@ -923,6 +923,72 @@ fn published_records_are_never_rewritten() {
     }
 }
 
+#[test]
+fn a_local_draft_never_enters_the_publish_candidate() {
+    let repo = Repo::new("publish-draft");
+    let art = |args: &[&str]| {
+        let result = Command::new(env!("CARGO_BIN_EXE_art"))
+            .current_dir(&repo.data)
+            .env("ART_CONFIG", repo.dir.join("config.json"))
+            .args(["--json", "--repo", "demo", "--data-repo"])
+            .arg(&repo.data)
+            .arg("run")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        serde_json::from_slice::<serde_json::Value>(&result.stdout).unwrap()
+    };
+    let start = art(&["start", "--harness", "openai/codex/desktop"]);
+    let id = start["run_id"].as_str().unwrap();
+    let args = ["shelve", "--expect-run", id];
+    let preview = art(&args);
+    art(&[
+        &args[..],
+        &["--expect-selection", preview["selection"].as_str().unwrap()],
+    ]
+    .concat());
+    let mut forge = FakeForge::default();
+    let remote_before = repo.remote_refs();
+    let error = validation(publish(
+        &repo.request(Unit::Run(id.into()), Via::Push),
+        &mut forge,
+    ));
+    assert_eq!(error, "run_is_draft");
+    assert_eq!(repo.remote_refs(), remote_before);
+
+    // Reproduce interruption after the task link and pointer were written,
+    // before the private receipt was removed. The draft now matches the
+    // very task we publish, so a plain task filter would select it.
+    let receipt = repo.data.join(format!(".art/drafts/{id}.json"));
+    let mut intent: serde_json::Value =
+        serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
+    let item = task(1);
+    let resume = ["resume", "--run", id, "--task", &item];
+    let next = art(&resume);
+    intent["resume_task"] = next["resume_task"].clone();
+    intent["selection"] = next["selection"].clone();
+    art(&[
+        &resume[..],
+        &["--expect-selection", next["selection"].as_str().unwrap()],
+    ]
+    .concat());
+    fs::write(&receipt, serde_json::to_vec(&intent).unwrap()).unwrap();
+    let status = art(&["status"]);
+    assert_eq!(status["pointer_state"], "draft_pending");
+    assert_eq!(status["task_ids"][0], item);
+
+    // Exercise the real publish path against a local bare remote.
+    let public = repo.ended_run(1, &[1]);
+    let report = publish(&repo.request(Unit::Task(task(1)), Via::Push), &mut forge).unwrap();
+    assert_eq!(report.files.len(), 1);
+    assert!(report.files[0].path.contains(&public));
+    let tree = git(&repo.remote, &["ls-tree", "-r", "--name-only", "main"]);
+    assert!(tree.contains(&public));
+    assert!(!tree.contains(id) && !tree.contains(".art/"), "{tree}");
+    assert_eq!(art(&["drafts"])["drafts"][0]["run_id"], id);
+}
+
 /// Only an ended Run that links a work item is published, and a unit that
 /// selects nothing, or a work item of another repository, is refused.
 #[test]

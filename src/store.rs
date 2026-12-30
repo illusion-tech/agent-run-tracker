@@ -19,7 +19,7 @@ use crate::coverage::{RunNode, RunUsage};
 use crate::identity::{CLAUDE_TRANSCRIPT, CopilotRecord, DesktopRecord, PublicAnchor, RecordKey};
 use crate::layout::{
     ReadLayout, Section, SourceError, is_case_alias, is_pr_source, pr_file_path, repo_location,
-    repo_sources, repo_sources_partial,
+    repo_sources_partial, report_sources,
 };
 use crate::pricing::{
     BasisCost, CostBasisKey, MissingRateGap, PricelistInfo, PricingGap, ReportedCostBasis,
@@ -3904,7 +3904,7 @@ impl TelemetryDb {
         }
         let mut layout = ReadLayout::new(repos);
         let sources =
-            repo_sources(&mut layout, Some(&repo_data_dir)).map_err(SourceError::into_message)?;
+            report_sources(&mut layout, Some(&repo_data_dir)).map_err(SourceError::into_message)?;
         // Project each Run file as it is read. Only counter readings wait for
         // the end, so memory does not grow with the data repository.
         self.defer_recompute = true;
@@ -4801,12 +4801,18 @@ fn context_files(
                 unreadable,
             ))
         });
-    if let Ok(located) = located {
-        return Ok(located);
+    let (mut files, unreadable) = match located {
+        Ok(found) => found,
+        Err(_) => {
+            let mut layout = ReadLayout::new(repos);
+            let all = repo_sources_partial(&mut layout, None).map_err(SourceError::into_message)?;
+            (all.runs, all.unreadable)
+        }
+    };
+    if let Some(root) = crate::layout::data_root_of(repos) {
+        crate::write::drafts::exclude(root, &mut files)?;
     }
-    let mut layout = ReadLayout::new(repos);
-    let all = repo_sources_partial(&mut layout, None).map_err(SourceError::into_message)?;
-    Ok((all.runs, all.unreadable))
+    Ok((files, unreadable))
 }
 
 /// A cost in USD as whole billionths of a dollar, to the nearest one.

@@ -346,6 +346,46 @@ fn a_lock_file_without_a_mark_of_this_system_is_kept() {
     cli.json(&ingest);
 }
 
+#[test]
+fn a_draft_retry_reports_an_interrupted_successor_before_reactivating() {
+    let cli = Cli::new();
+    let draft = cli.json(&["run", "start", "--harness", "openai/codex/desktop"]);
+    let id = draft["run_id"].as_str().unwrap();
+    let release = ["run", "shelve", "--expect-run", id];
+    let key = cli.json(&release)["selection"].as_str().unwrap().to_owned();
+    let confirm = [&release[..], &["--expect-selection", &key]].concat();
+    cli.json(&confirm);
+    let resume = [
+        "run",
+        "resume",
+        "--run",
+        id,
+        "--task",
+        "gh:illusion-tech/demo#1",
+    ];
+    let next = cli.json(&resume)["selection"].as_str().unwrap().to_owned();
+    let restore = [&resume[..], &["--expect-selection", &next]].concat();
+
+    // A different start wrote its record but never published the pointer.
+    let mut mark: Value = serde_json::from_str(&cli.kill_waiting(&start_args(), true)).unwrap();
+    let (other, other_file) = cli.start();
+    let preserved = fs::read(&other_file).unwrap();
+    mark["note"] = serde_json::from_slice(&fs::read(cli.pointer()).unwrap()).unwrap();
+    fs::remove_file(cli.pointer()).unwrap();
+    for args in [&confirm, &restore] {
+        fs::write(cli.pointer_lock(), format!("{mark}\n")).unwrap();
+        let out = cli.art(args);
+        assert_eq!(error(&out, 1), "interrupted_start");
+        let body: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(body["interrupted_start"]["run_id"], other);
+        assert!(!cli.pointer().exists());
+        assert_eq!(cli.json(&["run", "drafts"])["drafts"][0]["selection"], key);
+        assert_eq!(fs::read(&other_file).unwrap(), preserved);
+    }
+    assert_eq!(cli.json(&restore)["resumed"], true);
+    assert_eq!(cli.json(&["run", "status"])["active"]["run_id"], id);
+}
+
 /// `run start` writes the Run before the pointer. A kill in between leaves a
 /// Run that nothing in the worktree names, so the next command names it.
 #[test]

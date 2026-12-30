@@ -20,6 +20,7 @@ unclear, pause tracking and continue the underlying task.
 | Read a report | [Read a report](#read-a-report); no Run is needed |
 | Track a Run | [Discover a source](#discover-a-source-before-recording) and [start or resume](#start-or-resume) |
 | Track a T3 task | [Check the host and engine](#check-identity-offline), then [select the timeline](references/ingestion.md#collect-a-t3-task-across-engines) |
+| No issue or PR resulted | [Release an unlinked Run locally](references/reconciliation.md#release-an-unlinked-run-locally) |
 | Change executor or recover missed work | [Handoff and backfill](references/ingestion.md#transfer-control-or-register-missed-work) |
 | Publish records | [Publish authorized records](references/reconciliation.md#publish-authorized-records) |
 
@@ -407,6 +408,8 @@ before retrying. Keep the saved ID even if another Run has started.
   `art --json run link-task --expect-run "$run" --task "$task"` before the end.
   Links are only added. Repeating one changes nothing. `art run end` refuses
   a Run without a work item, and an ended Run takes no new one.
+  If the work produced no issue or PR, [review a local disposition](references/reconciliation.md#release-an-unlinked-run-locally).
+  Keep the private receipt, original JSONL and worktree together.
 - **Commits.** Recheck the active Run, then link each real commit by its
   verified original OID. In the original worktree use
   `art --json run link-commit --expect-run "$run" --oid "$oid"`.

@@ -529,6 +529,59 @@ On failure the last object with `diagnostic_version: 1` gives `phase`,
 - Older releases may return text or an unversioned object. Stop automatic
   retries if the version or guidance is missing or unfamiliar.
 
+## Release an unlinked Run locally
+
+Check `art run --help` for `shelve`, `abandon`, `drafts` and `resume`.
+ART 0.12.1 lacks these commands. On an older build, retain the original
+worktree and pointer. Use a separate worktree for other work. Never edit
+the pointer, invent a work item, or move the Run file out of the dataset.
+
+1. In the original worktree verify the start receipt, owner, data root,
+   dataset, exact ID and month. Require `run status` to show the intended
+   open Run with `task_ids: []`. Stop on an unknown owner, unreadable
+   evidence, an existing link, or a handoff in progress. Confirm that
+   the executor has stopped and the owner wants this disposition.
+2. Choose `shelve` to put the work aside or `abandon` to cancel locally.
+   Keep the command identical between preview and confirmation. Both
+   retain the original facts and permit recovery.
+
+```sh
+art --json --repo "$repo" --data-repo "$data" run shelve --expect-run "$run"
+# Review the disposition, ID, month, events, commits and pending evidence.
+art --json --repo "$repo" --data-repo "$data" run shelve --expect-run "$run" --expect-selection "$selection"
+art --json --repo "$repo" --data-repo "$data" run drafts
+art --json run status
+```
+
+3. Check `released: true`, the draft receipt and an idle pointer before
+   starting new work. Protect the original worktree, its pending records,
+   the Run file and `.art/drafts/` in the data repository. Use a compatible
+   build everywhere. Never stage these files manually. A draft still owns
+   its requests. Its disposition authorizes neither import nor publication.
+4. When a real issue or PR exists, verify the work and repository match
+   and the original worktree is idle. Review the **new** selection for
+   `resume_task` before confirming. For a dataset declaring `gh:example/demo`,
+   `gh:example/other#7` fails even if its number matches.
+
+```sh
+art --json --repo "$repo" --data-repo "$data" run resume --run "$run" --task "$task"
+art --json --repo "$repo" --data-repo "$data" run resume --run "$run" --task "$task" --expect-selection "$resume_selection"
+art --json run status
+```
+
+Check `resumed: true`, the original pointer and the new link. The original
+start time still applies. Resolve pending evidence before normal closure.
+
+After interruption, compare `run drafts` with `run status`. If the old
+pointer remains with `draft_pending`, repeat only the matching confirmation.
+A receipt with `resume_task` requires the matching resume command even if
+the link is visible. If release succeeded and the worktree is idle, leave
+it idle until needed. A different pointer always takes precedence. Stop
+on a changed selection or missing evidence. Never clear a successor.
+If `interrupted_start` is returned, keep that separate Run ID and check
+its record before retrying. Missing or shortened draft files block Run
+writes. Recover the original evidence without deleting receipts.
+
 ## Recover a lost receipt
 
 Use the original worktree, saved Run ID, month, dataset and data root.

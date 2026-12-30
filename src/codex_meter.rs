@@ -641,7 +641,29 @@ pub fn add_context(
     repos: &std::path::Path,
     owners: &HashSet<String>,
 ) -> Result<(), String> {
-    use crate::layout::{ReadLayout, repo_sources};
+    context(ledger, repos, owners, Context::Ownership)
+}
+
+enum Context {
+    Ownership,
+    Report,
+}
+
+pub(crate) fn add_report_context(
+    ledger: &mut Ledger,
+    repos: &std::path::Path,
+    owners: &HashSet<String>,
+) -> Result<(), String> {
+    context(ledger, repos, owners, Context::Report)
+}
+
+fn context(
+    ledger: &mut Ledger,
+    repos: &std::path::Path,
+    owners: &HashSet<String>,
+    view: Context,
+) -> Result<(), String> {
+    use crate::layout::{ReadLayout, repo_sources, report_sources};
     let scopes: HashSet<_> = ledger
         .processes
         .values()
@@ -651,7 +673,11 @@ pub fn add_context(
         return Ok(());
     }
     let mut layout = ReadLayout::new(repos);
-    let files = repo_sources(&mut layout, None).map_err(|err| err.into_message())?;
+    let files = match view {
+        Context::Ownership => repo_sources(&mut layout, None),
+        Context::Report => report_sources(&mut layout, None),
+    }
+    .map_err(|err| err.into_message())?;
     for file in files.runs {
         let owner = file
             .file_stem()

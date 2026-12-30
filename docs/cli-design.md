@@ -115,6 +115,7 @@ first has the highest priority.
 | `run end`, `run readiness`, `run link-task`, `run link-commit` and imports without `--run`; `run defer`; `run clear-ended` | The active pointer of the worktree. The environment and user defaults do not override it, and conflicting destination or month flags are rejected. |
 | `run finalize` | The deferred record. `--data-repo` and `--repo` may only repeat what it holds. |
 | `validate` | Positional `DATA_REPO` → global `--data-repo` → nonempty `ART_DATA_REPO` → `default_data_repo` → current directory. |
+| `run shelve`, `run abandon`, `run drafts`, `run resume` | Both `--repo` and `--data-repo` are required. The original worktree and receipt must agree. |
 | `run status`, `run deferred` | None. They read the active pointer of the worktree and the deferred records of the repository. |
 | `ingest inspect` | None. It parses the given file and appends no event. |
 | `ingest locate` | None. It reads only the explicit local `--sessions-root`, with no environment fallback, and needs no data repository, Git worktree or Run. |
@@ -367,6 +368,11 @@ agree with the pointer. `--run` and `--expect-run` are mutually exclusive.
 Omitting both still selects the current Run. A separate `run status` check
 cannot reserve that Run for a later command.
 
+The [local disposition commands](#local-drafts) always require both
+destination flags. For `shelve` and `abandon`, `--expect-run` alone
+previews the disposition. Only confirmation takes the write locks
+and releases the pointer.
+
 **If a receipt is lost**, first check the original JSONL and
 `art --json run status`. Check `art --json run deferred` for a deferral.
 If the write is present, verify its contents. For an end, check the status
@@ -443,8 +449,8 @@ lock and can change a path between the final check and the rename.
 
 ### Startup and failure recovery
 
-Start, end without `--run`, `defer`, `clear-ended` and writes with
-`--expect-run` take an exclusive
+Start, end without `--run`, `defer`, `clear-ended`, confirmed [local
+draft operations](#local-drafts) and writes with `--expect-run` take an exclusive
 `<git-dir>/art/active-run.json.lock` before they read the pointer, and then
 the Run file lock. Each linked worktree has a pointer lock of its own. Start
 exits with code `1` and writes no new Run if the Git directory cannot be
@@ -482,9 +488,13 @@ pointer leaves an open Run that no pointer names. The next command that takes
 the pointer lock reports it once. Start prints a note on stderr, also with
 `--quiet`; with `--json`, it adds `interrupted_start` with `run_id`,
 `year_month` and `jsonl_path`. A command that fails, such as an end without an
-active Run, adds it to its error. ART keeps the record. Nothing was recorded
-under this Run, so end it with
+active Run, adds it to its error. ART keeps the record. Check the original
+Run and its work items. If linked, it can be ended with
 `art run end --run <RUN_ID> --year-month <YYYY-MM> --status cancelled`.
+An unlinked start without a pointer already leaves the worktree free.
+Keep the record. Only link it explicitly with `run link-task --run` if
+a real work item exists. [Local drafts](#local-drafts) require an active
+pointer for the original release.
 
 If ART cannot read the record at that moment, it reports the Run all the same
 and gives the reason, in JSON as `unverified`. A missing file counts as never
@@ -580,7 +590,7 @@ bypass a check.
 | [Workflow preflight](#workflow-preflight) | `preflight` |
 | [Setup and validation](#top-level-setup--validation) | `init`, `new-id`, `validate`, `version` |
 | [`registry`](#registry) | `lookup`, `check`, `pricelist` |
-| [`run`](#run-lifecycle-art-run) | `start`, `status`, `handoff`, `backfill`, `link-task`, `link-commit`, `readiness`, `end`, `defer`, `finalize`, `deferred`, `clear-ended`, `restore`, `list` |
+| [`run`](#run-lifecycle-art-run) | `start`, `status`, `shelve`, `abandon`, `drafts`, `resume`, `handoff`, `backfill`, `link-task`, `link-commit`, `readiness`, `end`, `defer`, `finalize`, `deferred`, `clear-ended`, `restore`, `list` |
 | [`ingest`](#log-ingestion-art-ingest) | `capabilities`, `locate`, `inspect`, `evidence`, `t3`, `codex`, `claude-code`, `claude-code-otel`, `claude-code-events`, `antigravity`, `mcode`, `zcode`, `opencode`, `copilot-otel`, `copilot-session` |
 | [`copilot`](#copilot-sources) | `watch`, `install-hooks` |
 | [`sync`](#synchronization-art-sync) | `pr`, `task`, `links`, `rebuild` |
@@ -1148,9 +1158,83 @@ art run start --harness <ID> [--role <ROLE>] [--harness-version <VER>]
 holds the pointer and `task_ids` the work items that the Run file links.
 `task_ids` is `null` when the file cannot be read. In an idle worktree both
 fields are `null`. Check `pointer_state` before taking action. It can be
-`idle`, `active`, `unverified`, `ended_pending_cleanup` or `handoff_pending`.
+`idle`, `active`, `unverified`, `ended_pending_cleanup`, `draft_pending` or `handoff_pending`.
 For the last case, keep the pointer and use `resume_selection` with the
 original release file. Do not run an older writer against a prepared ticket.
+
+For `draft_pending`, keep the pointer. Follow [local draft recovery](#local-drafts).
+
+#### Local drafts
+
+When the work produced no issue or pull request, the owner can release a
+Run started without `--task`. Choose `shelve` for work put aside or `abandon`
+for work cancelled locally. Both retain the original evidence and support
+recovery. Neither records a `run_ended` or a formal `cancelled` outcome.
+
+Use the **original worktree**, the saved start ID and both destination flags.
+First verify that the executor has stopped working on this Run and has
+authorized this specific disposition. The ID alone cannot prove consent.
+Check `art run status` and the start receipt. An unreadable task list
+(`null`) cannot establish an empty one (`[]`).
+
+```sh
+art --json --repo "$repo" --data-repo "$data" run shelve --expect-run "$run"
+# Review the preview. Substitute abandon on both calls for local cancellation.
+art --json --repo "$repo" --data-repo "$data" run shelve --expect-run "$run" --expect-selection "$selection"
+art --json --repo "$repo" --data-repo "$data" run drafts
+art --json run status
+```
+
+Without `--expect-selection`, the three state-changing commands only
+preview. Review `run_id`, `year_month`, `disposition` (`shelved` or
+`abandoned`), and `resume_task` when applicable. `records` counts the
+original events. `commits` and `requests` count commit links and request
+completion events. `pending_imports`, `pending_requests` and `pending_tools`
+describe this worktree's import records. These counts do not establish
+coverage. Keep the entire `selection` private. A changed selection needs
+a new review. Confirmation returns `preview: false` and `released: true`.
+Verify that the pointer is idle before starting another Run.
+
+`run drafts` verifies and lists local receipts for this dataset and
+worktree in `drafts`. Open drafts are absent from ordinary reporting,
+`run list` and publication. They retain their claims after cache rebuild.
+Even explicit writes to the saved Run are blocked (`run_is_draft`).
+Keep its JSONL, the data repository's private `.art/drafts/` directory,
+and the original worktree including pending records. Do not stage the
+JSONL with Git. Do not use an older reader or writer on this checkout.
+
+When there is a real work item, verify it belongs to the original work and
+repository. ART checks the declaration and syntax offline. It cannot check
+that the issue exists. For example, a dataset declaring `gh:example/demo`
+accepts `gh:example/demo#7` and rejects `gh:other/demo#7`. Preview in the
+idle original worktree, then use the **new** selection.
+
+```sh
+art --json --repo "$repo" --data-repo "$data" run resume --run "$run" --task "$task"
+art --json --repo "$repo" --data-repo "$data" run resume --run "$run" --task "$task" --expect-selection "$resume_selection"
+art --json run status
+```
+
+Success returns `resumed: true`. The Run is open with exactly one initial
+link. Its original ID, start clock and month remain in effect, including
+time spent shelved. Verify the pointer and link. Add other genuine work
+items with `link-task` and complete normal import, readiness and end checks.
+
+**Recovery.** Check both `run drafts` and `run status` after lost output.
+A receipt with no `resume_task` and an idle worktree confirms release.
+With the same pointer still present, repeat the original release confirmation.
+If `resume_task` is set, repeat the matching resume confirmation, even if
+the link or pointer is already visible. Use the saved `selection` of that
+receipt. Once the receipt is gone, verify the original Run, link and
+active pointer before continuing. A different owner, a prepared handoff,
+a changed record or unavailable pending evidence requires investigation.
+Never clear another pointer or invent a task to finish recovery.
+
+A missing or shortened draft file stops new Run writes across the data
+repository so a catalog refresh cannot free its claims. Restore the exact
+original file. If confirmation reports `interrupted_start`, save the
+reported Run ID and check that start separately. No draft or pointer was
+changed. Recheck the worktree before repeating the confirmation.
 
 #### Link work items
 
@@ -1311,7 +1395,8 @@ art run end --status <STATUS> [--completeness <LEVEL>] [--gap-reason <TEXT>]
   [`--expect-run`](#guard-a-write-to-the-active-run), which is checked first,
   so that a retry never ends the Run of a later executor.
 - A Run that links no work item cannot end (`run_without_work_item`, exit code
-  `2`). Link one with `run link-task` and end again.
+  `2`). Link one with `run link-task` and end again. If no work item exists,
+  consider [local drafts](#local-drafts).
 - `run_ended` records how the Run ended, never its usage or cost. Tokens and
   the estimated cost come from `art report task <TASK_ID>`, which adds them up
   from the records of the linked Runs each time. `report summary` gives counts
@@ -3498,6 +3583,9 @@ work item, Runs that link other work items too included, and the PR, task and
 link records of the work item. `--run` selects one Run file. ART refuses a Run
 that has not ended (`run_not_ended`) or links no work item
 (`run_without_work_item`), and a unit that selects nothing.
+
+A [local draft](#local-drafts) is excluded even during an interrupted
+resume. Selecting it explicitly by Run ID fails with `run_is_draft`.
 
 **Confirmation.** Preview every changed unit with `--dry-run`. Require
 `base_current: true`, read the actual file changes and check the destination

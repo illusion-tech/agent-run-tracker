@@ -308,3 +308,15 @@ backfill-session-mismatch = Check the log session, any session selector and the 
 backfill-session-unverified = The selected source must identify exactly one session for backfill. Check the native session IDs and select the registered session.
 backfill-position-mismatch = Use original Codex ordinals within the registered lines
 backfill-jsonl-required = Supply the original JSONL file for this backfill
+
+help-run-shelve = Preview shelving an unlinked Run or confirm to release its pointer. Supply --repo and --data-repo.
+help-run-abandon = Preview local cancellation of an unlinked Run or confirm to release its pointer. Keep all evidence. Supply --repo and --data-repo.
+help-run-drafts = Verify and list private receipts for the original worktree. Supply --repo and --data-repo.
+help-run-resume = Preview or confirm the first work item and reactivate the original draft. Supply --repo and --data-repo.
+arg-run-shelve-expect-run = Original active Run ID. On retry use the same ID, even if another Run has started.
+arg-run-abandon-expect-run = Original active Run ID. On retry use the same ID, even if another Run has started.
+arg-run-shelve-expect-selection = Confirm this exact shelving preview. Keep the same selection through recovery.
+arg-run-abandon-expect-selection = Confirm this exact local cancellation preview. Keep the same selection through recovery.
+arg-run-resume-expect-selection = Confirm this draft and work item from the resume preview.
+arg-run-resume-run = Original Run ID from art run drafts.
+arg-run-resume-task = A real work item of this dataset, such as gh:example/widget#42.

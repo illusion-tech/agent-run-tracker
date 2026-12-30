@@ -305,3 +305,11 @@ pin-ambiguous-remote = Cannot check the pinned release: the data repository has 
 pin-unavailable = Cannot read art-version.json at { $revision }. Check that the required Git objects are available locally.
 member-tasks = Affected items
 member-dependencies = Required Runs
+
+draft-shelved = Shelved
+draft-abandoned = Cancelled locally
+draft-counts = { $records } records, { $commits } commit links, { $requests } request completions, { $imports } import selections, { $pending } pending requests and { $tools } pending tools.
+draft-preview = Preview only. Verify ownership and evidence before confirming.
+draft-released = Pointer released. The draft remains private.
+draft-resumed = Work item linked. The original Run is active.
+no-drafts = This worktree has no drafts for the selected dataset.

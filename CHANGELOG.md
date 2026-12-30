@@ -9,11 +9,17 @@ are described on their GitHub Release pages.
 
 ### Highlights
 
+- **Release a Run without inventing a task** (#207). Preview and confirm
+  `run shelve` or `run abandon`, verify private receipts with `run drafts`
+  and use `run resume` when a real task exists. Drafts retain their
+  evidence and claim ownership outside reports and publication.
+
 - **Check where to record before starting** (#203). Run
   `art --json --data-repo "$data" --repo "$repo" preflight --task "$task" --harness "$harness" --runtime "$runtime"`
   to check the destination, local release pin, readers and current Run offline.
   A conflicting worktree pointer stops the check before ART opens records.
   Check the decision and verify ownership before continuing a saved Run.
+
 - **Query the CLI and handle partial failures** (#204). Run
   `art --json describe run end` or name another command to inspect its
   arguments, mode-specific results and side effects offline. JSON failures include a
@@ -96,6 +102,9 @@ are described on their GitHub Release pages.
 
 ### Upgrading
 
+- Before using drafts, upgrade readers and writers sharing the checkout.
+  Preserve [private receipts and pending records](docs/compatibility.md)
+  across cache rebuilds. No public data migration is needed.
 - Allow additional diagnostic fields and read JSON warnings on separate
   stderr lines before the final error. Preserve stdout check results even
   on failure. See the [CLI migration notes](docs/compatibility.md#cli-diagnostics-and-command-descriptions).

@@ -49,6 +49,24 @@ fn help_is_local_before_config_or_execution() {
             publish.contains("--expect-scope") && publish.contains(required),
             "{publish}"
         );
+        for action in ["shelve", "abandon", "drafts", "resume"] {
+            let help = success(lang, &["run", action, "--help"]);
+            assert!(help.contains("--repo") && help.contains("--data-repo"));
+            if action != "drafts" {
+                assert!(help.contains("--expect-selection"), "{help}");
+            }
+            if matches!(action, "shelve" | "abandon") {
+                let retry = if lang == "zh-CN" {
+                    "沿用原 ID"
+                } else {
+                    "same ID"
+                };
+                assert!(
+                    help.contains(retry) && !help.contains("--year-month"),
+                    "{help}"
+                );
+            }
+        }
         let end = success(lang, &["run", "end", "--help"]);
         assert!(
             end.contains("--expect-run <RUN_ID>") && end.contains("clear-ended"),
@@ -201,6 +219,8 @@ fn protected_errors_remain_redacted() {
         &["report", "compare", "--unknown", FAKE],
         &["ingest", "locate", "--source-anchor", FAKE],
         &["run", "handoff", "--unknown", FAKE],
+        &["run", "shelve", "--expect-selection", FAKE],
+        &["run", "resume", "--unknown", FAKE],
         &["run", "backfill", "--file", FAKE, "--unknown"],
         &["sync", "links", "--unknown", FAKE],
         &[
@@ -248,7 +268,11 @@ const ADDED_SINCE_V070: &[(&str, &str, &str)] = &[
     (
         "run",
         "  status       ",
-        "  handoff      预览或确认已释放工作树的交接，保留原 Run 的待收尾证据。
+        "  shelve       暂存未关联的 Run，保留记录并释放当前指针。
+  abandon      在本地取消未关联的 Run，保留可恢复的记录。
+  drafts       查看并核实当前工作树的本地草稿。
+  resume       关联真实工作项，在原工作树恢复草稿。
+  handoff      预览或确认已释放工作树的交接，保留原 Run 的待收尾证据。
   backfill     预览或确认历史漏记工作的追溯登记，保留活动指针。",
     ),
     (

@@ -15,8 +15,30 @@ use std::path::Path;
 
 use serde::Deserialize;
 
+use crate::identity::{ArtCliEvent, RecordKey};
 use crate::rules::Violation;
-use crate::schema::SCHEMA_VERSION;
+use crate::schema::{EVENT_SCHEMA_VERSION, EventEnvelope, EventPayload, SCHEMA_VERSION};
+
+/// The record that links `task_id` to `run_id`. It carries no time, so
+/// linking a work item again writes the same record, which the writer skips.
+pub fn task_linked(run_id: &str, task_id: &str) -> EventEnvelope {
+    EventEnvelope {
+        schema_version: EVENT_SCHEMA_VERSION,
+        ingest_event_id: RecordKey::ArtCli {
+            run: run_id.to_owned(),
+            event: ArtCliEvent::TaskLinked {
+                task_id: task_id.to_owned(),
+            },
+        }
+        .encode(),
+        native_event_id: None,
+        run_id: run_id.to_owned(),
+        recorded_at_ms: None,
+        payload: EventPayload::TaskLinked {
+            task_id: task_id.to_owned(),
+        },
+    }
+}
 
 /// The declaration of the datasets of a data repository, from its root.
 pub const DATASETS_FILE: &str = "data/v1/datasets.json";

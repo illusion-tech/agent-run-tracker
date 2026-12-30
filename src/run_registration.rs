@@ -432,6 +432,7 @@ fn transfer(
         }
         return Err(error(cli, "handoff_pointer_changed"));
     }
+    agent_run_tracker::write::drafts::ensure_writable(&req.root, &old.run_id)?;
     if deferred::exists(&common_git_dir(&current_git_dir(cwd)?)?, &old.run_id)? {
         return Err(error(cli, "deferred_handoff_predecessor"));
     }

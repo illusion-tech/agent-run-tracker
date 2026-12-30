@@ -12,6 +12,8 @@ use serde_json::Value;
 
 use super::{art_bin, run_git, temp_dir};
 
+#[path = "drafts.rs"]
+mod drafts;
 #[path = "expected_run.rs"]
 mod expected_run;
 #[path = "hosted.rs"]
