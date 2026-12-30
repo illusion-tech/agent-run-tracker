@@ -85,6 +85,10 @@ fn localize(cmd: Command, path: &str, lang: Lang) -> Command {
         let text = format!("{example}\n{}", lang.text("inspect-safety"));
         cmd = cmd.after_help(text);
     }
+    if path == "ingest-t3" {
+        let example = r#"{"schema_version":1,"fromOrdinal":1,"toOrdinal":1,"pages":[{"thread":{"threadId":"demo","runCount":1}}],"bindings":[]}"#;
+        cmd = cmd.after_help(format!("{}\n{example}", lang.text("t3-plan-example")));
+    }
     cmd
 }
 

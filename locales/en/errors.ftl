@@ -72,6 +72,7 @@ check-harness = Unregistered harness { $id }. Check art registry lookup --harnes
 check-runtime = Unregistered runtime { $id }. Check art registry lookup --runtime <ID>.
 host-selection-required = T3 imports require a bounded selection and matching execution evidence. Preview with ingest inspect first.
 host-unverified-t3-item = Copy T3 thread and run IDs unchanged. Check local activity IDs and kinds against their T3 run and native records. For Codex select one item per turn.
+host-launch-error = T3 launch { $ordinal } · { $detail }
 host-t3-segment-mismatch = List --run targets in order for the same work items. Start a new Run when the engine, provider instance or native session changes, or when collection resumes after a missing ordinal or an unverified launch.
 anchor-source-conflict = This session already has usage from another source. Check the thread and use one primary source.
 unverified-desktop-tool = The older Codex record lacks a verifiable call identity. Keep the original outcome.

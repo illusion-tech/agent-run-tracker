@@ -187,6 +187,28 @@ pub(super) fn session(raw: &str, items: &[&Item]) -> Result<String, Reason> {
     Ok(selection(raw, items)?.session)
 }
 
+/// Check both kinds of native identity before a Run exists. The bound
+/// reader uses the same enclosures to select the billable requests.
+pub(super) fn identities(
+    raw: &str,
+    items: &[&Item],
+    log: Option<&str>,
+) -> Result<(String, Vec<TranscriptRecord>), Reason> {
+    let Selection {
+        session,
+        selected,
+        lines,
+    } = selection(raw, items)?;
+    let mut records = Vec::new();
+    if let Some(log) = log {
+        let calls = parse_log(log)?;
+        let (requests, _) = compactions(&lines, &selected, &session, Some(&calls))?;
+        records.extend(requests.into_iter().map(TranscriptRecord::CompactRequest));
+    }
+    records.extend(selected.into_iter().map(TranscriptRecord::Message));
+    Ok((session, records))
+}
+
 fn parse_log(raw: &str) -> Result<Vec<Value>, Reason> {
     raw.trim_start_matches('\u{feff}')
         .lines()

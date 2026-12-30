@@ -1,0 +1,5 @@
+{"ordinal":0,"type":"session_meta","payload":{"id":"example-session","session_id":"example-session","source":"vscode","thread_source":"user","cli_version":"0.180.0"}}
+{"ordinal":1,"type":"event_msg","payload":{"type":"task_started","thread_id":"example-session","turn_id":"turn-A","root_turn_id":"turn-A"}}
+{"ordinal":2,"type":"token_usage_record","payload":{"thread_id":"example-session","session_id":"example-session","turn_id":"turn-A","root_turn_id":"turn-A","response_id":"resp_example","model":"gpt-5.4","usage":{"input_tokens":30,"output_tokens":5}}}
+{"ordinal":3,"type":"event_msg","payload":{"type":"item_completed","thread_id":"example-session","turn_id":"turn-A","root_turn_id":"turn-A","item":{"type":"AgentMessage","id":"msg_example0000000002"}}}
+{"ordinal":4,"type":"event_msg","payload":{"type":"task_complete","thread_id":"example-session","turn_id":"turn-A","root_turn_id":"turn-A"}}

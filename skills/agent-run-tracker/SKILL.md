@@ -193,8 +193,8 @@ lacks a capability. Never record a hosted session as a direct launch.
 
 | Work to collect | Procedure |
 | --- | --- |
-| A T3 task, including Claude Code or a change of engine | Check `timeline.schema_version = 5` and use the [task timeline](references/ingestion.md#collect-a-t3-task-across-engines). [Collect in batches](references/ingestion.md#long-t3-threads) while launch records remain available. |
-| A single T3 Codex turn | Check `guarded_import.turn_evidence` and [match a completed item](references/ingestion.md#collect-a-t3-codex-turn). Revisit a running prefix after the turn ends. |
+| A T3 task, including Claude Code or a change of engine | Check `timeline.pages.schema_version = 1` and [plan from pages](references/ingestion.md#collect-a-t3-task-across-engines) with `ingest t3 --pages --plan`. [Collect in batches](references/ingestion.md#long-t3-threads) while launch records remain available. |
+| A single T3 Codex turn | Check page support and `guarded_import.turn_evidence`, then [match a completed item](references/ingestion.md#collect-a-t3-codex-turn) in a one-turn interval. Revisit a running prefix after the turn ends. |
 | A verified Codex or Antigravity launch in T3 | Check `guarded_import` and use [the matching launch version](references/ingestion.md#other-hosted-launches). |
 | A direct Codex CLI process with independent launch evidence | Check `process_meter` and [select the primary source](references/sources/codex_cli_jsonl.md#verified-process-metering) before importing either log. |
 | Another direct import | [Choose a reader](references/ingestion.md#choose-a-reader) and save the starting boundary. [Locate the session](references/locating.md) only when `locate.supported` is true and reading the candidate files is authorized. |

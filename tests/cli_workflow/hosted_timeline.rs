@@ -4,6 +4,8 @@ use super::*;
 
 #[path = "hosted_delegates.rs"]
 mod delegates;
+#[path = "hosted_pages.rs"]
+mod pages;
 #[path = "hosted_reconciliation.rs"]
 mod reconciliation;
 

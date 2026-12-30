@@ -1035,12 +1035,15 @@ fn private_ingest_args() -> bool {
     let mut args = env::args_os().skip_while(|arg| arg != "ingest").skip(1);
     args.any(|arg| {
         arg == "locate"
+            || arg == "t3"
             || matches!(
                 arg.to_string_lossy().split('=').next(),
                 Some(
                     "--located-stdin"
                         | "--sessions-root"
                         | "--evidence-file"
+                        | "--pages"
+                        | "--plan"
                         | "--expect-selection"
                 )
             )

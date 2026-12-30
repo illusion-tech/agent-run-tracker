@@ -7,12 +7,22 @@ or `transcript.jsonl`. Pass a transcript that was copied elsewhere with
 subagent writes a transcript of its own.
 
 For T3 Code Desktop follow the [hosted procedure](../ingestion.md#hosted-t3-requests).
-For [version 5](../ingestion.md#collect-a-t3-task-across-engines) keep the
-original path, confirm the session and use unique matching tool IDs
-or independent step witnesses. Without the transcript leave the launch
-unmeasured. For earlier versions use verified planner positions and
-creation times. Version 2 can retain pending tool attempts. The commands
-below apply to the direct surface.
+For [host pages or a v5 timeline](../ingestion.md#collect-a-t3-task-across-engines)
+keep the original path, confirm the session and use unique matching tool
+IDs or independent step witnesses. Without the transcript leave the
+launch unmeasured. For earlier versions use verified planner positions
+and creation times. Version 2 can retain pending tool attempts.
+
+For ACP receipts look in the T3 provider's Antigravity data directory
+for `brain/` and `log/`. With `--pages`, bind the full transcript and
+the server log separately, for example with `--source ag "$transcript"`
+and `--source server "$log"`. Use `"source":"ag","acpLog":"server"` in
+the binding. Check that mapped message steps, tool IDs and ACP responses
+belong to the same user input. Each launch needs a distinct send.
+Recheck the original interval when a fuller transcript reveals another
+input or a repeated response ID. A changed log requires a fresh preview.
+
+The commands below apply to the direct surface.
 
 Set `$first` and `$last` to the `step_index` of the first and the last
 `PLANNER_RESPONSE` of this Run. Both ends are inclusive, and the tool calls of a

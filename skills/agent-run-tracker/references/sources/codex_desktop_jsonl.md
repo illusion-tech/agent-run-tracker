@@ -9,8 +9,10 @@ than `v0.3.0` and does not support this source. It can accept the file and
 import nothing, so update it first.
 
 For T3 Code Desktop use the [hosted procedure](../ingestion.md#hosted-t3-requests)
-with an authorized explicit file and native ordinals. Check for [T3 turn evidence](../ingestion.md#collect-a-t3-codex-turn)
-before requesting a per-response launch record. The native version
+with an authorized explicit file. A [T3 turn](../ingestion.md#collect-a-t3-codex-turn)
+uses a host ordinal and a completed item. ART derives the native
+ordinals from the session file. Check for this capability before
+requesting a per-response launch record. The native version
 belongs in `identity.runtime_version`. Check `guarded_import.native_tools`
 for mixed ranges. A scoped attempt belongs to its initiation range.
 With the version listed in `guarded_import.code_mode`, confirm script results

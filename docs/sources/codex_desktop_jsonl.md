@@ -102,9 +102,11 @@ usage and an open tail. Additional evidence has separate version limits.
 Match `assistant_message` to `AgentMessage`, `command_execution` to
 `CommandExecution` or `dynamic_tool` to `McpToolCall` by exact native ID.
 The [T3 timeline](../cli-design.md#collect-a-t3-task-across-engines)
-applies the same checks independently to each Codex launch. It can
-reuse the same native file across separate ART Runs on either side
-of an engine switch. A host completion alone supplies no token amounts. Require a contiguous
+applies the same checks independently to each Codex launch. With
+`ingest t3 --pages`, bind one completed local `itemId` per measured
+launch. Reuse a named source for the same native file across separate
+ART Runs on either side of an engine switch. A host completion alone
+supplies no token amounts. Require a contiguous
 window, a matching root turn and unique response identities. Import
 only native request deltas. A compaction's `latest_token_usage_record`
 can refer to an earlier request. Never count it as a new response.

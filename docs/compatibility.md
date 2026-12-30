@@ -6,6 +6,12 @@ and early T3 builds. ART 0.12.1 lets you select
 [later Codex turns after a T3 disconnect](sources/codex_desktop_jsonl.md#earlier-disconnects).
 It keeps the same record formats and cache layouts.
 
+The next release can [plan from T3 pages](cli-design.md#plan-from-host-pages).
+Check `sources[].timeline.pages.schema_version = 1`. ART 0.12.1
+understands existing v4 and v5 projections but cannot read this new
+private input. Retain an unverified gap if no checked projection is
+available. Planning changes no public records, validators or caches.
+
 The next release adds a schema v3 outcome for
 [native Codex children with inherited history](sources/codex_desktop_jsonl.md#inherited-native-child-history).
 ART 0.12.1 cannot validate or rebuild a Run containing

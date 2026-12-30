@@ -385,7 +385,9 @@ pub(super) fn execute(
                 });
                 value["timeline"] = json!({
                     "command":"ingest t3", "schema_version":5, "stdin":true,
-                    "file_index":"zero_based", "coverage":if s.source == CODEX_DESKTOP {"turn_or_prefix"} else {"matched_requests"}
+                    "file_index":"zero_based", "coverage":if s.source == CODEX_DESKTOP {"turn_or_prefix"} else {"matched_requests"},
+                    "pages":{"schema_version":1, "stdin":true, "plan":"ingest t3 --pages --plan",
+                             "source":"--source NAME PATH"}
                 });
                 if s.source == ANTIGRAVITY {
                     value["timeline"]["acp_log_index"] = json!("stream_response_ids");

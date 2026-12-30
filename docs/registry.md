@@ -150,6 +150,11 @@ with its actual runtime. The [adapter guide](adapters.md#hosting-a-native-engine
 lists supported combinations and the capabilities each needs. Adding a
 registry entry alone does not add a reader.
 
+For [T3 host pages](cli-design.md#plan-from-host-pages), a named
+provider instance needs an independently verified driver. The CLI
+checks that driver against the native source. A model label cannot
+select a runtime or split a continuing session.
+
 For `openai/codex`, an exact harness and runtime pair still needs
 [native turn evidence](sources/codex_desktop_jsonl.md#earlier-disconnects)
 for each T3 root turn, including after a disconnect. A native child

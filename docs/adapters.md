@@ -29,6 +29,9 @@ Code check `timeline.delegation` and `timeline.compaction_file_index` before
 using those options. For Antigravity with ACP receipts also check
 `timeline.acp_log_index`. Timeline and launch
 versions describe the private inputs. Public records use schema v3.
+When `timeline.pages.schema_version = 1` is present, use
+[`ingest t3 --pages --plan`](cli-design.md#plan-from-host-pages) to
+check the task interval and required Runs before registration.
 
 For [guarded imports](cli-design.md#guarded-t3-imports), read
 `sources[].guarded_import`. Codex supports launch versions 1, 3 and 4.

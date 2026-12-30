@@ -1417,6 +1417,15 @@ then the attempt counts without an inferred predecessor. Require
 matching predecessors and an acyclic graph. Request retry edges connect
 separate requests. They cannot supply a missing request or a tool result.
 
+The private [T3 page reader](cli-design.md#plan-from-host-pages)
+normalizes selected launch headers, local item references and
+caller-authorized source names into the v5 timeline. Its pre-registration
+plan has no Run identity or access to the store. Both paths use the
+same native identity checks and segment boundaries. When targets are
+provided, the partition also preserves previously measured owners.
+Only the bound preview computes the selection for a write. Pages, paths
+and local names stay out of events.
+
 A public `t3_run` observation names one host launch through derived
 thread, launch and provider references. The ordinal belongs to the
 thread. `first` and `last` bound the expected work interval, including
