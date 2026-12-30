@@ -82,10 +82,14 @@ impl TelemetryDb {
         proof.unmeasured_requests = unmeasured.len();
         // A manifest on an observed Run cannot enumerate work outside
         // its own scope, or erase a known outstanding compaction.
-        (proof.missing_turn,proof.missing_compaction) = self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM run_gaps WHERE run_id=?1 AND reason='missing_t3_turn'),
-                    EXISTS(SELECT 1 FROM run_gaps WHERE run_id=?1 AND reason='missing_compaction_response')",
-            [run], |r| Ok((r.get(0)?,r.get(1)?))).map_err(|e|e.to_string())?;
+        (proof.missing_turn, proof.missing_compaction) = self
+            .conn
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM run_gaps WHERE run_id=?1 AND reason='missing_t3_turn'),
+                        EXISTS(SELECT 1 FROM run_gaps WHERE run_id=?1 AND reason='missing_compaction_response')",
+            )
+            .and_then(|mut stmt| stmt.query_row([run], |r| Ok((r.get(0)?, r.get(1)?))))
+            .map_err(|e| e.to_string())?;
         Ok(proof)
     }
 

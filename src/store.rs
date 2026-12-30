@@ -4169,7 +4169,7 @@ impl TelemetryDb {
     fn coverage_rows(&self) -> Result<Vec<CoverageRow>, String> {
         let mut stmt = self
             .conn
-            .prepare(
+            .prepare_cached(
                 "SELECT r.run_id, (SELECT group_concat(t.task_id, ',' ORDER BY t.task_id)
                                    FROM run_tasks t WHERE t.run_id = r.run_id),
                         COALESCE(r.coverage, 'unknown'), r.coverage_reason,
