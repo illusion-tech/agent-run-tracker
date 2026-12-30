@@ -210,6 +210,25 @@ pub enum Entry {
 /// # Errors
 /// Returns a directory that exists and cannot be read.
 pub fn list(common_dir: &Path) -> Result<Vec<Entry>, String> {
+    list_entries(common_dir, false)
+}
+
+/// List local receipts without following links to arbitrary source files.
+///
+/// # Errors
+/// The metadata directories must be readable ordinary directories when present.
+pub fn list_local(common_dir: &Path) -> Result<Vec<Entry>, String> {
+    for path in [common_dir.join("art"), dir(common_dir)] {
+        match path.symlink_metadata() {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Ok(meta) if meta.is_dir() => {}
+            _ => return Err("deferred_unverified".into()),
+        }
+    }
+    list_entries(common_dir, true)
+}
+
+fn list_entries(common_dir: &Path, regular_only: bool) -> Result<Vec<Entry>, String> {
     let dir = dir(common_dir);
     let entries = match fs::read_dir(&dir) {
         Ok(entries) => entries,
@@ -230,6 +249,9 @@ pub fn list(common_dir: &Path) -> Result<Vec<Entry>, String> {
         .map(|(file, run_id)| {
             let path = dir.join(&file);
             let read = validate_run_id(&run_id).and_then(|()| {
+                if regular_only && !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                    return Err("deferred_unverified".into());
+                }
                 fs::read_to_string(&path)
                     .map_err(|err| format!("读取 {} 失败: {err}", path.display()))
                     .and_then(|text| parse(&path, &run_id, &text))

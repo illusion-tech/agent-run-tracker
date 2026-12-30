@@ -237,6 +237,29 @@ impl Source {
     fn accepts(&self, runtime: Option<&str>) -> bool {
         runtime.is_none() || self.runtime() == runtime
     }
+
+    fn identity(&self, harness: &str) -> serde_json::Value {
+        let hosted_claude = harness == T3 && self.source == CLAUDE_TRANSCRIPT;
+        json!({
+            "source":self.source,
+            "adapter":if hosted_claude { "t3" } else { self.adapter },
+            "runtime_id":if harness != T3 && self.source == CLAUDE_TRANSCRIPT { None } else { self.runtime() },
+            "inspect_only":self.inspect_only
+        })
+    }
+}
+
+fn matching_sources(harness: &str, runtime: Option<&str>) -> Vec<&'static Source> {
+    sources_for(harness)
+        .filter(|s| s.accepts(runtime))
+        .collect()
+}
+
+pub(super) fn readers(harness: &str, runtime: Option<&str>) -> Vec<serde_json::Value> {
+    matching_sources(harness, runtime)
+        .iter()
+        .map(|s| s.identity(harness))
+        .collect()
 }
 
 fn sources_for(harness: &str) -> impl Iterator<Item = &'static Source> {
@@ -373,9 +396,7 @@ pub(super) fn execute(
         report["runtime_id"] = json!(runtime);
     }
     query.validate(harness, runtime, opts)?;
-    let sources: Vec<_> = sources_for(harness)
-        .filter(|s| s.accepts(runtime))
-        .collect();
+    let sources = matching_sources(harness, runtime);
     let guidance = "按实际文件格式选来源，先用 art ingest inspect <adapter> 预览相同区间。活动日志不加 --finalize。版本未知可省略 --harness-version。";
     if opts.json {
         // Keep machine guidance in the same language as Source::guidance.
@@ -390,7 +411,9 @@ pub(super) fn execute(
         report["sources"] = sources.iter().map(|s| {
             let mut value = json!(s);
             value["workflows"] = json!(query.routes(harness, s));
-            value["runtime_id"] = json!(if harness!=T3 && s.source==CLAUDE_TRANSCRIPT {None} else {s.runtime()});
+            let identity = s.identity(harness);
+            value["runtime_id"] = identity["runtime_id"].clone();
+            value["adapter"] = identity["adapter"].clone();
             value["version_target"] = json!(s.version_source.map(|_| {
                 if harness == T3 { "runtime_version" } else { "harness_version" }
             }));
@@ -423,7 +446,6 @@ pub(super) fn execute(
                         "requires":["--run","--file","--evidence-file","--expect-selection","--repo","--data-repo"],
                         "range":"activity_items"
                     });
-                    value["adapter"]=json!("t3");
                     value["ranges"]=json!([]);
                     value["required_args"]=json!(["--run","--file","--evidence-file"]);
                     value["guidance"]=json!(timeline);

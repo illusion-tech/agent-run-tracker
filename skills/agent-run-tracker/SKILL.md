@@ -14,7 +14,8 @@ unclear, pause tracking and continue the underlying task.
 | --- | --- |
 | Install this Skill | [Install the Agent Skill](references/installation.md) |
 | Look up or check a harness, runtime or model ID | [Check identity offline](#check-identity-offline), then stop |
-| See the active Run | `art --json run status` |
+| Check a destination or take over work | [Check the workflow](#check-the-workflow) |
+| See details for an authorized pointer | `art --json run status` |
 | Inspect a command offline | `art --json describe run end` or supply another command path |
 | Read a report | [Read a report](#read-a-report); no Run is needed |
 | Track a Run | [Discover a source](#discover-a-source-before-recording) and [start or resume](#start-or-resume) |
@@ -272,6 +273,59 @@ Preview all affected files and endpoints before sharing any correction.
    when you switch projects. Keep the config and its sibling `producers.json`
    private and outside both repositories.
 
+## Check the workflow
+
+Before opening any logs, [bind the destination](#bind-the-worktree-and-destination)
+and [verify the actual identities](#check-identity-offline). In the business
+worktree run one offline check per work item. Omit an unknown direct runtime.
+T3 requires the actual runtime.
+
+```sh
+art --json --data-repo "$data" --repo "$repo" preflight \
+  --task "$task" --harness "$harness" --runtime "$runtime"
+```
+
+To check your own saved receipt, add `--expect-run "$run" --year-month "$month"`
+using the original storage month. Never take the ID from the pointer as
+proof that you own it. A task may be shared by different sessions.
+
+Read `preflight_schema_version`, `checks`, all `reasons` and the prerequisites
+in `actions`. Exit 0 includes `stop`. Pause tracking on a failure, unknown
+schema or decision, or an unresolved prerequisite. These four examples
+show selected fields from independent receipts for an idle worktree,
+a possible continuation, an ended Run awaiting cleanup and a conflict.
+
+```json
+[
+  {"preflight_schema_version":1,"decision":"start","reasons":["worktree_idle"],"actions":[{"kind":"start_run","requires":["tracking_authorized","recheck_on_write"]}]},
+  {"preflight_schema_version":1,"decision":"resume_candidate","reasons":["session_continuity_required"],"actions":[{"kind":"verify_session","requires":["original_receipt","independent_continuity_evidence","recheck_on_write"]}]},
+  {"preflight_schema_version":1,"decision":"review_cleanup","reasons":["ended_pending_cleanup"],"actions":[{"kind":"verify_before_clear_ended","requires":["owner_confirmed","terminal_rechecked","expected_run_id"]}]},
+  {"preflight_schema_version":1,"decision":"stop","reasons":["target_conflict"],"actions":[{"kind":"verify_target","requires":[]}]}
+]
+```
+
+- Check the declared repository in `target`. An empty report cannot confirm
+  the dataset. For `target_conflict`, leave both destinations alone.
+  `run status` can open the pointer's destination even with explicit flags.
+- Check `art_pin.status`. `absent` means no pin was found. A matching
+  version alone does not establish provenance. Resolve `unconfirmed`,
+  `mismatched` or `invalid` before tracking. The check reads only available
+  Git objects. It cannot tell whether the remote has moved.
+- With `start`, check consent and [source support](#discover-a-source-before-recording).
+  Preflight opens no log. With `verify_owner` or `resume_candidate`, verify
+  the receipt, role, task and session independently. With `occupied`, leave
+  the Run alone. Use another worktree for parallel work.
+- With `review_handoff`, recover only the [confirmed transfer](references/ingestion.md#transfer-control-or-register-missed-work).
+  With `review_cleanup`, [verify the end](references/reconciliation.md#clear-a-pointer-after-end).
+  With `review_deferred`, verify the original owner and authorized source
+  before finalizing. Check `deferred.matches` even alongside a newer Run.
+  Keep each original ID and month separate.
+
+On an older build without `preflight` (check `art --json describe preflight`),
+verify the local pointer's destination before using `run status`. Verify
+the declaration, pin, readers and deferred work separately. If you cannot
+verify ownership, stop tracking and continue the underlying work.
+
 ## Start or resume
 
 Set the quoted variables in each command to verified values.
@@ -292,8 +346,8 @@ add it. Pass `--task` once for each work item known at the start. Work items
 done together in one Run, such as a batch of small issues, all link to that
 Run.
 
-1. Run `art --json run status`. Start only if the command succeeds and `active`
-   is `null`. Resume an existing Run only when its ID, work items (`task_ids`),
+1. [Check the workflow](#check-the-workflow). Start only in a verified idle
+   worktree. Resume an existing Run only when its ID, work items (`task_ids`),
    harness, role, repository and data root match the intended work. On a
    conflict, stop unless a confirmed release authorizes the explicit handoff
    procedure. Never end someone else's Run or edit
@@ -316,14 +370,16 @@ Run.
    - **OpenCode**: the `seq` of the task's first message in the session store.
      A range selects whole messages by `seq`.
 4. Start once, then verify the ID and destination against the active
-   Run. The example below is a direct start. For T3, set `$harness` to
-   `t3tools/t3code/desktop` and add `--runtime "$runtime"` to `run start`.
+   Run. Save `$run` and `$month` from the start receipt before the second
+   command. Supply the same known runtime to both commands. For T3, set
+   `$harness` to `t3tools/t3code/desktop`. Omit both runtime flags for an
+   unknown direct engine.
    Keep the task ID across switches. If a previous executor still owns
    the pointer, follow [handoff](references/ingestion.md#transfer-control-or-register-missed-work).
 
 ```sh
-art --repo "$repo" --data-repo "$data" --json run start --task "$task" --role "$role" --harness "$harness"
-art --json run status
+art --repo "$repo" --data-repo "$data" --json run start --task "$task" --role "$role" --harness "$harness" --runtime "$runtime"
+art --repo "$repo" --data-repo "$data" --json preflight --task "$task" --harness "$harness" --runtime "$runtime" --expect-run "$run" --year-month "$month"
 ```
 
 Keep `run_id`, `year_month`, the work item IDs and `started_at_ms` locally for
@@ -338,7 +394,7 @@ Set `$run` and `$month` from the start receipt. Check the exact write
 command's `--help` for `--expect-run`. Where available, pass it on every
 write that uses the active pointer, including the first attempt. The ID
 check and write share the worktree lock. Never combine it with `--run`.
-A prior `run status` cannot reserve the worktree.
+Neither `preflight` nor `run status` reserves the worktree.
 
 If the option is missing (including ART 0.12.1), use the original
 `--repo "$repo" --data-repo "$data"` with `--run "$run" --year-month "$month"`

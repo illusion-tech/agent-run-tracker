@@ -1,3 +1,8 @@
+help-preflight = Check the worktree, local pin and readers offline. Supply --data-repo and --repo. Read decision even on exit 0. Start only if idle and authorized. Verify the original session before resuming. Stop on a target conflict. No logs are opened. Recheck the Run at write time.
+arg-preflight-task = One work item, such as gh:example/demo#203. A matching task alone cannot establish ownership.
+arg-preflight-runtime = Exact engine ID. Required for T3. Omit an unknown direct runtime.
+arg-preflight-expect-run = Original Run ID from your saved receipt. Verify session continuity independently before resuming.
+arg-preflight-year-month = Check the original YYYY-MM against the pointer. Requires --expect-run.
 arg-registry-pricelist-date = Optional UTC calendar date (`YYYY-MM-DD`) to resolve effective prices on that day.
 arg-registry-pricelist-model = Optional canonical model ID to inspect or filter.
 arg-compact = Show a concise summary with named fields for agents.

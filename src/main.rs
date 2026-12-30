@@ -18,6 +18,7 @@ mod direct;
 mod hosted;
 mod inspect;
 mod locate;
+mod preflight;
 mod registry;
 mod report;
 mod run_defer;
@@ -204,6 +205,13 @@ enum Commands {
         #[arg(value_name = "COMMAND")]
         path: Vec<String>,
     },
+
+    /// 只读核对目标、工作树及采集能力。
+    #[command(add = receipt!(Preflight; ok: boolean, preflight_schema_version: integer,
+        art_version: string, registry_version: string, decision: string, reasons: array,
+        actions: array, target: object, pointer: object, checks: object, art_pin: nullable_object,
+        capabilities: object, deferred: nullable_object))]
+    Preflight(preflight::Query),
 
     #[command(add = receipt!(Config; ok: boolean, config_path: string, data_repo: string, repo: string))]
     Init {
@@ -1097,6 +1105,18 @@ fn private_registration_args() -> bool {
         .any(|arg| arg == "handoff" || arg == "backfill")
 }
 
+fn private_preflight_args() -> bool {
+    if !env::args_os().skip(1).any(|arg| arg == "preflight") {
+        return false;
+    }
+    // A dataset or directory can also be named "preflight". Keep the
+    // normal diagnostic for an identifiable, unrelated command.
+    match Cli::command().ignore_errors(true).try_get_matches() {
+        Ok(partial) => matches!(partial.subcommand_name(), Some("preflight") | None),
+        Err(_) => true,
+    }
+}
+
 fn private_ingest_args() -> bool {
     let mut args = env::args_os().skip_while(|arg| arg != "ingest").skip(1);
     args.any(|arg| {
@@ -1210,7 +1230,7 @@ fn check_report_flags(mut cli: Cli) -> Result<Cli, clap::Error> {
         &cli.command,
         Commands::Run {
             action: RunCommand::Handoff { .. } | RunCommand::Backfill { .. }
-        }
+        } | Commands::Preflight(_)
     ) {
         if repeated_long_option(None) {
             return Err(private(ErrorKind::ArgumentConflict));
@@ -1333,12 +1353,17 @@ fn run() -> ExitCode {
         {
             // Check the private paths before formatting clap's error. It can
             // contain a supplied value, even when parsing never reached it.
-            let protected = private_registration_args() || private_sync_links();
+            let protected =
+                private_registration_args() || private_sync_links() || private_preflight_args();
             let ingest = !protected && private_ingest_args();
             if protected || ingest || private_report_action().is_some() {
                 return diagnostic::parse(&err, "invalid_arguments", ingest);
             }
             return diagnostic::parse(&err, &help::json_error(&err, flag), false);
+        }
+        Err(err) if err.use_stderr() && private_preflight_args() => {
+            eprintln!("invalid_arguments: art preflight --help");
+            return ExitCode::from(2);
         }
         Err(err) if err.use_stderr() && private_registration_args() => {
             eprintln!("invalid_arguments: art run --help");
@@ -1509,7 +1534,9 @@ fn execute(cli: Cli, lang: Lang) -> Result<(), CliError> {
     }
     let cwd = env::current_dir().map_err(|err| format!("无法获取当前工作目录: {err}"))?;
     let cfg = match &cli.command {
-        Commands::Registry { .. } | Commands::Version => UserConfig::default(),
+        Commands::Registry { .. } | Commands::Version | Commands::Preflight(_) => {
+            UserConfig::default()
+        }
         Commands::Ingest { action }
             if matches!(
                 action.as_ref(),
@@ -1534,6 +1561,7 @@ fn execute(cli: Cli, lang: Lang) -> Result<(), CliError> {
 
     match cli.command {
         Commands::Describe { .. } => unreachable!("handled before configuration"),
+        Commands::Preflight(query) => preflight::execute(&cwd, &opts, query),
         Commands::Init {
             data_repo,
             repo,

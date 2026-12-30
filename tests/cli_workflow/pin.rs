@@ -109,6 +109,90 @@ fn pin_checks_describe_git_reads_even_without_a_db_in_a_partial_clone() {
 }
 
 #[test]
+fn preflight_uses_only_existing_pin_objects_and_reports_the_local_revision() {
+    use agent_run_tracker::pin::{LocalBuild, PinStatus, check_remote_head_local};
+    let (source, head) = data_repo("preflight-pin", Some(&pin("0.0.1", COMMIT)));
+    let root = source.parent().unwrap();
+    let args = [
+        "preflight",
+        "--task",
+        "gh:illusion-tech/demo#203",
+        "--harness",
+        "openai/codex/desktop",
+    ];
+    let data = root.join("partial");
+    partial_clone(&source, &data);
+    super::declare_datasets(&data);
+    let before = missing_objects(&data);
+    let oid = run_git(&source, &["rev-parse", "HEAD:art-version.json"]);
+    assert!(before.contains(&oid));
+    // The business checkout has the blob. Its Git variables must neither
+    // supply the missing pin nor cause a fetch in the data checkout.
+    let trace = root.join("git-trace.jsonl");
+    let output = std::process::Command::new(super::art_bin())
+        .current_dir(&source)
+        .env("GIT_DIR", source.join(".git"))
+        .env("GIT_WORK_TREE", &source)
+        .env("ART_CONFIG", root.join("config.json"))
+        .env("GIT_TRACE2_EVENT", &trace)
+        .args(["--json", "--repo", "demo", "--data-repo"])
+        .arg(&data)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let names: Vec<String> = fs::read_to_string(&trace)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|entry| entry["event"] == "cmd_name")
+        .map(|entry| entry["name"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(names.iter().any(|name| name == "cat-file"), "{names:?}");
+    assert!(
+        names.iter().all(|name| matches!(
+            name.as_str(),
+            "rev-parse" | "remote" | "cat-file" | "ls-tree"
+        )),
+        "{names:?}"
+    );
+    assert_eq!(report["art_pin"]["status"], "unconfirmed", "{report}");
+    assert_eq!(report["art_pin"]["revision"], head);
+    assert_eq!(report["art_pin"]["reason"], "pin_unavailable");
+    assert!(report["art_pin"]["version_match"].is_null());
+    assert_eq!(report["decision"], "stop");
+    assert_eq!(missing_objects(&data), before);
+    fs::write(source.join("art-version.json"), "broken").unwrap();
+    let report = json(&source, &args);
+    assert_eq!(report["art_pin"]["status"], "mismatched", "{report}");
+    assert_eq!(report["art_pin"]["version_match"], false);
+    assert_eq!(report["art_pin"]["reason"], "version");
+    assert_eq!(report["art_pin"]["revision"], head);
+    assert_eq!(report["checks"]["pin"], "failed");
+    let mut build = LocalBuild {
+        version: "0.0.1".into(),
+        source: "unknown".into(),
+        commit: None,
+        dirty: None,
+    };
+    let unknown = check_remote_head_local(&source, &build);
+    assert_eq!(unknown.status, PinStatus::Unconfirmed);
+    assert_eq!(unknown.reason.as_deref(), Some("source_unknown"));
+    assert_eq!(unknown.pinned.unwrap().version, build.version);
+    build.source = "crates_io".into();
+    assert_eq!(
+        check_remote_head_local(&source, &build).status,
+        PinStatus::Matched
+    );
+    run_git(&source, &["remote", "set-head", "origin", "--delete"]);
+    let missing = json(&source, &args);
+    assert_eq!(missing["art_pin"]["reason"], "no_remote_head");
+    assert_eq!(missing["checks"]["pin"], "unavailable");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn publication_preview_does_not_populate_a_partial_clone() {
     let (source, _) = data_repo("preview-partial", Some(&pin("0.0.1", COMMIT)));
     let root = source.parent().unwrap();

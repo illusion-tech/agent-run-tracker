@@ -12,7 +12,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::baseline::{GitObjects, git_text};
+use crate::baseline::GitObjects;
 
 /// The declaration, in the data root.
 pub const PIN_FILE: &str = "art-version.json";
@@ -200,15 +200,17 @@ pub fn compare(pin: &Pin, local: &LocalBuild, revision: Option<String>) -> PinCh
 /// `<remote>/HEAD` is not set, cannot be checked, which the user should hear
 /// about; no other branch stands in.
 pub fn check_remote_head(root: &Path, local: &LocalBuild) -> PinCheck {
-    let remotes: Vec<String> = git_text(root, &["remote"])
-        .map(|text| text.lines().map(str::to_owned).collect())
-        .unwrap_or_default();
-    let remote = match remotes.as_slice() {
-        [] => Err("no_remote"),
-        [only] => Ok(only.clone()),
-        _ if remotes.iter().any(|name| name == "origin") => Ok("origin".to_owned()),
-        _ => Err("ambiguous_remote"),
-    };
+    remote_head(root, local, GitObjects::Default)
+}
+
+/// Check only the repository at the supplied data root, using objects
+/// already present there. Never discover a remote in an enclosing checkout.
+pub fn check_remote_head_local(root: &Path, local: &LocalBuild) -> PinCheck {
+    remote_head(root, local, GitObjects::LocalDataRoot)
+}
+
+fn remote_head(root: &Path, local: &LocalBuild, objects: GitObjects) -> PinCheck {
+    let offline = matches!(objects, GitObjects::LocalDataRoot);
     let unchecked = |status, reason: &str, remote| PinCheck {
         status,
         reason: Some(reason.to_owned()),
@@ -218,19 +220,47 @@ pub fn check_remote_head(root: &Path, local: &LocalBuild) -> PinCheck {
         local: local.clone(),
         install: None,
     };
-    let remote = match remote {
-        Ok(remote) => remote,
-        Err("no_remote") => return unchecked(PinStatus::Absent, "no_remote", None),
-        Err(reason) => return unchecked(PinStatus::Unconfirmed, reason, None),
+    if offline {
+        match root.join(".git").symlink_metadata() {
+            Ok(meta) if meta.is_dir() || meta.is_file() => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return unchecked(PinStatus::Absent, "no_remote", None);
+            }
+            _ => return unchecked(PinStatus::Unconfirmed, "pin_unavailable", None),
+        }
+    }
+    let text = match objects
+        .read(root, &["remote"])
+        .ok()
+        .and_then(|v| String::from_utf8(v).ok())
+    {
+        Some(text) => text,
+        None if offline => return unchecked(PinStatus::Unconfirmed, "pin_unavailable", None),
+        None => String::new(),
+    };
+    let remotes: Vec<_> = text.lines().collect();
+    let remote = match remotes.as_slice() {
+        [] => return unchecked(PinStatus::Absent, "no_remote", None),
+        [only] => (*only).to_owned(),
+        _ if remotes.contains(&"origin") => "origin".to_owned(),
+        _ => return unchecked(PinStatus::Unconfirmed, "ambiguous_remote", None),
     };
     let head = format!("refs/remotes/{remote}/HEAD");
-    if GitObjects::Default.commit(root, &head).is_none() {
-        return unchecked(PinStatus::Unconfirmed, "no_remote_head", Some(remote));
+    let mut result = check_with(root, &head, local, objects);
+    if result.reason.as_deref() == Some("no_revision") {
+        let reason = if offline
+            && objects
+                .read(root, &["rev-parse", "--verify", "--quiet", &head])
+                .is_ok()
+        {
+            "pin_unavailable"
+        } else {
+            "no_remote_head"
+        };
+        return unchecked(PinStatus::Unconfirmed, reason, Some(remote));
     }
-    PinCheck {
-        remote: Some(remote),
-        ..check(root, &head, local)
-    }
+    result.remote = Some(remote);
+    result
 }
 
 /// Reads the declaration of the data root `root` at `rev` and compares

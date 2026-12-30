@@ -304,15 +304,26 @@ pub(crate) fn git(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
 pub(crate) enum GitObjects {
     Default,
     LocalOnly,
+    /// Preflight is scoped to the caller's explicit data repository. Git
+    /// variables for the business worktree must not redirect a pin read.
+    LocalDataRoot,
 }
 
 impl GitObjects {
     pub(crate) fn read(self, dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
         let mut cmd = Command::new("git");
-        if matches!(self, Self::LocalOnly) {
+        if matches!(self, Self::LocalOnly | Self::LocalDataRoot) {
             // Also deny transports on Git versions that ignore NO_LAZY_FETCH.
             cmd.env("GIT_NO_LAZY_FETCH", "1")
                 .env("GIT_ALLOW_PROTOCOL", "");
+        }
+        if matches!(self, Self::LocalDataRoot) {
+            for name in crate::git_dir::DISCOVERY_ENV {
+                cmd.env_remove(name);
+            }
+            cmd.env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+                .env("GIT_OPTIONAL_LOCKS", "0")
+                .args(["--git-dir=.git", "--work-tree=."]);
         }
         run_git(cmd, dir, args)
     }

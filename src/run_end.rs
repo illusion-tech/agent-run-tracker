@@ -545,6 +545,19 @@ fn recorded_lifecycle(
     };
     // Rust 调用方自行分配事件键。只有工作树指针的清理要求 CLI 创建的边界事件。
     let clearing = matches!(pointer, Pointer::Clear(..));
+    read_lifecycle(path, contents, id, active, clearing, |_| {})
+}
+
+/// Observe the same events that establish the lifecycle. Discard all
+/// observations if any line fails, including a later conflicting boundary.
+pub(super) fn read_lifecycle(
+    path: &Path,
+    contents: &str,
+    id: &str,
+    active: Option<&ActiveRun>,
+    clearing: bool,
+    mut observe: impl FnMut(&EventEnvelope),
+) -> Result<(i64, Option<Terminal>, Vec<ToolGap>), CliError> {
     let cli_key = |event| {
         RecordKey::ArtCli {
             run: id.to_owned(),
@@ -575,6 +588,7 @@ fn recorded_lifecycle(
             return Err(invalid("Run ID 或 schema_version 不符"));
         }
         progress.observe(&event);
+        observe(&event);
         let from_cli = |key: &str, timestamp: i64, provenance: &Provenance| {
             event.ingest_event_id == key
                 && event.recorded_at_ms == Some(timestamp)

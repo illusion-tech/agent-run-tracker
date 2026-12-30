@@ -110,6 +110,7 @@ first has the highest priority.
 
 | Command | Destination |
 | --- | --- |
+| [`preflight`](#workflow-preflight) | Both global flags are required. A conflicting worktree pointer stops the check. Neither the environment nor the config supplies a destination. |
 | `run start`, `run restore`, `run list`, `sync`, `report`, `publish`; `run end`, `run readiness`, `run link-task`, `run link-commit` and `ingest` imports with an explicit `--run`; `copilot watch` | Global flags → nonempty `ART_DATA_REPO` / `ART_REPO` → user defaults. An unset repository key falls back to `laneflow`. An unset data repository is an error. |
 | `run end`, `run readiness`, `run link-task`, `run link-commit` and imports without `--run`; `run defer`; `run clear-ended` | The active pointer of the worktree. The environment and user defaults do not override it, and conflicting destination or month flags are rejected. |
 | `run finalize` | The deferred record. `--data-repo` and `--repo` may only repeat what it holds. |
@@ -309,7 +310,9 @@ pointer.
 
 Follow these rules when you work with a Run:
 
-- Check `art --json run status` before and after starting. If a Run is active,
+- [Check the destination](#workflow-preflight) before starting and check the
+  receipt against it afterwards. Use `art --json run status` only when the
+  pointer's own destination is authorized. If a Run is active,
   verify who owns it. Resume a proven continuation, use a separate worktree
   for parallel work or [hand over control](#hand-off-a-worktree) after release. Never end an
   unrelated Run to free the pointer.
@@ -574,6 +577,7 @@ bypass a check.
 | Reference | Commands |
 | --- | --- |
 | [Command description](#offline-command-description) | `describe [COMMAND]...` |
+| [Workflow preflight](#workflow-preflight) | `preflight` |
 | [Setup and validation](#top-level-setup--validation) | `init`, `new-id`, `validate`, `version` |
 | [`registry`](#registry) | `lookup`, `check`, `pricelist` |
 | [`run`](#run-lifecycle-art-run) | `start`, `status`, `handoff`, `backfill`, `link-task`, `link-commit`, `readiness`, `end`, `defer`, `finalize`, `deferred`, `clear-ended`, `restore`, `list` |
@@ -582,6 +586,93 @@ bypass a check.
 | [`sync`](#synchronization-art-sync) | `pr`, `task`, `links`, `rebuild` |
 | [`report`](#reporting--diagnostics-art-report) | `task`, `runs`, `links`, `breakdown`, `compare`, `summary`, `doctor` |
 | [`publish`](#publication-art-publish) | `publish --via pr` or `publish --via push` |
+
+### Workflow preflight
+
+Run in the business worktree. Supply an existing, approved local data root,
+the dataset key, one work item and the actual harness. Supply the runtime for
+T3. Omit an unknown direct runtime. To check a prior receipt, append
+`--expect-run "$run"` and optionally `--year-month "$month"`. The month
+requires the ID. Both constrain the active pointer. Neither selects a file
+or a deferred Run. Use the original storage month even after a month change.
+
+```sh
+art --json --data-repo "$data" --repo demo preflight \
+  --task 'gh:example/demo#203' --harness openai/codex/desktop --runtime openai/codex
+```
+
+With `--json`, exit 0 emits one object with `ok: true` and
+`preflight_schema_version: 1`, **including decisions to stop**. Read
+`decision`, `reasons` (primary first) and `actions[].kind` with
+`actions[].requires`. Stop automation on unknown versions, decisions or
+requirements. Invalid arguments exit 2. Internal failures exit 1. Both use
+the [JSON diagnostic](#json-streams-and-failures) on stderr.
+
+| Decision | Primary reason | What to verify |
+| --- | --- | --- |
+| `start` | `worktree_idle` | Check tracking consent and the intended source before starting once. |
+| `verify_owner` | `ownership_unverified`, `identity_unverified` or `run_without_work_item` | Reconcile the original receipt, session and assignment. Never copy the current ID as proof of ownership. |
+| `resume_candidate` | `session_continuity_required` | The receipt, task, harness and declared runtime agree. Independently verify continuity and role before resuming. |
+| `occupied` | `task_not_linked` or `executor_mismatch` | Leave the pointer in place. Use another worktree for independent work. |
+| `review_cleanup` | `ended_pending_cleanup` | Recheck ownership and the unique matching end before `run clear-ended`. |
+| `review_handoff` | `handoff_pending` | A prepared ticket has the expected shape and binding. Check the original evidence and release with `run handoff`. |
+| `review_deferred` | `deferred_pending` | The worktree is idle with earlier matching receipts. Verify each original Run and source access before `run finalize`. |
+| `stop` | A conflict, missing evidence or failed prerequisite | Resolve the reported issue and repeat the check. Never remove a lock or pointer to force a start. |
+
+Review decisions describe existing work. Additional reasons such as
+`pin_review_required` still need resolution. A preflight never reserves a
+worktree or authorizes a write. Repeat [the ID check at write time](#guard-a-write-to-the-active-run).
+Use `run readiness` for the separate question of how to end a specific Run.
+
+#### Reading the checks
+
+`checks` gives each check one of `passed`, `failed` (known contradiction),
+`unavailable` (insufficient evidence), `not_checked` (skipped) or
+`not_applicable`. A skipped object is `null`. An empty list represents a
+completed query with no matches.
+
+- `harness`, `runtime` and `capabilities` use the embedded registries and
+  readers, independently of the worktree. See `registry_version`,
+  `art_version` and `capabilities.sources` for the reader, adapter, runtime
+  and `inspect_only` flag. A registered pair may be unsupported.
+  `input_checked` is always false. Missing runtime evidence prevents a
+  continuation recommendation. Use `ingest capabilities` for workflow details.
+- `worktree` and `pointer_binding` come first for local state. ART compares
+  the pointer with the canonical explicit root and dataset without following
+  the pointer to another data root. `target_conflict` leaves config,
+  declaration, pin and Run reads unchecked. A missing Git worktree,
+  unreadable pointer, absent expected Run or different ID/month stops the
+  check (`worktree_unavailable`, `pointer_unverified`, `no_active_run`,
+  `active_run_mismatch`). The report omits private paths and foreign Run IDs.
+- `config` checks whether writers could load the config. Missing config is
+  fine. `dataset` and `work_item` check the working copy of
+  `data/v1/datasets.json`. `target` reports the selected key, task and
+  declared repository. An empty declared dataset can pass. A missing
+  declaration or key gives `dataset_undeclared`, an invalid declaration
+  gives `invalid_datasets` and an unrelated task gives `work_item_elsewhere`.
+- `pin` reads the locally available remote default revision of the data
+  checkout. `art_pin` reports the remote, revision, local build, pinned
+  release, `version_match`, `status` and `reason`. Even a true version
+  match can have unconfirmed provenance. Only `matched` passes.
+  `absent` (no remote or no file) is inapplicable. A standalone directory
+  never inherits a parent checkout's pin. `unconfirmed` (including a
+  missing object or remote HEAD), `invalid` and `mismatched` require review.
+  No fetch occurs, including lazy object downloads. Freshness is unknown.
+- `record` checks the whole active file against the saved opening,
+  declared runtime and terminal evidence. `pointer` gives the state, bound
+  ID and month, task membership and optional receipt match. Shared Runs may
+  contain other tasks. A missing or damaged file yields `record_unavailable`
+  or `record_unverified`. Partial task lists never select a workflow.
+- `deferred` checks local receipts separately. `deferred.matches` lists
+  matching IDs, months and states in this destination, including earlier
+  deferrals alongside a live Run. ART never opens a deferred input log.
+  Unreadable evidence (`deferred_unverified`) or a receipt for the active
+  ID (`deferred_pointer_overlap`) stops selection.
+
+ART takes no lock and writes no config, pointer, record or cache. It
+rechecks the binding and evidence before recommending a workflow.
+On `lock_observed` or `run_changed_during_check`, wait and check again.
+Any result can become stale immediately.
 
 ### Offline command description
 

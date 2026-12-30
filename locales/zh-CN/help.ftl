@@ -1,3 +1,8 @@
+help-preflight = 离线预检工作树、本地版本锁和采集能力。必须传入 --data-repo 和 --repo。退出码为 0 时仍须读取 decision。仅在工作树空闲且获准后启动，续跑前核实原会话，目标冲突时停止。不会打开会话日志。写入时须再次核对 Run。
+arg-preflight-task = 单个工作项，例如 gh:example/demo#203。仅工作项相同无法证明归属。
+arg-preflight-runtime = 精确的引擎 ID。T3 必填，直接入口未知时省略。
+arg-preflight-expect-run = 从自己保存的原始回执取得的 Run ID。续跑前仍须独立核实会话连续性。
+arg-preflight-year-month = 用原始存储月份 YYYY-MM 核对指针。需要 --expect-run。
 arg-registry-pricelist-date = 可选 UTC 日期（`YYYY-MM-DD`），解析该日生效的公开参考单价。
 arg-registry-pricelist-model = 可选规范模型 ID，用于筛选或查询单条价格时间线。
 arg-compact = 逐行显示带字段名的简洁摘要，适合 Agent 快速阅读。

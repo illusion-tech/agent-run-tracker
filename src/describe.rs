@@ -40,6 +40,7 @@ pub(super) enum Access {
     ReadConfig,
     Config,
     ReadRun,
+    Preflight,
     Run,
     LinkCommit,
     Restore,
@@ -79,6 +80,10 @@ impl Access {
             ReadConfig => (&["config"], &[]),
             Config => (&["config", "records"], &["config"]),
             ReadRun => (&["config", "worktree", "records", "local_state"], &[]),
+            Preflight => (
+                &["config", "worktree", "records", "local_state", "git"],
+                &[],
+            ),
             Run => (
                 &["config", "worktree", "records"],
                 &["records", "local_state"],
@@ -479,6 +484,12 @@ fn description(tree: &Command, command: &Command, path: &[String]) -> Value {
                 value["constraints"] = json!([{
                     "forbidden_values":{"gap_reason":[agent_run_tracker::pending_state::UNCOLLECTED_TAIL]}
                 }]);
+            }
+            Access::Preflight => {
+                value["constraints"] = json!([
+                    {"requires_explicit":["data_repo","repo"]},
+                    {"if_value":{"harness":crate::capabilities::T3},"requires_explicit":["runtime"]}
+                ]);
             }
             Access::Register | Access::Handoff | Access::Evidence => {
                 value["constraints"] = json!([{"requires_explicit":["data_repo","repo"]}]);
