@@ -94,6 +94,11 @@ For a direct Claude fork or continuation, use `--since-ms` to start at
 the new session's first prompt. Check that the range excludes copied
 requests even if they carry the new session ID.
 
+For a [MiniMax Code fork](sources/minimax_code_session_jsonl.md), rely on
+stable IDs for replay only within the same Run. For a separate Run, verify
+its own range by request creation time. Skip the import and keep the gap
+if the range might include inherited records.
+
 Query `compaction` separately from the main file. For Claude in T3,
 check for `timeline.compaction_file_index = "enclosed_answered_calls"`
 before adding a separately authorized log to the timeline. For Copilot
@@ -105,8 +110,8 @@ work collected with the process meter, require the `process_meter` v1 row
 and matching version. Reuse the Run, launch and `--primary-source`.
 Never fall back to the `direct` row for the same work.
 Before another executor takes over, check [`defer`](#defer-the-end)
-independently. The Run must contain only bound direct Claude transcript
-imports.
+independently. The active Run must link at least one work item and
+contain only bound direct Claude transcript imports.
 
 ## Hosted T3 requests
 
@@ -720,8 +725,11 @@ declared gap stays.
 ### Defer the end
 
 If something runs after the session stops, such as a session-end hook or the
-next session in the repository, defer the end instead of declaring a gap. The
-Run must hold only Claude Code transcript imports from this worktree:
+next session in the repository, defer the end instead of declaring a gap.
+The Run must hold only bound Claude Code transcript imports from this
+worktree. Verify that `art --json run status` lists at least one work item
+in `task_ids`. If the list is empty, link the work item with
+`art run link-task --expect-run "$run" --task "$task"` before deferring.
 
 ```sh
 art --json run defer --expect-run "$run" --status "$status"

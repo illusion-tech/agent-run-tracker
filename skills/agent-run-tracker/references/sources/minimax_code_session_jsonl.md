@@ -9,6 +9,14 @@ confirm the session ID; if it is missing or broken, verify the session by hand.
 With `--source-anchor`, ART also checks an ID against the manifest. It does not
 publish the ID.
 
+Within the same Run, stable response and tool IDs deduplicate replays even
+after compaction or a fork. They cannot prove ownership across Runs.
+For a separate Run, exclude inherited records before importing. Importing
+the entire fork can claim an unrecorded parent request or fail with
+`record_owned_by_other_run` if another Run already owns it. If you cannot
+verify a range containing only this Run's work, skip the import and keep
+the gap.
+
 Set `$start` and `$end` to the creation times, `message.timestamp`, of the first
 and the last request of this Run. Both ends are inclusive. The tool calls that a
 request announced follow it, even when their results are later.
@@ -36,9 +44,6 @@ art --json --repo "$repo" --data-repo "$data" ingest mcode \
 Review the same range again when pending calls have ended and confirm its
 new [selection](../ingestion.md#inspect-before-writing). Add `--finalize` to
 both commands only after the session has ended.
-
-An import can be repeated safely. A log that grows, is rebuilt by a compaction
-or is inherited by a fork keeps the identity of its records.
 
 The totals of a Run are always lower bounds, because the log does not hold every
 call of the process. ART adds the coverage gap `transcript_unrecorded_calls`

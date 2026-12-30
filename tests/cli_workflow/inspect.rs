@@ -121,6 +121,99 @@ fn message(at: i64, name: Option<&str>) -> String {
 }
 
 #[test]
+fn workflow_mcode_inheritance_distinguishes_replay_from_request_ownership() {
+    let root = temp_dir("mcode-inherited");
+    init_empty_repo(&root);
+    declare_datasets(&root.join("data"));
+    let harness = "minimax/minimax-code/desktop";
+    let opts = &["--data-repo", "data", "--repo", "demo"][..];
+    let run = |args: &[&str]| json_at(&root, &[opts, args].concat());
+    let start = |task: &str| run(&["run", "start", "--harness", harness, "--task", task]);
+    let parent = message(1000, Some("MiniMax-M4"));
+    let continued = message(1500, Some("MiniMax-M4"));
+    let own = message(2000, Some("MiniMax-M4"));
+    for (session, log) in [
+        ("parent", format!("{parent}\n")),
+        ("continuation", format!("{parent}\n{continued}\n")),
+        ("fork", format!("{parent}\n{own}\n")),
+    ] {
+        let dir = root.join(session);
+        fs::create_dir(&dir).unwrap();
+        fs::write(
+            dir.join("manifest.json"),
+            json!({"sessionId":session}).to_string(),
+        )
+        .unwrap();
+        fs::write(dir.join("messages.jsonl"), log).unwrap();
+    }
+    let routes = super::registry::workflow(
+        &root,
+        harness,
+        &[],
+        "inherited-history",
+        "minimax_code_session_jsonl",
+    );
+
+    // Replaying an inherited request in its own Run skips the copy.
+    let first = start("gh:illusion-tech/demo#1");
+    let original = run(&["ingest", "mcode", "--file", "parent/messages.jsonl"]);
+    assert_eq!(original["events_written"], 1);
+    let continuation = &["ingest", "mcode", "--file", "continuation/messages.jsonl"];
+    let written = run(continuation);
+    assert_eq!(written["run_id"], first["run_id"]);
+    assert_eq!(written["events_written"], 1);
+    assert_eq!(written["events_skipped_duplicate"], 1);
+    assert_eq!(run(continuation)["events_written"], 0);
+    run(&["run", "end", "--status", "succeeded"]);
+
+    // A new Run still sees the inherited request. It cannot claim it.
+    let second = start("gh:illusion-tech/demo#2");
+    let file = second["jsonl_path"].as_str().unwrap();
+    let before = fs::read(file).unwrap();
+    let inspect = &[
+        "ingest",
+        "inspect",
+        "mcode",
+        "--file",
+        "fork/messages.jsonl",
+    ][..];
+    let import = &["ingest", "mcode", "--file", "fork/messages.jsonl"][..];
+    assert_eq!(run(inspect)["requests"], 2);
+    let rejected = run_art(
+        &root,
+        &root.join("config.json"),
+        &[&["--json"][..], opts, import].concat(),
+    );
+    assert_eq!(rejected.status.code(), Some(2), "{rejected:?}");
+    assert!(
+        String::from_utf8_lossy(&rejected.stderr).contains("record_owned_by_other_run"),
+        "{rejected:?}"
+    );
+    assert_eq!(fs::read(file).unwrap(), before);
+
+    let own_range = &["--since-ms", "2000", "--until-ms", "2000"][..];
+    let selected = run(&[inspect, own_range].concat());
+    assert_eq!(selected["requests"], 1);
+    assert_eq!(selected["range"]["first_request_at_ms"], 2000);
+    let written = run(&[import, own_range].concat());
+    assert_eq!(written["run_id"], second["run_id"]);
+    assert_eq!(written["events_written"], 1);
+    assert_eq!(written["events_skipped_duplicate"], 0);
+    fs::remove_dir_all(root).unwrap();
+
+    let row = &routes[0];
+    assert_eq!(row["via"], "direct");
+    assert_eq!(row["status"], "check_input");
+    let required = row["requires"].as_array().unwrap();
+    let limits = row["limits"].as_array().unwrap();
+    assert!(required.contains(&json!("stable_response_ids")), "{row}");
+    assert!(required.contains(&json!("separate_run_own_range")), "{row}");
+    assert!(limits.contains(&json!("same_run_dedup_only")), "{row}");
+    assert!(limits.contains(&json!("unverified_range_gap")), "{row}");
+    assert!(limits.contains(&json!("no_delegation")), "{row}");
+}
+
+#[test]
 fn mcode_range_includes_both_endpoints_and_keeps_late_tool_results() {
     let root = temp_dir("inspect-mcode");
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mcode-session");

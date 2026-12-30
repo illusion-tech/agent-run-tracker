@@ -2019,6 +2019,40 @@ impl Cli {
     }
 }
 
+#[test]
+fn workflow_defer_requires_a_linked_work_item_before_releasing_the_run() {
+    let cli = Cli::new();
+    let harness = "anthropic/claude-code/desktop";
+    let routes = workflow(&cli.root, harness, &[], "defer", "claude_code_transcript");
+    let started = cli.json(&["run", "start", "--harness", harness]);
+    let id = started["run_id"].as_str().unwrap();
+    let path = started["jsonl_path"].as_str().unwrap();
+    let file = cli.write(&[
+        api("req", "2026-12-08T10:00:00Z"),
+        reply("msg", "req", "2026-12-08T10:00:01Z"),
+        progress("2026-12-08T10:00:02Z"),
+    ]);
+    cli.ingest(&file, None);
+    let before = fs::read(path).unwrap();
+    let until = (T + 3000).to_string();
+    let args = ["--until-ms", &until];
+    refused(&cli.defer(&args), "run_without_work_item");
+    assert_eq!(fs::read(path).unwrap(), before);
+    assert_eq!(cli.json(&["run", "status"])["active"]["run_id"], id);
+    assert!(cli.pending_record(id).exists());
+    assert!(!cli.deferred_record(id).exists());
+
+    cli.json(&["run", "link-task", "--task", "gh:illusion-tech/demo#1"]);
+    let deferred = cli.defer(&args);
+    assert!(deferred.status.success(), "{deferred:?}");
+    assert!(cli.json(&["run", "status"])["active"].is_null());
+    let end = cli.json(&["run", "finalize", "--run", id]);
+    assert_eq!(end["completeness"], "complete", "{end}");
+    assert_eq!(requests(Path::new(path)), 1);
+    let required = routes[0]["requires"].as_array().unwrap();
+    assert!(required.contains(&json!("linked_work_item")), "{routes:?}");
+}
+
 /// A Run that imports its own session defers its end: the record keeps
 /// every range, closed at the moment of deferring, and releases the
 /// pointer; once the session stops, `finalize` imports the ranges again

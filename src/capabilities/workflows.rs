@@ -108,7 +108,12 @@ impl Query {
                 (Defer, false, CLAUDE_TRANSCRIPT) if source.adapter == run_defer::READER => {
                     add(
                         Deferred,
-                        &["active_transcript_only", "bound_imports", "stable_cutoff"],
+                        &[
+                            "active_transcript_only",
+                            "linked_work_item",
+                            "bound_imports",
+                            "stable_cutoff",
+                        ],
                         &["finalize_after_stop"],
                     );
                 }
@@ -281,9 +286,15 @@ impl Query {
                 (InheritedHistory, false, OPENCODE_SESSION) => {
                     add(Direct, &["fork_session"], &["skip_copies"])
                 }
-                (InheritedHistory, false, MCODE_SESSION) => {
-                    add(Direct, &["stable_response_ids"], &["no_delegation"])
-                }
+                (InheritedHistory, false, MCODE_SESSION) => add(
+                    Direct,
+                    &["stable_response_ids", "separate_run_own_range"],
+                    &[
+                        "same_run_dedup_only",
+                        "unverified_range_gap",
+                        "no_delegation",
+                    ],
+                ),
                 (Compaction, false, CLAUDE_TRANSCRIPT) => add(
                     Direct,
                     &["compaction_file", "sent_and_came"],
