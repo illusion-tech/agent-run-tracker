@@ -43,7 +43,16 @@ fn help_is_local_before_config_or_execution() {
                 && finalize.contains("missing_response_records"),
             "{finalize}"
         );
-        assert!(success(lang, &["report", "task", "--help"]).contains("metric_coverage"));
+        let task = success(lang, &["report", "task", "--help"]);
+        for name in [
+            "--fields",
+            "metric_coverage.total_tokens",
+            "--limit",
+            "--offset",
+            "page.next_offset",
+        ] {
+            assert!(task.contains(name), "{task}");
+        }
     }
     let mirror = success("zh-CN", &["help", "help"]);
     assert!(
@@ -115,6 +124,17 @@ fn machine_output_is_byte_identical_on_this_sample() {
         &["report", "task", TASK, "--compact"][..],
         &["--json", "report", "task", TASK],
         &["--json", "--minify", "report", "task", TASK],
+        &[
+            "--json",
+            "--minify",
+            "report",
+            "task",
+            TASK,
+            "--fields",
+            "metric_coverage.total_tokens,coverage_warnings",
+            "--limit",
+            "1",
+        ],
         &[
             "--json",
             "ingest",

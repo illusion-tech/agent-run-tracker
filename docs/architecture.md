@@ -91,6 +91,7 @@ Command line, compiled into the `art` binary only:
 | --- | --- |
 | `main.rs` | Entry point, clap definitions, command handlers and exit codes |
 | `report.rs`, `report/` | Text rendering of reports |
+| `task_fields.rs` | [JSON field selection and pagination](cli-design.md#select-task-fields) on a single task snapshot |
 | `run_end.rs`, `run_restore.rs`, `run_defer.rs` | Ending a Run; restoring an ended Run; deferring and finalizing an end |
 | `inspect.rs` | Read-only import preview |
 | `locate.rs`, `locate/` | Session lookup in an authorized directory |
@@ -461,6 +462,33 @@ only. A second loss needs no truncation. Take two distinct streams at 1 ms each
 and one reading without an anchor, which may belong to either stream or to a
 third. A reading of 1 ms leaves the bound at 2 ms. A reading of 2 ms raises it
 to 3 ms, because it can join only one stream. ART reports 2 ms in both cases.
+
+#### Task JSON selection
+
+`TelemetryDb::task_member_summary` computes the primary task and member
+union in one read transaction. The CLI selects fields from that result
+and slices rows only after computing all totals and warnings. The page
+offset indexes the original array. An offset carries no snapshot between
+invocations.
+
+To reproduce the output size check, run
+`cargo test --locked --test cli_workflow reports::fields::summary_bytes -- --nocapture`.
+The test validates both datasets and compares the
+[five selected fields](cli-design.md#select-task-fields) with full JSON
+on each page. The sizes below count stdout bytes in UTF-8, including
+the final newline.
+
+| Frozen input | JSON | Minified JSON | Compact | Selected JSON | Minified selection |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `first-report`, 2 Runs and 3 warnings | 11,867 | 8,083 | 1,271 | 419 | 297 |
+| Synthetic, 100 Runs and 100 warnings | 107,939 | 77,448 | 1,290 | 387 | 275 |
+
+Both reports have zero complete Runs and an unknown token total. The
+example proves a lower bound of zero. The larger fixture adds an initial
+counter reading and 99 incomplete reviews to the implementation Run.
+It proves at least 1,500 tokens. The larger task has fewer distinct gap
+reasons in its token metric. Neither selection includes individual
+warning strings or Run rows.
 
 #### Run Detail Queries
 

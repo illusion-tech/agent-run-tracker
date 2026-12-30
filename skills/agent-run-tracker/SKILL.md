@@ -34,6 +34,7 @@ Choose the narrowest query that answers the question:
 
 | Question | Command |
 | --- | --- |
+| Run count, token bounds and gaps | [Select task fields](references/reconciliation.md#select-task-fields) when `report task --help` lists `--fields` |
 | Totals or a complete snapshot of a work item | `report task "$task"` |
 | One Run of a work item | `report runs "$task" --run "$run"`; stop if no row matches |
 | Distribution by `role`, `harness`, `model`, `status`, `runtime` or `agent` | `report breakdown "$task" --by role` |
