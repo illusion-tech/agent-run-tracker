@@ -469,6 +469,61 @@ fn a_delegate_depends_on_the_registered_parent_in_the_dataset_and_at_publication
 }
 
 #[test]
+fn pages_preserve_escaped_delegate_ownership_and_authorized_compactions() {
+    use super::pages::pages;
+
+    let (w, parent, runs) = family("pages-delegate");
+    let plain = delegate(&runs[0], THREADS[4]);
+    let expected = success(ingest(
+        &w,
+        &runs,
+        &authorized(plain.clone()),
+        &[MSG, LOG],
+        None,
+    ));
+    let mut header = plain["recentRuns"][0].clone();
+    header.as_object_mut().unwrap().remove("fileIndex");
+    let mut input = json!({
+        "schema_version":1, "fromOrdinal":1, "toOrdinal":1,
+        "pages":[{"thread":plain["thread"], "recentRuns":[header], "items":plain["items"]}],
+        "bindings":[{"ordinal":1, "source":"main"}]
+    });
+    let files = [("main", MSG), ("record", LOG)];
+    let before = snapshot(&w, &runs);
+    let parent_before = snapshot(&w, std::slice::from_ref(&parent));
+    reject(pages(&w, &input, &files, &[], None), "invalid_delegation");
+    input["delegation"] = plain["delegation"].clone();
+    let partial = success(pages(&w, &input, &files, &runs, None));
+    assert_eq!(partial["turns"][0]["missing_compactions"], 1);
+    input["bindings"][0]["compactionLog"] = json!("record");
+    let plan = success(pages(&w, &input, &files, &[], None));
+    assert_eq!(plan["required_runs"], 1);
+    assert_eq!(plan["segments"][0]["runtime_id"], CC);
+    let wrong = fs::read_to_string(w.tree.join(LOG))
+        .unwrap()
+        .replace("private-cc", "private-other");
+    fs::write(w.tree.join("private-wrong.jsonl"), wrong).unwrap();
+    let wrong_files = [("main", MSG), ("record", "private-wrong.jsonl")];
+    let err = rejection(pages(&w, &input, &wrong_files, &[], None));
+    assert_eq!(err["ordinal"], 1);
+    assert_eq!(err["code"], "evidence_session_mismatch");
+    let dry = success(pages(&w, &input, &files, &runs, None));
+    assert_eq!(dry["turns"], expected["turns"]);
+    assert_eq!(dry["turns"][0]["delegated"], true);
+    assert_eq!(dry["turns"][0]["compactions"], 1);
+    reject(
+        pages(&w, &input, &files, &runs, partial["selection"].as_str()),
+        "stale_selection",
+    );
+    assert_eq!(snapshot(&w, &runs), before);
+    let written = success(pages(&w, &input, &files, &runs, dry["selection"].as_str()));
+    assert_eq!(written["turns"], dry["turns"]);
+    assert_eq!(snapshot(&w, &[parent]), parent_before);
+    assert!(!snapshot(&w, &runs).join("").contains("private-"));
+    success(command(&w, &["validate"]));
+}
+
+#[test]
 fn an_authorized_enclosed_compaction_is_one_separate_request() {
     use sha2::{Digest, Sha256};
 

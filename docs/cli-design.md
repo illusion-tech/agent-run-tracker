@@ -1783,6 +1783,106 @@ change within a continuing session can stay on the same Run. Keep the
 same verified work items on all targets. A delegated thread needs its own
 import. For Claude Code see [delegated threads](#delegated-claude-code-threads).
 
+##### Plan from host pages
+
+Check `sources[].timeline.pages.schema_version = 1`. Use this route for a
+task or a single Codex launch. The caller verifies the host, work item,
+inclusive bounds, provider drivers and permission to read each full
+native file. ART checks those inputs locally. It never queries the host.
+
+Try the synthetic [pages](../skills/agent-run-tracker/references/examples/t3-pages.json)
+and [native file](../skills/agent-run-tracker/references/examples/t3-codex.jsonl)
+from the portable Skill's `references` directory.
+
+```sh
+art --json ingest t3 --pages --plan --source cx examples/t3-codex.jsonl < examples/t3-pages.json
+```
+
+The result has one segment at ordinal 2 with runtime `openai/codex`.
+The command needs no repository, configuration, active pointer or Run.
+It reads only sources referenced by the request. It cannot create a
+Run, issue a selection, append measurements or publish data.
+
+Supply a single UTF-8 JSON object on stdin (8 MiB maximum including
+any leading UTF-8 BOM). Unknown fields fail. Keep the host response
+private and send only the following fields.
+
+| Field | Contract |
+| --- | --- |
+| `schema_version` | Integer 1 for the page input. |
+| `fromOrdinal`, `toOrdinal` | Positive inclusive task bounds within the current thread's `runCount`, at most 10,000 launches. Include gaps. For one turn use the same ordinal twice. |
+| `pages` | Nonempty array with the freshest page first. Each has a `thread` and optional `recentRuns` and `items` arrays. |
+| `thread` | `threadId`, `runCount`, `activeRunId` (null or omitted if idle). Use one thread throughout. An older page cannot extend the count. Refresh inconsistent snapshots. |
+| `recentRuns[]` | `runId`, `ordinal`, `providerInstanceId`, `status`. The optional `model` and `executedModel` are ignored. Only the first page can establish an open launch. Older pages can supply completed, failed, interrupted or cancelled launches. |
+| `items[]` | `runId`, `itemId`, `type` and, when present, `visibility`. Only local provider items with a launch ID qualify. Omit messages, commands and other content. |
+| `bindings[]` | At most one per known in-range `ordinal`. Use `source` to name an authorized file and optionally `sessionId` to check an independently known native session. Withhold the source if the association is unverified. |
+| `delegation` | Required for [delegated Claude Code threads](#delegated-claude-code-threads). Supply the same verified relation as in a v5 projection. |
+
+Name each native or ACP file with a separate `--source NAME PATH`.
+Names are unique and case-sensitive, with 1–64 ASCII letters, digits,
+underscores or hyphens. Use one name for a file shared by several turns.
+ART assigns file indexes in name order. A string in the JSON cannot
+name a filesystem path. Do not combine `--pages` with `--evidence-file`
+or `--file`.
+
+- When the provider instance is named, include its verified `driverKind`
+  in each binding. Use `codex`, `claudeAgent` or `antigravity`. A named
+  instance without a known driver or file can remain unmeasured.
+- Copy all thread, launch and item IDs exactly as received, including
+  percent escapes. ART checks the host's encoding of each launch ID.
+- For Codex, include the exact `itemId` of a completed local item. The
+  [single-turn rules](#select-a-codex-turn-from-t3) apply, including
+  running prefixes. For Claude Code and Antigravity, omit `itemId`. The
+  reader uses the matching local activity across pages. For Claude Code
+  use `compactionLog` to name a separately authorized compaction log.
+  For Antigravity use a named `acpLog` or the independently verified
+  `steps` described below when needed.
+- Overlapping launches must agree on provider, identity and status.
+  Equal item IDs must agree on launch and type. The planner orders the
+  selected launches and items, collapses duplicates and checks each
+  binding against the native source. A missing header cannot be
+  reconstructed from an item. An out-of-range launch supplies no work.
+  On failure, inspect the diagnostic `code` and, when available, the
+  offending `ordinal`. Never substitute the nearest item.
+
+Review `required_runs`, the chronological `segments` (zero-based
+`index`, inclusive `from_ordinal` and `to_ordinal`, `runtime_id` and
+`run_id`) and `gaps`. Each gap names an ordinal and one planning reason.
+`missing_launch` and `missing_source` distinguish a lost header from a
+known launch without a file. `uncollected_tail` identifies open or
+interrupted Codex work. `partial_t3_turn` identifies matched subsets on
+other engines. This list describes the input. It cannot establish
+request completeness, token totals or tool outcomes. If all headers
+are missing, the single required target must already be associated
+with that thread. The planner leaves the runtime unknown.
+
+For preview, replace `--plan` with one `--run` per segment. Pass the
+same pages on stdin. For example, a task that returns to its original
+Codex session after Claude Code can reuse the file named `cx`.
+
+```sh
+art --json --repo "$repo" --data-repo "$data" ingest t3 --pages \
+  --run "$first" --run "$second" --run "$third" \
+  --source cx "$codex" --source cc "$claude"
+```
+
+The preview uses the same v5 partition and native readers as a direct
+projection. It checks the actual Run files, prior ownership, request
+identities, tools and usage before returning a selection. For repairs
+keep all previously measured owners. The bound preview can retain
+more segments than the plan when a gap is filled. Review the resulting
+`turns` and only then repeat with `--expect-selection "$selection"`.
+The selection binds the normalized timeline and native evidence. Page
+overlap, input order within a page and model labels do not affect it.
+The planner refuses `--expect-selection`, `--run` and `--year-month`.
+
+##### Use an existing v5 projection
+
+If the installed version lacks page support, use this route only with
+independently verified v5 evidence. For an existing v4 projection use
+[the single-turn commands](#select-a-codex-turn-from-t3). Otherwise
+preserve the gap until a compatible CLI is available.
+
 ```sh
 art --json --repo "$repo" --data-repo "$data" ingest t3 \
   --run "$first" --run "$second" --run "$third" \
@@ -1864,8 +1964,10 @@ The T3 thread and launch identifiers are independent of ART Run IDs.
   and no trailing LF. Include any selected compaction requests.
 - **Claude Code compactions.** With separate permission to read the session's
   [compaction log](sources/claude_code_transcript.md#compaction-calls), pass
-  it as another `--file` and set `compactionFileIndex` on the launch. ART
-  opens no other file. Each attributed call is a request of its own. It must
+  it as a named `--source` and set `compactionLog` in the page binding.
+  In a v5 projection use another `--file` and set `compactionFileIndex`
+  on the launch. ART opens no other file. Each attributed call is a
+  request of its own. It must
   name the segment that the boundary closes. The main messages immediately
   before and after that boundary must both match the launch. A summary can
   start as early as the first message in that uninterrupted sequence of
@@ -1960,6 +2062,10 @@ Only the Claude Code timeline accepts the object above. For a Codex or
 Antigravity delegate use a [verified launch](#import-a-verified-launch).
 
 #### Select a Codex turn from T3
+
+For new host metadata, [plan from host pages](#plan-from-host-pages)
+with a one-ordinal interval. The following checks also apply to the
+existing v4 input.
 
 Check `guarded_import.turn_evidence`. Version 4 supports a root turn
 from a numbered Codex session. The reference runtime is 0.180.0.

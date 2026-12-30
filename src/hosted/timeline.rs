@@ -2,6 +2,7 @@
 //! arguments. No thread text, observed amount or log path is evidence.
 mod antigravity;
 mod claude;
+mod pages;
 
 use super::{
     Guard, Launch, Reason, Witness, check_record, check_run, diagnostic, read, stale, turn, uri,
@@ -30,19 +31,25 @@ use std::{
 
 #[derive(clap::Args)]
 pub(crate) struct Input {
-    #[arg(long, required = true)]
+    #[arg(long, required_unless_present = "plan")]
     run: Vec<String>,
     #[arg(long)]
     year_month: Vec<String>,
+    #[arg(long, required_unless_present = "pages", conflicts_with = "pages")]
+    evidence_file: Option<PathBuf>,
     #[arg(long)]
-    evidence_file: PathBuf,
-    #[arg(long)]
+    pages: bool,
+    #[arg(long, requires = "pages", conflicts_with_all = ["run", "year_month", "expect_selection"])]
+    plan: bool,
+    #[arg(long, requires = "pages", num_args = 2, value_names = ["NAME", "PATH"])]
+    source: Vec<PathBuf>,
+    #[arg(long, conflicts_with = "pages")]
     file: Vec<PathBuf>,
     #[arg(long)]
     expect_selection: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Plan {
     #[serde(rename = "schema_version")]
@@ -60,7 +67,7 @@ struct Plan {
 }
 
 /// Independent evidence that another T3 thread launched this one.
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Delegation {
     delegation_id: String,
@@ -68,7 +75,7 @@ struct Delegation {
     child_thread_id: String,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Thread {
     thread_id: String,
@@ -76,7 +83,7 @@ struct Thread {
     run_count: u64,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Run {
     run_id: String,
@@ -89,9 +96,11 @@ struct Run {
     compaction_file_index: Option<usize>,
     #[serde(default)]
     steps: Vec<Step>,
+    #[serde(skip)]
+    expected_session: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Step {
     position: u64,
@@ -118,6 +127,10 @@ fn runtime(driver: &str) -> Option<&'static str> {
 }
 
 impl Run {
+    fn auxiliary_index(&self) -> Option<usize> {
+        self.acp_log_index.or(self.compaction_file_index)
+    }
+
     fn engine(&self) -> Option<&'static str> {
         runtime(
             self.driver_kind
@@ -161,12 +174,17 @@ pub(super) fn launch_event(
 }
 
 impl Plan {
-    fn validate(&self, target: &RunTarget, files: usize) -> Result<BTreeMap<u64, &Run>, Reason> {
+    fn validate(
+        &self,
+        target: Option<&RunTarget>,
+        files: usize,
+        cli: &GlobalOpts,
+    ) -> Result<BTreeMap<u64, &Run>, CliError> {
         if self.schema_version != 5 {
-            return Err(Reason::Version);
+            return Err(Reason::Version.error(cli));
         }
-        if self.run_id != target.id {
-            return Err(Reason::Run);
+        if target.is_some_and(|target| self.run_id != target.id) {
+            return Err(Reason::Run.error(cli));
         }
         let host = &self.thread.thread_id;
         if !usable(host)
@@ -176,7 +194,7 @@ impl Plan {
             || self.to_ordinal > i64::MAX as u64
             || self.to_ordinal - self.from_ordinal >= 10_000
         {
-            return Err(Reason::Range);
+            return Err(Reason::Range.error(cli));
         }
         let mut runs = BTreeMap::new();
         let mut ids = HashSet::new();
@@ -221,7 +239,7 @@ impl Plan {
                         | "preparing"
                 )
             {
-                return Err(Reason::Activity);
+                return Err(pages::at(cli, r.ordinal, Reason::Activity.error(cli)));
             }
             if r.file_index
                 .is_some_and(|i| i >= files || r.engine().is_none())
@@ -243,7 +261,7 @@ impl Plan {
                         || r.file_index.is_none()
                         || r.steps.windows(2).any(|w| w[0].position >= w[1].position)))
             {
-                return Err(Reason::Range);
+                return Err(pages::at(cli, r.ordinal, Reason::Range.error(cli)));
             }
         }
         // A delegate must never pass as an independent root. The thread name
@@ -263,7 +281,7 @@ impl Plan {
             None => !host.starts_with(super::DELEGATED_THREAD_PREFIX),
         };
         if !valid_delegation {
-            return Err(Reason::Delegation);
+            return Err(Reason::Delegation.error(cli));
         }
         let mut seen = HashSet::new();
         for i in &self.items {
@@ -272,7 +290,7 @@ impl Plan {
                 || !seen.insert(&i.item_id)
                 || i.visibility.as_deref().is_some_and(|s| s != "local")
             {
-                return Err(Reason::Activity);
+                return Err(Reason::Activity.error(cli));
             }
         }
         Ok(runs)
@@ -287,22 +305,22 @@ impl Plan {
         files: &[PathBuf],
         cli: &GlobalOpts,
     ) -> Result<Vec<Self>, CliError> {
-        self.validate(&targets[0], files.len())
-            .map_err(|r| r.error(cli))?;
-        if self.recent_runs.is_empty() && targets.len() == 1 {
+        self.validate(targets.first(), files.len(), cli)?;
+        if self.recent_runs.is_empty() && targets.len() <= 1 {
             self.task_interval = [self.from_ordinal, self.to_ordinal];
             return Ok(vec![self]);
         }
         self.recent_runs.sort_by_key(|r| r.ordinal);
         let mut segments: Vec<Self> = Vec::new();
         let mut items: HashMap<String, Vec<Item>> = HashMap::new();
-        for item in self.items {
+        for item in std::mem::take(&mut self.items) {
             items.entry(item.run_id.clone()).or_default().push(item);
         }
         // A provider restart requires a distinct target. Every session
         // key is independently checked again on the native read path.
         let mut native = None;
         let mut logs = HashMap::new();
+        let mut identities = pages::Identities::default();
         let mut pending = false;
         // Preserve the measured owner of each launch across gap repair.
         // Placeholder rows do not establish an ownership boundary.
@@ -321,7 +339,7 @@ impl Plan {
                 }
             }
         }
-        for run in self.recent_runs {
+        for run in std::mem::take(&mut self.recent_runs) {
             let key = PublicAnchor::derive("art-t3-run-v1", &run.run_id);
             let owner = measured.get(&key).copied();
             let changed = segments
@@ -346,28 +364,34 @@ impl Plan {
             let mut restarted = false;
             if let Some(i) = run.file_index {
                 let refs: Vec<_> = items.get(&run.run_id).into_iter().flatten().collect();
-                let key = if run.engine() == Some(ANTIGRAVITY_RUNTIME) {
+                let key = if !targets.is_empty() && run.engine() == Some(ANTIGRAVITY_RUNTIME) {
                     antigravity::session(&refs, &run.provider_instance_id)
                 } else {
-                    if let std::collections::hash_map::Entry::Vacant(slot) = logs.entry(i) {
-                        slot.insert(read(&files[i], cli)?);
-                    }
-                    let raw = &logs[&i];
-                    if run.engine() == Some(CLAUDE) {
+                    let (raw, diagnostic) =
+                        load_sources(&mut logs, files, i, run.auxiliary_index(), cli)?;
+                    if targets.is_empty() {
+                        identities.check(&self, &run, &refs, &files[i], raw, diagnostic)
+                    } else if run.engine() == Some(CLAUDE) {
                         claude::session(raw, &refs)
                     } else {
                         turn::session(raw)
                     }
                 }
-                .map_err(|r| r.error(cli))?;
+                .map_err(|r| pages::at(cli, run.ordinal, r.error(cli)))?;
+                if run.expected_session.as_ref().is_some_and(|id| id != &key) {
+                    return Err(pages::at(cli, run.ordinal, Reason::Session.error(cli)));
+                }
                 restarted = pending || native.as_ref().is_some_and(|old| old != &key);
                 pending = false;
                 native = Some(key);
             }
             if changed || restarted {
-                let target = targets
-                    .get(segments.len())
-                    .ok_or_else(|| Reason::Segment.error(cli))?;
+                // A pre-registration plan has no target or stored ownership.
+                let run_id = match targets.get(segments.len()) {
+                    Some(target) => target.id.clone(),
+                    None if targets.is_empty() => String::new(),
+                    None => return Err(pages::at(cli, run.ordinal, Reason::Segment.error(cli))),
+                };
                 let from = if let Some(last) = segments.last_mut() {
                     last.to_ordinal = run.ordinal - 1;
                     run.ordinal
@@ -376,7 +400,7 @@ impl Plan {
                 };
                 segments.push(Self {
                     schema_version: 5,
-                    run_id: target.id.clone(),
+                    run_id,
                     thread: self.thread.clone(),
                     from_ordinal: from,
                     to_ordinal: self.to_ordinal,
@@ -394,7 +418,7 @@ impl Plan {
             }
             segment.recent_runs.push(run);
         }
-        if segments.len() != targets.len() {
+        if !targets.is_empty() && segments.len() != targets.len() {
             return Err(Reason::Segment.error(cli));
         }
         Ok(segments)
@@ -556,6 +580,21 @@ struct Reader<'a> {
     plan: &'a Plan,
 }
 
+fn load_sources<'a>(
+    logs: &'a mut HashMap<usize, String>,
+    files: &[PathBuf],
+    index: usize,
+    auxiliary: Option<usize>,
+    cli: &GlobalOpts,
+) -> Result<(&'a str, Option<&'a str>), CliError> {
+    for i in [Some(index), auxiliary].into_iter().flatten() {
+        if let std::collections::hash_map::Entry::Vacant(entry) = logs.entry(i) {
+            entry.insert(read(&files[i], cli)?);
+        }
+    }
+    Ok((&logs[&index], auxiliary.map(|i| logs[&i].as_str())))
+}
+
 impl Reader<'_> {
     fn native(
         &self,
@@ -677,28 +716,19 @@ impl Reader<'_> {
                 checked.events.extend(selected.events);
             }
             Some(ANTIGRAVITY_RUNTIME) => {
-                let provider = &r.provider_instance_id;
-                let mut acp_send = None;
-                let (session, steps) = if let Some(log) = diagnostic {
-                    let (session, steps, send) =
-                        antigravity::from_acp(raw, items, provider, log).map_err(err)?;
-                    acp_send = Some(send);
+                let antigravity::Selection {
+                    session,
+                    steps,
+                    send,
+                } = antigravity::resolve(r, file, raw, items, diagnostic).map_err(err)?;
+                if let Some(log) = diagnostic {
                     checked.bindings.push(crate::content_digest(log));
-                    (session, steps)
-                } else {
-                    antigravity::select(raw, items, provider, &r.steps).map_err(err)?
-                };
-                let anchor =
-                    agent_run_tracker::adapters::antigravity::resolve_source_anchor(file, None)
-                        .map_err(|_| err(Reason::Session))?;
-                if anchor.as_ref() != Some(&session) {
-                    return Err(err(Reason::Session));
                 }
                 let mut witnessed = checked.planner_steps(r, &session);
                 witnessed.extend(steps.iter().map(|&(position, _)| position));
                 for (position, created) in steps {
                     let mut g = self.plan.planner(r, &session, position, created);
-                    g.acp_send.clone_from(&acp_send);
+                    g.acp_send.clone_from(&send);
                     g.refresh(raw.to_owned(), false, Some(&witnessed), cli)?;
                     self.native(file, producer, &g, checked)?;
                     // One transcript per launch, even with multiple selected steps.
@@ -717,9 +747,7 @@ impl Reader<'_> {
 
     fn collect(&self, files: &[PathBuf], proof: &str) -> Result<Checked, CliError> {
         let p = self.plan;
-        let runs = p
-            .validate(self.target, files.len())
-            .map_err(|r| r.error(self.cli))?;
+        let runs = p.validate(Some(self.target), files.len(), self.cli)?;
         let mut by_run: HashMap<&str, Vec<&Item>> = HashMap::new();
         for item in &p.items {
             by_run.entry(&item.run_id).or_default().push(item);
@@ -751,21 +779,11 @@ impl Reader<'_> {
                 && let Some(index) = r.file_index
             {
                 let path = &files[index];
-                let diagnostic = r.acp_log_index.or(r.compaction_file_index);
-                for i in [Some(index), diagnostic].into_iter().flatten() {
-                    if let std::collections::hash_map::Entry::Vacant(entry) = logs.entry(i) {
-                        entry.insert(read(&files[i], self.cli)?);
-                    }
-                }
+                let (raw, diagnostic) =
+                    load_sources(&mut logs, files, index, r.auxiliary_index(), self.cli)?;
                 let items = by_run.get(r.run_id.as_str()).map_or(&[][..], Vec::as_slice);
-                self.measure(
-                    r,
-                    path,
-                    &logs[&index],
-                    items,
-                    diagnostic.map(|i| logs[&i].as_str()),
-                    &mut checked,
-                )?
+                self.measure(r, path, raw, items, diagnostic, &mut checked)
+                    .map_err(|e| pages::at(self.cli, ordinal, e))?
             } else {
                 json!({})
             };
@@ -984,11 +1002,25 @@ impl Input {
         cwd: &Path,
         cfg: &UserConfig,
     ) -> Result<(), CliError> {
-        if cli.repo.is_none() || cli.data_repo.is_none() {
+        // Configuration, Run lookup and storage errors may include private
+        // paths or invalid IDs. Keep the structured evidence diagnostics.
+        let pages = self.pages;
+        self.execute_inner(cli, cwd, cfg).map_err(|e| match e {
+            CliError::Validation(_) if pages => Reason::Held.error(cli),
+            CliError::Runtime(_) if pages => CliError::Runtime(cli.error_text(
+                "host-read-failed",
+                "无法读取指定的原生文件或本地执行证据 (host_input_unreadable)",
+            )),
+            other => other,
+        })
+    }
+
+    fn execute_inner(self, cli: &GlobalOpts, cwd: &Path, cfg: &UserConfig) -> Result<(), CliError> {
+        if !self.plan && (cli.repo.is_none() || cli.data_repo.is_none()) {
             return Err(Reason::Context.error(cli));
         }
         let mut seen = HashSet::new();
-        if self.run.is_empty()
+        if (!self.plan && self.run.is_empty())
             || (self.year_month.len() > 1 && self.year_month.len() != self.run.len())
             || self.run.iter().any(|r| !seen.insert(r))
         {
@@ -1007,8 +1039,13 @@ impl Input {
                 resolve_run_target(cwd, cfg, cli, id.clone(), month)
             })
             .collect::<Result<_, _>>()?;
-        let stdin = self.evidence_file == Path::new("-");
-        let proof = if stdin {
+        let evidence_file = self
+            .evidence_file
+            .as_deref()
+            .filter(|p| *p != Path::new("-"));
+        let input = if let Some(path) = evidence_file {
+            read(path, cli)?
+        } else {
             let mut s = String::new();
             std::io::stdin()
                 .take(8_388_609)
@@ -1018,11 +1055,22 @@ impl Input {
                 return Err(Reason::Format.error(cli));
             }
             s
-        } else {
-            read(&self.evidence_file, cli)?
         };
-        let plan: Plan = serde_json::from_str(&proof).map_err(|_| Reason::Format.error(cli))?;
-        let segments = plan.partition(&targets, &self.file, cli)?;
+        let (plan, files, proof) = if self.pages {
+            let (plan, files) = pages::project(&input, self.source, targets.first(), cli)?;
+            // Bind the selection to the normalized evidence. Overlap, page
+            // ordering and ignored model labels cannot change the receipt.
+            let proof = serde_json::to_string(&plan).map_err(|_| Reason::Projection.error(cli))?;
+            (plan, files, proof)
+        } else {
+            let plan = serde_json::from_str(&input).map_err(|_| Reason::Format.error(cli))?;
+            (plan, self.file, input)
+        };
+        let segments = plan.partition(&targets, &files, cli)?;
+        if self.plan {
+            pages::show_plan(&segments, cli);
+            return Ok(());
+        }
         let collect = |i: usize, held: &str| {
             Reader {
                 cli,
@@ -1030,7 +1078,7 @@ impl Input {
                 target: &targets[i],
                 plan: &segments[i],
             }
-            .collect(&self.file, &proof)
+            .collect(&files, &proof)
         };
         let mut choices = vec![];
         let mut turns = vec![];
@@ -1087,6 +1135,9 @@ impl Input {
         );
         let mut result = json!({"ok":true,"run_id":targets[0].id,"turns":turns,
             "dry_run":self.expect_selection.is_none(),"selection":selection});
+        if self.pages {
+            pages::describe(&segments, &mut result);
+        }
         if let Some(expected) = self.expect_selection {
             if selection != expected {
                 return Err(stale(cli));
@@ -1109,7 +1160,9 @@ impl Input {
                             {
                                 return Err(Reason::Deferred.error(cli));
                             }
-                            if !stdin && read(&self.evidence_file, cli)? != proof {
+                            if let Some(path) = evidence_file
+                                && read(path, cli)? != proof
+                            {
                                 return Err(stale(cli));
                             }
                             let locked = collect(i, txn.contents())?;
@@ -1149,6 +1202,9 @@ impl Input {
         if cli.json {
             println!("{result}");
         } else if !cli.quiet {
+            if self.pages {
+                pages::print_summary(&result, cli);
+            }
             cli.lang.field("host-observation", 18, &result["turns"]);
             cli.lang.field("selection", 18, &result["selection"]);
             if let Some(written) = result["events_written"].as_u64() {

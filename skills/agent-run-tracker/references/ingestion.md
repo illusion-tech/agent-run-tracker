@@ -73,192 +73,144 @@ including the prefix and any later records used to correlate results.
 
 ### Collect a T3 task across engines
 
-Check `sources[].timeline.schema_version = 5` for each engine. Use the
-same verified work item throughout the task. Keep the Run when
-only the model changes in the same session. When the root engine,
-provider instance or native session changes, use a new Run. If the previous executor
-has released control but still owns the active pointer, [hand off the
-worktree](#transfer-control-or-register-missed-work).
-Returning to Codex after Claude Code is another segment. If an ordinal
-is missing or an intermediate file has never been verified, start a new
-ART Run for the next verified segment. Even identical session IDs on
-both sides cannot rule out a switch in between. Keep both Run IDs for
-backfill and replay even when the missing turn later proves to belong
-to that same session. A previously measured middle launch remains valid
-when the host later omits its file. Preserve the earlier Run IDs and
-their months. Only use this procedure for one
-continuous task interval on one thread. Never select a thread starting
-with `thread:delegated-task:` as an independent root in a single turn
-or timeline. Import a delegated Claude Code thread
-[on its own Run](#collect-a-delegated-claude-code-thread). For Codex and
-Antigravity delegates, [verify the launch](#other-hosted-launches).
-Leave a gap when the delegation cannot be verified.
+Use the same procedure for a single Codex turn. Check
+`sources[].timeline.schema_version = 5` and
+`sources[].timeline.pages.schema_version = 1` on **each** engine. If
+the second field is absent, the installed CLI cannot plan from pages.
+Use an existing, independently verified v5 projection with
+`ingest t3 --evidence-file -` and its original `--file` order, or an
+existing v4 Codex projection with the guarded commands below. Otherwise
+keep the gap and report the version. Do not assemble evidence by hand,
+guess missing fields or run conversion code from an older Skill.
 
-1. From a fresh `t3_thread_read` obtain `thread.threadId`, `thread.runCount`,
-   `thread.activeRunId` and `recentRuns`. Set `view: "activity"`,
-   `runLimit: 50`, `limit: 100` and `maxCharsPerItem: 1`. Read older
-   activity pages using `beforePosition: earlierPosition` as needed.
-   Keep only local IDs, types and associations in memory. Never write
-   the host response. Paging activity does not extend the recent Run
-   list. Collect incrementally before earlier metadata falls out of it.
-2. Confirm the first and last T3 ordinals for this work item. Include
-   unmeasured turns. Check actual engine switches in ascending ordinal
-   order. Do not assign a neighboring task to this one to fill a gap.
-   Obtain a separate ART Run ID for each segment, including restarts.
-   Use a verified driver for named instances. Do not infer it from
-   `model` or from the current thread settings.
-3. Supply only authorized native files. Build a local `Map` named
-   `bindings`, keyed by T3 ordinal. Each value can contain `fileIndex`
-   (zero-based position among the repeated `--file` arguments) and the
-   verified `driverKind` if needed. For Codex also set `itemId` to one
-   matching completed item as described below. For Claude Code pass
-   the main transcript, including messages with only tool or thinking
-   blocks and server search results. Check `pending_requests` for an
-   unsettled last message. If `missing_compactions` is not zero, ask for
-   permission to read the session's compaction log
-   (`subagents/model-calls/calls.jsonl.record`). Check for
-   `timeline.compaction_file_index`, pass the log as another `--file` and
-   set `compactionFileIndex`. Without permission or an unambiguous match
-   keep the gap. For Antigravity use the native conversation's transcript
-   with matching planner tool IDs. For ACP without matching IDs, use
-   `transcript_full.jsonl` and pass the authorized ACP server log as
-   another `--file`. Check for `timeline.acp_log_index` and set
-   `acpLogIndex` to that file's zero-based index. Check the
-   T3 provider's own Antigravity data directory for `brain/` and `log/`.
-   ART verifies response IDs using the T3 message step and the ACP send.
-   Use one distinct send per launch. If native tool matches contradict
-   the receipt, stop and verify the selection. A changed diagnostic
-   requires a fresh preview. Alternatively, supply
-   independently verified `steps` with native `position` and `created_at_ms` pairs.
-   Check that every mapped message step belongs to the same user input
-   as the tool matches, explicit steps or ACP responses. Recheck prior
-   steps in a fuller transcript. A repeated response ID or a previously
-   unseen user input can invalidate the selection. A session ID or
-   message alone selects no requests. Withhold `fileIndex` if a
-   source cannot be verified. Never copy amounts from T3 usage totals.
-   Omit the file for queued, starting, preparing and rolled-back launches.
-   Preserve the interval if every launch is missing on a previously
-   verified thread. Revisit that interval when native evidence arrives.
-4. Use the latest header as `view` and include that page in `pages`.
-   This example returns only the private input for the CLI. Do not print
-   the returned string. Use it as stdin for both preview and write.
+1. **Choose the interval.** Verify one work item and one continuous
+   interval on one thread. Record the inclusive first and last T3
+   ordinals, including missing turns. Never include a nearby task to fill
+   a gap. Never select a `thread:delegated-task:` thread as an independent
+   root. Use [a separate Claude Code Run](#collect-a-delegated-claude-code-thread)
+   or [verified launch evidence](#other-hosted-launches) for Codex and
+   Antigravity delegates. Leave a gap when the relation is unverified.
+2. **Read the host in memory.** On the verified thread use
+   `t3_thread_read` with `view: "activity"`, `runLimit: 50`, `limit: 100`
+   and `maxCharsPerItem: 1`. Follow `beforePosition: earlierPosition` for
+   older items. Copy IDs exactly, including any `%` escapes.
+   Keep only the fields below. Discard the original pages,
+   text, command arguments, paths and usage totals.
+3. **Name the authorized files.** Pass one `--source NAME PATH` per file.
+   Use a short local name consisting of letters, digits, underscores or
+   hyphens. Reuse the name when a file covers several turns. Only these
+   arguments grant file access. A missing source needs no argument.
+4. **Send one private UTF-8 JSON object on stdin** (at most 8 MiB).
+   Start with the [synthetic pages](examples/t3-pages.json). Set
+   `schema_version` to 1, `fromOrdinal` and `toOrdinal` to the checked
+   bounds (at most 10,000 turns), and supply `pages` and `bindings`.
 
-```js
-function taskProof(view, pages, artRun, first, last, bindings, previous) {
-  const { threadId, activeRunId, runCount } = view.thread
-  if (!threadId || !Number.isSafeInteger(runCount) || last > runCount ||
-      pages.some(p => p.thread.threadId !== threadId)) throw Error("Check thread")
-  const items = [], recentRuns = []
-  const all = new Map(), launches = new Map()
-  const closed = new Set(["completed", "failed", "cancelled", "interrupted"])
-  if (previous) {
-    if (previous.run_id !== artRun || previous.fromOrdinal !== first || previous.toOrdinal > last ||
-        previous.thread.threadId !== threadId || previous.thread.runCount > runCount)
-      throw Error("Check checkpoint")
-    for (const r of previous.recentRuns) {
-      if (closed.has(r.status)) launches.set(r.ordinal, r)
-    }
-  }
-  for (const r of view.recentRuns) {
-    const old = launches.get(r.ordinal)
-    if (old && (old.runId !== r.runId || old.providerInstanceId !== r.providerInstanceId ||
-                old.status !== r.status)) throw Error("Conflicting launch")
-    launches.set(r.ordinal, r)
-  }
-  for (const page of pages) {
-    for (const row of page.items) {
-      if (!row.runId || (row.visibility && row.visibility !== "local")) continue
-      const { runId, type, itemId } = row
-      if (!itemId?.startsWith("turn-item:provider:")) continue
-      const old = all.get(itemId)
-      if (old && (old.type !== type || old.runId !== runId)) throw Error("Conflicting item")
-      all.set(itemId, { runId, type, itemId })
-    }
-  }
-  for (const r of [...launches.values()].sort((a, b) => a.ordinal - b.ordinal)) {
-    const { runId, ordinal, status, providerInstanceId } = r
-    if (ordinal < first || ordinal > last) continue
-    const { driverKind, fileIndex, itemId, steps, acpLogIndex, compactionFileIndex } = bindings.get(ordinal) ?? {}
-    const driver = driverKind ?? providerInstanceId
-    recentRuns.push({ runId, ordinal, status, providerInstanceId, driverKind, fileIndex, steps, acpLogIndex, compactionFileIndex })
-    if (fileIndex === undefined) continue
-    const rows = [...all.values()].filter(i => i.runId === runId &&
-      i.itemId.startsWith("turn-item:provider:" + driver + ":native-item:"))
-    if (driver === "codex") {
-      const selected = rows.find(i => i.itemId === itemId)
-      if (!selected) throw Error("Check the completed Codex item")
-      items.push(selected)
-    } else {
-      items.push(...rows)
-    }
-  }
-  return JSON.stringify({
-    schema_version: 5, run_id: artRun, thread: { threadId, activeRunId, runCount },
-    fromOrdinal: first, toOrdinal: last, recentRuns, items
-  })
-}
-```
+| Input | Keep |
+| --- | --- |
+| Each page, freshest first | `thread` with `threadId`, `runCount` and `activeRunId` (null when idle). Use consistent snapshots. |
+| `recentRuns` on the page | `ordinal`, `runId`, `providerInstanceId`, `status`. Include unmeasured launches. The planner checks overlaps. |
+| `items` on the page | `runId`, `itemId`, `type` and `visibility` when present. Only local provider items can match. |
+| Each binding | One `ordinal`, the authorized `source` name, and the verified `driverKind` for a named provider instance. If independently known, include the native `sessionId` to check against the file. |
 
-For example, for Codex, Claude Code and a return to Codex, pass three
-ART Runs in order. If the Codex turns use one native file, both can
-reference its index. Check the requested scope and the ordered `turns`
-array before appending. With `--json`, handle the preview privately.
+Use only the verified driver (`codex`, `claudeAgent` or `antigravity`).
+Neither the model nor the current thread settings establish a past launch.
+Omit the binding for a missing launch. Withhold the source for an
+unverified, queued, starting, preparing or rolled-back launch. A binding
+can supply just the driver of an unmeasured named instance.
+
+- **Codex** needs one [completed item](#collect-a-t3-codex-turn) per
+  measured launch. Set the binding's `itemId` to its exact T3 item ID.
+- **Claude Code** needs the main transcript. Include all matching
+  blocks, including tool-only and thinking messages and server search
+  results. Check `pending_requests` for unsettled messages. If
+  `missing_compactions` is nonzero, seek separate permission for
+  `subagents/model-calls/calls.jsonl.record`. Check for
+  `timeline.compaction_file_index`, pass the authorized log as a
+  second named source and set `compactionLog` to that name in the
+  binding. Keep the gap if permission or an unambiguous match is missing.
+- **Antigravity** needs a transcript with matching planner tool IDs.
+  For ACP without matching IDs check `timeline.acp_log_index`. Supply
+  `transcript_full.jsonl` plus the authorized ACP server log as a second
+  named source. Set `acpLog` to that name. Alternatively use independently
+  verified `steps` with `position` and `created_at_ms` pairs. Check
+  [message steps and input intervals](sources/antigravity_transcript.md).
+  A session or message alone cannot select a request.
+
+#### Review the plan and preview
+
+Try the packaged synthetic example from this references directory.
+It needs no ART Run, Git checkout or data repository.
 
 ```sh
-art --json --repo "$repo" --data-repo "$data" ingest t3 \
-  --run "$cx" --run "$cc" --run "$resumed" \
-  --file "$session" --file "$transcript" --evidence-file -
+art --json ingest t3 --pages --plan --source cx examples/t3-codex.jsonl < examples/t3-pages.json
 ```
 
-Repeat with identical input and `--expect-selection "$selection"`.
-Use `--year-month` once for a common month or once per Run, in order.
-The preview and commit check all proposed segments together against the
-stored history before writing. If two Codex logs cover the same thread,
-check that shared response IDs and usage fields agree, including
-missing fields, even within one Run. A matching shorter prefix can
-replay. A measured owner change ends the earlier segment. A later
-turn cannot return to that Run across the boundary. A commit is atomic for one
-Run. Re-preview and replay the full interval after an interruption.
-Report `missing_t3_turn`, `partial_t3_turn`, any remaining tail and
-observed usage. A matched subset is a lower bound. If this capability
-is absent, preserve the gaps and report the installed version.
+Expect one Codex segment at ordinal 2, no gaps and no selection.
+For real work send the private input directly on stdin each time.
+For Codex, Claude Code and a return to Codex using the first file again,
+bind the three ordinals to `cx`, `cc` and `cx` respectively.
+
+```sh
+art --json ingest t3 --pages --plan --source cx "$session" --source cc "$transcript"
+```
+
+Review `required_runs`, `segments` and `gaps`. The plan checks the supplied
+sources before registration. It cannot see earlier imports. Obtain one
+authorized ART Run per segment for the same work item. Preserve existing
+Run IDs and months, including across gap repairs. A change of engine,
+provider instance or native session starts another Run. A model change
+alone in the same session does not. A missing ordinal or unverified
+intermediate source can hide a restart. If the previous executor released
+control, [hand off the worktree](#transfer-control-or-register-missed-work).
+
+```sh
+art --json --repo "$repo" --data-repo "$data" ingest t3 --pages \
+  --run "$cx" --run "$cc" --run "$resumed" \
+  --source cx "$session" --source cc "$transcript"
+```
+
+Use `--year-month` once for a common month or once per Run in order.
+This preview checks stored owners and can preserve more segments than
+the initial plan. Review `turns` in order. Check every Run ID, native
+range, request count, tool outcome, observed usage and gap. A matched
+subset gives a lower bound. On a conflict check the indicated ordinal
+and refresh the evidence. Shared Codex snapshots must agree on response
+IDs and usage, including missing fields. A matching shorter prefix can
+replay. Never move a measured turn to another Run.
+
+Only after review and authorization, repeat the preview with the same
+input, sources and targets and add `--expect-selection "$selection"`.
+Commit is atomic per Run. Re-preview the entire interval after an
+interruption. Read the task report after the write. Report
+`missing_t3_turn`, `partial_t3_turn` and any uncollected tail.
 
 #### Long T3 threads
 
-The agent can collect on an authorized task without asking the user to
-record each switch. At task start, note the first ordinal. Recheck on
-handoff, periodically while working and at the end. With a 50-Run
-window, a practical interval is 25 new launches. There is no background
-listener.
+Paging activity does not extend the recent Run list. Check the first
+ordinal at task start, on handoff, periodically and at the end. With
+a 50-Run window, a practical interval is 25 new launches. There is no
+background listener.
 
-Prefer small, overlapping imports. For example, on one continuous task,
-collect 1–35 and then 31–60. Reuse the original ART Run for a continuing
-segment. Recheck any previously running tail. Use the report after each
-write. A launch in both batches counts once. When another task intervenes,
-give it its own interval. A measured launch for that task explains a hole
-between two imports, never a hole inside an explicitly requested interval.
-
-For a batch yet to be written, keep the parsed result of `taskProof`
-privately in memory as `previous`. Pass it as the last argument on the
-next call, include it in `pages` for its local items and retain the
-verified bindings for the whole requested range. Use only checkpoints
-from the same task, starting Run and thread. The example carries forward closed
-launches only. It checks overlaps against the fresh header and rebuilds
-file indexes from the current bindings. Discard raw activity pages and
-file contents. If launch headers were lost, include the missing ordinals
-in the requested range. Report the gap until evidence is available.
+Prefer small overlapping imports, for example 1–35 and then 31–60 on
+one continuous task. Reuse the original Run for a continuing segment.
+Refresh a previously running tail. A launch in both batches counts once.
+Keep only minimal headers and item references in memory for pending
+batches. Supply the fresh page first. The planner can recover closed
+launches from older pages of this task. Refresh inconsistent overlaps.
+If headers are lost, retain their ordinals as gaps. An entirely missing
+interval requires a Run already verified on that thread. Another task
+can explain a gap between imports but cannot fill an explicitly selected
+interval.
 
 ### Collect a delegated Claude Code thread
 
 Check for `timeline.delegation = "own_run_with_parent"`. If it is absent,
 preserve the gap. Register the child with `run start --parent "$parent"`,
 runtime `anthropic/claude-code` and its actual role, such as `review`.
-Then build `taskProof` from the delegated thread and add this object to the
-result:
-
-```js
-delegation: { delegationId, parentThreadId, childThreadId: threadId }
-```
+Use the [page procedure](#collect-a-t3-task-across-engines) on the
+delegated thread. Include a top-level `delegation` object with
+`delegationId`, `parentThreadId` and `childThreadId` in the same stdin
+input for planning, preview and confirmation.
 
 Use the issuing thread's delegation receipt. Copy its `taskId` as
 `delegationId` and check its `childThreadId` and the issuing thread against
@@ -274,55 +226,25 @@ registered in the same dataset and published first or with the child.
 
 ### Collect a T3 Codex turn
 
-For a T3 Code Desktop task with root runtime `openai/codex`, first
-check for `guarded_import.turn_evidence.schema_version = 4` and the
-advertised runtime or `compatible_numbered_records` range. Verify
-sampling and Code Mode support separately. A new task needs the ordinary
-authorized ART Run with its own task ID, host and runtime. Use the
-returned ART Run ID as `$run`. A single ART Run can span more than one
-T3 Run in that thread. Only select work belonging to the task.
+Check `guarded_import.turn_evidence.schema_version = 4` and the supported
+runtime or `compatible_numbered_records` range. Check sampling and Code
+Mode separately. Verify the authorized original's `session_meta` against
+the observed Codex session and thread. The two native IDs must agree.
+The T3 thread ID is separate.
 
-1. In T3 use `t3_thread_read` on the verified thread. Ask for
-   `view: "messages"` and `maxCharsPerItem: 1`. Set `runLimit` and
-   `limit` to include the intended Run and item. Use `view: "activity"`
-   if you need a command or dynamic tool. Work in memory. Do not save
-   the response or print its contents.
-2. Match one entry in `recentRuns` and one completed local item in
-   `items` by the exact same `runId`. For the current task check
-   `thread.activeRunId`. For a past Run verify its ID independently.
-   Do not choose by proximity or assume the most recent Run belongs
-   to this task. Use an `assistant_message`, `command_execution` or
-   `dynamic_tool` with a `turn-item:provider:codex:native-item:` ID.
-   A fabricated or inherited item cannot establish a turn.
-3. Project the minimum input. This JavaScript example takes the
-   structured T3 result as `view`. Supply the observed IDs unchanged.
-   Keep the returned JSON private.
+Use the [page procedure](#collect-a-t3-task-across-engines) with equal
+first and last ordinals and a single ART Run. Verify the launch against
+`thread.activeRunId` for current work or its independently known ID for
+past work. Choose a completed local `assistant_message`,
+`command_execution` or `dynamic_tool` with the same `runId` and a
+`turn-item:provider:codex:native-item:` ID. A messages view can supply
+the assistant item. Check `turns[0].codex_turn`, `observed_usage`,
+`native_tools` and `gap_reasons`. If no anchor matches yet, wait for the
+item and its usage to persist or leave a gap.
 
-```js
-function turnProof(view, artRun, hostRun, itemId) {
-  const { threadId, activeRunId } = view.thread
-  const runs = view.recentRuns.filter(r => r.runId === hostRun)
-  const items = view.items.filter(i => i.runId === hostRun && i.itemId === itemId)
-  if (runs.length !== 1 || items.length !== 1) throw Error("Ambiguous selection")
-  const { runId, ordinal, providerInstanceId, status } = runs[0]
-  const { type, visibility } = items[0]
-  if (visibility != null && visibility !== "local") throw Error("Nonlocal item")
-  return JSON.stringify({
-    schema_version: 4, run_id: artRun, thread: { threadId, activeRunId },
-    run: { runId, ordinal, providerInstanceId, status },
-    item: { runId, type, itemId, visibility }
-  })
-}
-```
-
-4. Verify the original authorized `$log` by its `session_meta` header.
-   For a current root, check `id` and `session_id` against the observed
-   Codex thread and session. The two must agree. The T3 thread ID is
-   separate. A path or an environment variable alone proves no bounds.
-5. Feed the same private UTF-8 input to both commands on stdin
-   (8192 bytes maximum). Alternatively pass its private local path in
-   place of `-`. Omit ordinal bounds. For an earlier month include
-   `--year-month` twice.
+For a previously verified v4 projection on an older CLI, send that
+same private input on stdin twice (8192 bytes maximum). Omit ordinal
+bounds. Include `--year-month` on both commands for an earlier month.
 
 ```sh
 art --json --repo "$repo" --data-repo "$data" ingest inspect codex \
@@ -334,11 +256,8 @@ art --json --repo "$repo" --data-repo "$data" ingest codex \
   --evidence-file - --expect-selection "$selection"
 ```
 
-Check `binding.basis` for `t3_native_item_and_turn`, the inclusive
-`binding.codex_turn` bounds, `binding.observed_usage`, tool results,
-gaps and redaction. Use the local selection from that exact preview.
-If a match is missing, wait for the completed item and its usage
-to persist or leave a gap. Never guess an ID or supply token amounts.
+For this older route check `binding.basis = "t3_native_item_and_turn"`
+and the same bounds, usage, tools and gaps under `binding`.
 
 After an earlier disconnect, retry the single-turn or timeline preview
 with the full authorized file. A separate root must have started and

@@ -11,10 +11,13 @@ it in the same format, with no setup.
 | `<project>/<session>/subagents/model-calls/calls.jsonl.record` | The [compaction log](#compaction-calls), first observed on engine 2.1.340 | `claude-code-transcript-0.2` |
 
 For a [T3 task interval](../cli-design.md#collect-a-t3-task-across-engines)
-use `ingest t3` and the explicitly authorized main file. Its message,
-block and tool identifiers can link an assistant response to one T3
-launch. The transcript reader combines repeated blocks of that response
-before projecting usage. The hosted reader also matches a `srvtoolu_`
+use `ingest t3` and the explicitly authorized main file. With `--pages`,
+bind that file by name and include all local activity references for
+the launch. Name a separately authorized compaction log with
+`compactionLog` in the binding. Message, block and tool identifiers can
+link an assistant response to one T3 launch. The transcript reader
+combines repeated blocks of that response before projecting usage.
+The hosted reader also matches a `srvtoolu_`
 identifier to the corresponding server web search. It requires a nonempty
 `stop_reason` and a settled request, including for the last message when
 the host launch has ended. A running or unterminated tail remains visible

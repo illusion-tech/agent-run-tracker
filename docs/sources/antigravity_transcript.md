@@ -45,10 +45,15 @@ For a [T3 timeline](../cli-design.md#collect-a-t3-task-across-engines),
 keep the original layout so the reader can verify the ACP session.
 A provider-scoped tool ID must occur in exactly one planner slot in the
 whole transcript. Distinct calls on the same step select it once.
+To check independent step witnesses before registration, use
+`ingest t3 --pages --plan`. Each supplied position must name a planner
+response with the exact creation time in milliseconds.
 If the tool IDs do not survive ACP, use an authorized full transcript
-and the server log for that launch. Supply the log as another `--file`
-and set `acpLogIndex` to its zero-based position. ART reads only explicit
-files. A local T3 message ending in `message:step-N` locates the native
+and the server log for that launch. With `--pages`, give each file a
+separate `--source` name and set `acpLog` to the log's name. With an
+existing v5 projection, supply the log as another `--file` and set
+`acpLogIndex` to its zero-based position. ART reads only explicit files.
+A local T3 message ending in `message:step-N` locates the native
 user interval through the last anchored planner. All anchors must name
 planners within that interval. Each native response must have one exact,
 ordered `streamGenerateContent` receipt under a single send for this

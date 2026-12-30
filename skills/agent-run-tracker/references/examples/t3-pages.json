@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "fromOrdinal": 2,
+  "toOrdinal": 2,
+  "pages": [
+    {
+      "thread": {"threadId": "demo", "runCount": 2, "activeRunId": null},
+      "recentRuns": [
+        {"runId": "run:thread:demo:ordinal:2", "ordinal": 2, "status": "completed", "providerInstanceId": "studio"}
+      ],
+      "items": [
+        {"runId": "run:thread:demo:ordinal:2", "type": "assistant_message", "itemId": "turn-item:provider:codex:native-item:msg_example0000000002"}
+      ]
+    }
+  ],
+  "bindings": [
+    {
+      "ordinal": 2,
+      "driverKind": "codex",
+      "source": "cx",
+      "sessionId": "example-session",
+      "itemId": "turn-item:provider:codex:native-item:msg_example0000000002"
+    }
+  ]
+}

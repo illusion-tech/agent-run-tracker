@@ -14,6 +14,11 @@ are described on their GitHub Release pages.
   to check Run count, token bounds and gaps. Page through Run rows,
   warnings or member assignments with
   [`--limit` and `--offset`](docs/cli-design.md#select-task-fields).
+- **Plan T3 collection before registering Runs** (#205). Send minimal
+  host pages to `art ingest t3 --pages --plan` with named native files.
+  Check the segments and gaps, then use the same input to preview a
+  single Codex turn or a task across engines. The portable Skill includes
+  a [runnable example](skills/agent-run-tracker/references/ingestion.md#review-the-plan-and-preview).
 - **Protect a Run from a previous executor's retries** (#200). Supply the
   original `--expect-run <RUN_ID>` to `run end`, `run defer`, `run link-task`,
   `run link-commit` and direct imports that can use the current Run.
@@ -49,6 +54,9 @@ are described on their GitHub Release pages.
 
 ### Upgrading
 
+- Check `timeline.pages.schema_version = 1` before using `--pages`.
+  Existing v4 and v5 evidence still works. Planning requires no data
+  migration or cache rebuild.
 - The guard is optional. Existing calls and stored data keep their
   behavior. Update scripts that retry after a timeout to
   [reuse the saved ID and verify the original record](docs/cli-design.md#guard-a-write-to-the-active-run).

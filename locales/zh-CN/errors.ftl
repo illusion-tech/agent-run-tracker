@@ -72,6 +72,7 @@ check-harness = 执行框架 { $id } 未登记，请用 art registry lookup --ha
 check-runtime = 执行引擎 { $id } 未登记，请用 art registry lookup --runtime <ID> 核对。
 host-selection-required = T3 导入需要有界选区和执行证据。请先使用 ingest inspect 预览。
 host-unverified-t3-item = 请原样使用 T3 的线程和轮次标识，并核对本地活动的标识、类型、所属 T3 轮次和原生记录。Codex 每轮选择一条活动。
+host-launch-error = T3 第 { $ordinal } 轮 · { $detail }
 host-t3-segment-mismatch = 按时间顺序为同一组工作项指定 --run。切换执行引擎、提供方实例或原生会话后须另起 Run。若中间缺少轮次或有未经核实的启动，后续已核实的部分也须另起 Run。
 anchor-source-conflict = 此会话已有其他来源的用量。请核对线程并使用同一主来源。
 unverified-desktop-tool = 旧版 Codex 记录缺少可核验的调用身份，无法补记新结果。请保留原有状态。

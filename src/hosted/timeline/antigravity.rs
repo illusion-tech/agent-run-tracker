@@ -113,6 +113,39 @@ struct Call {
 
 type Steps = Vec<(u64, i64)>;
 
+pub(super) struct Selection {
+    pub session: String,
+    pub steps: Steps,
+    pub send: Option<PublicAnchor>,
+}
+
+pub(super) fn resolve(
+    run: &super::Run,
+    file: &std::path::Path,
+    raw: &str,
+    items: &[&Item],
+    diagnostic: Option<&str>,
+) -> Result<Selection, Reason> {
+    let provider = &run.provider_instance_id;
+    let (session, steps, send) = if let Some(log) = diagnostic {
+        let (session, steps, send) = from_acp(raw, items, provider, log)?;
+        (session, steps, Some(send))
+    } else {
+        let (session, steps) = select(raw, items, provider, &run.steps)?;
+        (session, steps, None)
+    };
+    let anchor = agent_run_tracker::adapters::antigravity::resolve_source_anchor(file, None)
+        .map_err(|_| Reason::Session)?;
+    if anchor.as_ref() != Some(&session) {
+        return Err(Reason::Session);
+    }
+    Ok(Selection {
+        session,
+        steps,
+        send,
+    })
+}
+
 /// Check the entire transcript for both tool selection and independent
 /// step witnesses. A message can constrain the user interval without
 /// selecting a request. Unmapped item IDs supply no such constraint.
@@ -135,6 +168,9 @@ pub(super) fn select(
     let mut last = None;
     let mut interval = 0_u64;
     let mut witnessed = None;
+    // Native positions and explicit witnesses are both strictly increasing.
+    // Check them together even when planning without a bound Run.
+    let mut remaining = steps.iter().peekable();
     for line in raw.lines() {
         let text = line.trim_start_matches('\u{feff}').trim();
         if text.is_empty() {
@@ -165,22 +201,19 @@ pub(super) fn select(
                 matched = true;
             }
         }
-        // Explicit positions are strictly increasing (Plan::validate).
-        let explicit = steps
-            .binary_search_by_key(&step.step_index, |s| s.position)
-            .is_ok();
-        if matched && !steps.is_empty() && !explicit {
+        let explicit = remaining.next_if(|s| s.position == step.step_index);
+        if matched && !steps.is_empty() && explicit.is_none() {
             return Err(Reason::Planner);
         }
-        if (matched || explicit || anchors.contains(&step.step_index))
+        if (matched || explicit.is_some() || anchors.contains(&step.step_index))
             && witnessed
                 .replace(interval)
                 .is_some_and(|prior| prior != interval)
         {
             return Err(Reason::Planner);
         }
-        if matched {
-            if step.source.as_deref().is_some_and(|s| s != "MODEL") {
+        if matched || explicit.is_some() {
+            if matched && step.source.as_deref().is_some_and(|s| s != "MODEL") {
                 return Err(Reason::Planner);
             }
             let created = step
@@ -189,14 +222,14 @@ pub(super) fn select(
                 .filter(|s| s.is_ascii())
                 .and_then(parse_rfc3339_to_epoch_ms)
                 .ok_or(Reason::Planner)?;
-            if steps.is_empty() {
-                selected.push((step.step_index, created));
+            if explicit.is_some_and(|s| s.created_at_ms != created) {
+                return Err(Reason::Planner);
             }
+            selected.push((step.step_index, created));
         }
     }
-    // The native reader verifies the entire explicit position/time list.
-    if !steps.is_empty() {
-        selected.extend(steps.iter().map(|s| (s.position, s.created_at_ms)));
+    if remaining.next().is_some() {
+        return Err(Reason::Planner);
     }
     if selected.is_empty() {
         return Err(Reason::Activity);
