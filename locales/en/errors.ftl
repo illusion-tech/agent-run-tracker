@@ -232,3 +232,4 @@ draft-review = The disposition or evidence changed. Check ownership and preview 
 draft-ineligible = Only an open, unlinked Run without a deferred end can be released locally.
 draft-target = Check the original worktree, Run ID, --repo and --data-repo. Do not clear the pointer manually.
 draft-unverified = Cannot verify the private receipt, original Run or pending evidence. Keep the original files for recovery.
+draft-write-stopped = Draft operation stopped for { $id } ({ $code }). { $reason } Check art run status and art run drafts in the original worktree. Verify the Run, task and selection before repeating the same confirmation.

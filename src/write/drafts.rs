@@ -435,12 +435,116 @@ fn review(
     Ok(receipt)
 }
 
-/// The pointer lock may hold the only reference to a different Run whose
-/// start was interrupted. Return it to the caller before resuming any draft.
+/// State of one confirmed draft operation at the point of failure.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Step {
+    #[default]
+    NotStarted,
+    Completed,
+    AlreadyDone,
+    Failed,
+    Unknown,
+}
+
+impl Step {
+    // A failed filesystem call alone cannot tell us what is on disk.
+    fn rejected(unchanged: bool) -> Self {
+        if unchanged {
+            Self::Failed
+        } else {
+            Self::Unknown
+        }
+    }
+}
+
+/// Durable progress under the original confirmation. Only resume has a
+/// task link and removes a receipt. Never include the private selection.
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+pub struct Steps {
+    pub receipt: Step,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_link: Option<Step>,
+    pub pointer: Step,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receipt_cleanup: Option<Step>,
+}
+
+impl Steps {
+    /// A verified receipt remains an effect even if a later step is uncertain.
+    pub fn outcome(&self) -> &'static str {
+        match self.receipt {
+            Step::Completed | Step::AlreadyDone => "partial",
+            Step::Unknown => "unknown",
+            Step::Failed | Step::NotStarted => "failed",
+        }
+    }
+
+    fn stopped(self, code: &'static str, error: WriteError) -> TransitionError {
+        TransitionError::Confirmation {
+            code,
+            error,
+            steps: self,
+        }
+    }
+
+    fn write_receipt(
+        &mut self,
+        path: &Path,
+        bytes: &[u8],
+        old: Option<&[u8]>,
+    ) -> std::result::Result<(), TransitionError> {
+        if let Err(err) = replace_verified(path, bytes, old) {
+            let unchanged = match old {
+                Some(raw) => check_original(path, raw).is_ok(),
+                None => matches!(present(path), Ok(false)),
+            };
+            self.receipt = Step::rejected(unchanged);
+            return Err(self.stopped("draft_receipt_failed", runtime(err)));
+        }
+        self.receipt = Step::Completed;
+        Ok(())
+    }
+
+    fn restore_pointer(
+        &mut self,
+        tree: &ActiveRunLock,
+        active: &ActiveRun,
+        was_idle: bool,
+    ) -> std::result::Result<(), TransitionError> {
+        if was_idle {
+            if let Err(err) = tree.activate(active) {
+                self.pointer = Step::rejected(matches!(tree.load(), Ok(None)));
+                return Err(self.stopped("activation_failed", runtime(err)));
+            }
+            self.pointer = Step::Completed;
+        } else if tree.load().is_ok_and(|p| p.as_ref() == Some(active)) {
+            self.pointer = Step::AlreadyDone;
+        } else {
+            self.pointer = Step::Unknown;
+            return Err(self.stopped("activation_failed", invalid("active_run_mismatch")));
+        }
+        Ok(())
+    }
+}
+
+/// A refusal before confirmation, an interrupted start found by the pointer
+/// lock, or a failure with progress that a caller must verify before retrying.
 #[derive(Debug)]
 pub enum TransitionError {
     InterruptedStart(crate::config::InterruptedStart),
     Write(WriteError),
+    Confirmation {
+        code: &'static str,
+        error: WriteError,
+        steps: Steps,
+    },
+}
+
+impl From<WriteError> for TransitionError {
+    fn from(error: WriteError) -> Self {
+        Self::Write(error)
+    }
 }
 
 /// Preview without locks or confirm the same operation under all write locks.
@@ -464,7 +568,7 @@ pub fn transition(
     if let Some(found) = tree.as_ref().and_then(ActiveRunLock::interrupted_start) {
         return Err(TransitionError::InterruptedStart(found));
     }
-    apply(cwd, root, repo, id, action, expected, tree).map_err(TransitionError::Write)
+    apply(cwd, root, repo, id, action, expected, tree)
 }
 
 fn apply(
@@ -475,18 +579,18 @@ fn apply(
     action: Action<'_>,
     expected: Option<&str>,
     tree: Option<ActiveRunLock>,
-) -> Result<Summary> {
+) -> std::result::Result<Summary, TransitionError> {
     let state = match &tree {
         Some(lock) => lock.state(),
         None => active_state(cwd),
     }
     .map_err(runtime)?;
     if state.as_ref().is_some_and(|s| s.pending_handoff.is_some()) {
-        return Err(invalid("handoff_pending"));
+        return Err(invalid("handoff_pending").into());
     }
     let pointer = state.map(|s| s.active);
     if pointer.as_ref().is_some_and(|a| a.run_id != id) {
-        return Err(invalid("active_run_mismatch"));
+        return Err(invalid("active_run_mismatch").into());
     }
     let path = receipt_path(root, id)?;
     let (git, worktree) = owner(cwd)?;
@@ -499,7 +603,7 @@ fn apply(
                 .as_ref()
                 .is_some_and(|a| *a != receipt.evidence.active || receipt.resume_task.is_none())
             {
-                return Err(invalid("draft_release_pending"));
+                return Err(invalid("draft_release_pending").into());
             }
             &receipt.evidence.active
         }
@@ -511,7 +615,7 @@ fn apply(
             .as_ref()
             .is_some_and(|(r, _)| r.evidence.worktree != worktree || r.evidence.active != *active)
     {
-        return Err(invalid("draft_target_mismatch"));
+        return Err(invalid("draft_target_mismatch").into());
     }
 
     // Serialize with explicit --run writes too. Hold the pending lock while
@@ -533,7 +637,7 @@ fn apply(
         .transpose()?;
     let common = common_git_dir(&git).map_err(runtime)?;
     if deferred::exists(&common, id).map_err(runtime)? {
-        return Err(invalid("draft_deferred"));
+        return Err(invalid("draft_deferred").into());
     }
     let _pending = tree
         .as_ref()
@@ -561,46 +665,85 @@ fn apply(
         return Ok(row);
     };
     if expected != Some(&receipt.selection) {
-        return Err(invalid("draft_selection_changed"));
+        return Err(invalid("draft_selection_changed").into());
     }
     txn.verify_unchanged()?;
     let bytes = encode(&receipt)?;
+    let mut steps = Steps::default();
+    if let Action::Resume(task) = action {
+        txn.stage(&[task_linked(id, task)])?;
+        steps.task_link = Some(Step::NotStarted);
+        steps.receipt_cleanup = Some(Step::NotStarted);
+    }
+    // A matching selection covers the entire verified receipt, including
+    // the first task on resume. Preserve the actual bytes for cleanup.
+    let stored = if let Some((previous, raw)) = &saved
+        && previous.selection == receipt.selection
+    {
+        check_original(&path, raw).map_err(runtime)?;
+        steps.receipt = Step::AlreadyDone;
+        raw
+    } else {
+        let old = saved.as_ref().map(|(_, raw)| raw.as_slice());
+        steps.write_receipt(&path, &bytes, old)?;
+        &bytes
+    };
     match action {
         Action::Release(_) => {
-            if let Some((_, original)) = &saved {
-                check_original(&path, original).map_err(runtime)?;
-            } else {
-                let dir = path
-                    .parent()
-                    .ok_or_else(|| invalid("invalid_draft_directory"))?;
-                fs::create_dir_all(dir).map_err(io)?;
-                replace_verified(&path, &bytes, None).map_err(runtime)?;
+            if let Err(err) = tree.clear(active) {
+                steps.pointer =
+                    Step::rejected(tree.load().is_ok_and(|p| p.as_ref() == Some(active)));
+                return Err(steps.stopped("pointer_cleanup_failed", runtime(err)));
             }
-            // A crash here leaves the original owner and a frozen Run.
-            tree.clear(active).map_err(runtime)?;
         }
-        Action::Resume(task) => {
-            let (previous, raw) = saved.as_ref().ok_or_else(|| invalid("draft_not_found"))?;
-            txn.stage(&[task_linked(id, task)])?;
-            if previous.resume_task.is_none() {
-                replace_verified(&path, &bytes, Some(raw)).map_err(runtime)?;
-            }
-            // While the receipt exists no ordinary writer can touch this
-            // Run. Both the deterministic link and pointer are retryable.
-            let _committed = txn.commit()?;
-            if pointer.is_none() {
-                tree.activate(active).map_err(runtime)?;
-            } else if tree.load().map_err(runtime)?.as_ref() != Some(active) {
-                return Err(invalid("active_run_mismatch"));
-            }
-            let stored = if previous.resume_task.is_some() {
-                raw
+        Action::Resume(_) => {
+            // Keep the ingest and Run locks through pointer activation and
+            // receipt cleanup. The first link is deterministic on retry.
+            let committed = txn.commit().map_err(|err| {
+                let unchanged = read_run(active).is_ok_and(|text| {
+                    text.len() == receipt.evidence.length && receipt.original(&text).is_ok()
+                });
+                steps.task_link = Some(Step::rejected(unchanged));
+                steps.stopped("draft_task_link_failed", err)
+            })?;
+            steps.task_link = Some(if committed.report().written == 0 {
+                Step::AlreadyDone
             } else {
-                &bytes
-            };
-            check_original(&path, stored).map_err(runtime)?;
-            fs::remove_file(path).map_err(io)?;
+                Step::Completed
+            });
+            steps.restore_pointer(&tree, active, pointer.is_none())?;
+            if let Err(err) = check_original(&path, stored)
+                .map_err(runtime)
+                .and_then(|()| fs::remove_file(&path).map_err(io))
+            {
+                steps.receipt_cleanup = Some(Step::rejected(check_original(&path, stored).is_ok()));
+                return Err(steps.stopped("draft_receipt_cleanup_failed", err));
+            }
         }
     }
     Ok(row)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changed_receipt_cannot_be_reported_as_an_unchanged_failure() {
+        let path = std::env::temp_dir().join(crate::run_id::generate_run_id().unwrap());
+        fs::write(&path, b"concurrent update").unwrap();
+        for old in [None, Some(b"original".as_slice())] {
+            let mut progress = Steps::default();
+            let Err(TransitionError::Confirmation { code, steps, .. }) =
+                progress.write_receipt(&path, b"new", old)
+            else {
+                panic!("a changed path must stop confirmation")
+            };
+            assert_eq!(code, "draft_receipt_failed");
+            assert_eq!(steps.receipt, Step::Unknown);
+            assert_eq!(steps.outcome(), "unknown");
+            assert_eq!(fs::read(&path).unwrap(), b"concurrent update");
+        }
+        fs::remove_file(path).unwrap();
+    }
 }

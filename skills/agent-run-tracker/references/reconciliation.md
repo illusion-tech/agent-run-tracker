@@ -575,6 +575,12 @@ art --json run status
 Check `resumed: true`, the original pointer and the new link. The original
 start time still applies. Resolve pending evidence before normal closure.
 
+On a confirmation error, check `run_id`, `operation` and `steps`.
+For `partial`, `unknown` or `verify_target`, stop automated writes.
+Check the receipt, first task link, pointer and receipt cleanup as
+applicable. Verify the original worktree, Run, task and private selection
+before retrying. A completed or previously saved step can survive a failure.
+
 After interruption, compare `run drafts` with `run status`. If the old
 pointer remains with `draft_pending`, repeat only the matching confirmation.
 A receipt with `resume_task` requires the matching resume command even if

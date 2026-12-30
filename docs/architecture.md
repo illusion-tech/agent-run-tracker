@@ -2371,6 +2371,12 @@ executor ownership. A filesystem receipt cannot establish that fact.
 | Resume receipt and matching link | Activate the original pointer in an idle worktree or verify the already restored pointer. |
 | Resume receipt, link and pointer | Remove the verified receipt last. Ordinary writes and reporting can resume. |
 
+Confirmation tracks the receipt, first link, pointer and final removal
+separately. On an I/O error, read back the affected target before calling
+that step failed. If the prior state cannot be verified, report an
+unknown step. An earlier durable receipt still makes the operation
+partial. A retry distinguishes verified earlier steps from new writes.
+
 No operation rewrites published events. An end or publication still
 requires a work item. Neither disposition discards pending evidence or
 authorizes log access. An abandoned Run can be recovered if the work later

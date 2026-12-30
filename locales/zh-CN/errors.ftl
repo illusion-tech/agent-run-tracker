@@ -232,3 +232,4 @@ draft-review = 处置方式或证据有变化。请核实归属，重新预览�
 draft-ineligible = 仅未结束、未关联工作项且未延后收尾的 Run 可以在本地释放指针。
 draft-target = 请核对原工作树、Run ID、--repo 和 --data-repo。不要手动清除指针。
 draft-unverified = 无法核实私有凭据、原 Run 或待定证据。请保留原始文件以便恢复。
+draft-write-stopped = Run { $id } 的草稿操作中断（{ $code }）。{ $reason } 请在原工作树用 art run status 和 art run drafts 核对 Run、工作项和选择凭据，再决定是否重试原确认。
