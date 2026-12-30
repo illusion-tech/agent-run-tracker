@@ -1,5 +1,5 @@
 //! Synthetic versioned Codex revert logs. No predecessor file is read.
-use super::super::{T3, cx};
+use super::super::{T3, collect_bounds, cx};
 use super::*;
 
 fn take(w: &Workspace, id: &str, selection: Option<&str>) -> Output {
@@ -60,6 +60,68 @@ fn log(w: &Workspace, run: &str, branch: bool, later: bool) -> Value {
     fs::write(w.tree.join("cx.jsonl"), format!("{meta}\n{response}\n")).unwrap();
     fs::write(w.tree.join("cx.json"), launch.to_string()).unwrap();
     launch
+}
+
+#[test]
+fn workflow_single_header_launch_rejects_an_unmatched_compaction_marker() {
+    for branch in [false, true] {
+        let (w, id) = started("launch-compaction");
+        let mut launch = log(&w, &id, branch, false);
+        let routes = crate::registry::workflow(
+            &w.tree,
+            T3,
+            &["--runtime", CX],
+            "compaction",
+            "codex_desktop_jsonl",
+        );
+        let route = routes
+            .iter()
+            .find(|r| r["via"] == "launch" && r["schema_version"] == launch["schema_version"])
+            .unwrap();
+        let limits = route["limits"].as_array().unwrap();
+        let rejection = if branch {
+            "unmatched_marker_rejected"
+        } else {
+            "single_header_requires_response"
+        };
+        assert!(limits.contains(&json!(rejection)), "{route}");
+        assert!(!limits.contains(&json!("marker_only")), "{route}");
+        for via in ["turn", "timeline"] {
+            let row = routes.iter().find(|r| r["via"] == via).unwrap();
+            let limits = row["limits"].as_array().unwrap();
+            assert!(limits.contains(&json!("marker_only")), "{row}");
+        }
+
+        let file = w.tree.join("cx.jsonl");
+        let mut rows = fs::read_to_string(&file).unwrap();
+        let marker = json!({"ordinal":4,"type":"compacted","payload":{"compaction_response_id":"private-compact"}});
+        rows.push_str(&format!("{marker}\n"));
+        fs::write(&file, &rows).unwrap();
+        launch["to"] = json!(4);
+        fs::write(w.tree.join("cx.json"), launch.to_string()).unwrap();
+        reject(
+            collect_bounds(&w, &id, CX, None, None, ("3", "4")),
+            "evidence_request_count_mismatch",
+        );
+
+        let mut response: Value = serde_json::from_str(rows.lines().nth(1).unwrap()).unwrap();
+        response["ordinal"] = json!(5);
+        response["payload"]["response_id"] = json!("private-compact");
+        fs::write(&file, format!("{rows}{response}\n")).unwrap();
+        // The reader matches across the whole file, but counts only selected responses.
+        let bounded = success(collect_bounds(&w, &id, CX, None, None, ("3", "4")));
+        assert_eq!(bounded["requests"], 1, "{bounded}");
+        launch["to"] = json!(5);
+        launch["requests"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"position":5,"response_id":"private-compact"}));
+        fs::write(w.tree.join("cx.json"), launch.to_string()).unwrap();
+        let ingest = |selection| collect_bounds(&w, &id, CX, selection, None, ("3", "5"));
+        let dry = success(ingest(None));
+        assert_eq!(dry["requests"], 2, "{dry}");
+        success(ingest(dry["selection"].as_str()));
+    }
 }
 
 #[test]

@@ -291,6 +291,49 @@ fn late_meter_predecessor_keeps_the_successors_native_requests() {
 }
 
 #[test]
+fn workflow_replay_separates_the_process_meter_from_direct_cli_imports() {
+    let w = Workspace::new("meter-replay");
+    let id = closed(&w, "one");
+    let mut sample = exec(&id, "private-A", fresh(), &[(300, 100)]);
+    for (version, supported) in [("0.179.0", true), ("0.180.0", false)] {
+        let routes = crate::registry::workflow(
+            &w.tree,
+            "openai/codex/cli",
+            &["--native-version", version],
+            "incremental-replay",
+            CLI,
+        );
+        let direct = routes.iter().find(|r| r["via"] == "direct").unwrap();
+        assert_eq!(direct["status"], "check_input");
+        assert!(direct["native_version_match"].is_null());
+        let meter = routes
+            .iter()
+            .find(|r| r["via"] == "process_meter")
+            .expect("meter replay");
+        assert_eq!(meter["schema_version"], sample.proof["schema_version"]);
+        assert_eq!(meter["native_version_match"], supported);
+        sample.proof["runtime_version"] = json!(version);
+        if supported {
+            assert_eq!(meter["status"], "requires_evidence");
+            let required = meter["requires"].as_array().unwrap();
+            for code in [
+                "verified_process",
+                "same_launch",
+                "same_primary_source",
+                "fresh_selection",
+            ] {
+                assert!(required.contains(&json!(code)), "{meter}");
+            }
+            // Sample::append also replays the selection and checks for zero new events.
+            sample.append(&w);
+        } else {
+            assert_eq!(meter["status"], "unsupported");
+            reject(sample.call(&w, None), "unsupported_meter_version");
+        }
+    }
+}
+
+#[test]
 fn a04_one_primary_source_in_both_orders() {
     for primary in [CLI, NATIVE] {
         let w = Workspace::new("codex-meter-pair");

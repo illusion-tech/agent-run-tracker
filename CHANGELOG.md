@@ -30,7 +30,11 @@ are described on their GitHub Release pages.
   [`ingest capabilities --workflow`](docs/cli-design.md#check-a-workflow-offline)
   to check child histories, delegations, engine switches, compaction,
   incremental replay and deferred closure. Add `--native-version` to
-  check the engine version against each route.
+  check the engine version against each route. Codex CLI replay distinguishes
+  direct imports from verified process metering. T3 Codex queries explain
+  when a missing compaction response blocks a launch. Direct Claude
+  transcript queries explain how to exclude copied history. Copilot OTel
+  queries explain how compactions count as ordinary chat requests.
 - **Protect a Run from a previous executor's retries** (#200). Supply the
   original `--expect-run <RUN_ID>` to `run end`, `run defer`, `run link-task`,
   `run link-commit` and direct imports that can use the current Run.

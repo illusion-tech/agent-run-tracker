@@ -66,6 +66,10 @@ retry if another executor could have taken over.
 `sources[].workflows` to `ingest capabilities`. Allow those fields in
 closed JSON readers. This change needs no record migration or cache rebuild.
 The existing `supported` flag still means a reader is present.
+Match each workflow by source, `via` and evidence version. Codex CLI
+replay has separate direct and process meter rows. Only the latter
+checks the process version.
+
 T3 JSON preview and timeline guidance now use the same fixed Chinese
 text under both display languages. Use structured fields for decisions.
 Terminal output continues to follow `--lang`.

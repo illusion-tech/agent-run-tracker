@@ -505,6 +505,17 @@ fn copilot_explicit_otel_ingest_requires_run_and_is_idempotent() {
 #[test]
 fn copilot_otel_session_filter_selects_one_session_of_a_shared_file() {
     let root = temp_dir("copilot-session-filter");
+    for harness in ["github/copilot/cli", "github/copilot/desktop"] {
+        let rows = super::registry::workflow(&root, harness, &[], "compaction", "copilot_otel");
+        let row = &rows[0];
+        assert_eq!(row["via"], "direct");
+        assert_eq!(row["status"], "check_input");
+        assert_eq!(row["requires"], json!(["chat_span"]));
+        let limits = row["limits"].as_array().unwrap();
+        for limit in ["one_session", "unclassified_requests", "diagnostic_preview"] {
+            assert!(limits.contains(&json!(limit)), "{row}");
+        }
+    }
     let data_repo = root.join("data");
     fs::create_dir_all(&data_repo).unwrap();
     declare_datasets(&data_repo);
@@ -526,6 +537,19 @@ fn copilot_otel_session_filter_selects_one_session_of_a_shared_file() {
         .replace("interaction-tool-fixture", "interaction-other-fixture");
     let shared = root.join("shared-otel.jsonl");
     fs::write(&shared, format!("{source}{other}")).unwrap();
+    // Compactions are ordinary chat spans. Inspect diagnoses the full file.
+    let preview = json_at(
+        &root,
+        &[
+            "ingest",
+            "inspect",
+            "copilot-otel",
+            "--file",
+            shared.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(preview["phase0_copilot_otel"]["chat_spans"], 4);
+    assert_eq!(preview["requests"], 0);
 
     let base = [
         "--data-repo",
@@ -562,7 +586,12 @@ fn copilot_otel_session_filter_selects_one_session_of_a_shared_file() {
             .join("run_01kbg8m2q4r6t8v9x0z2b4e011.jsonl"),
     )
     .unwrap();
-    assert!(public.contains("\"event_type\":\"request_completed\""));
+    assert_eq!(
+        public
+            .matches("\"event_type\":\"request_completed\"")
+            .count(),
+        2
+    );
     assert!(!public.contains("session-other-fixture"));
     assert!(!public.contains("call-other-one-fixture"));
     let _ = fs::remove_dir_all(root);

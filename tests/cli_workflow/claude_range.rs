@@ -101,6 +101,48 @@ fn requests(file: &Path) -> usize {
 }
 
 #[test]
+fn workflow_inherited_transcript_needs_an_explicit_range_for_the_new_session() {
+    let cli = Cli::new();
+    for harness in ["anthropic/claude-code/desktop", "anthropic/claude-code/cli"] {
+        let rows = workflow(
+            &cli.root,
+            harness,
+            &[],
+            "inherited-history",
+            "claude_code_transcript",
+        );
+        let row = &rows[0];
+        assert_eq!(row["via"], "direct");
+        assert_eq!(row["status"], "check_input");
+        assert_eq!(row["requires"], json!(["own_range"]));
+        assert_eq!(row["limits"], json!(["exclude_copies"]));
+    }
+
+    let (_, run_file) = cli.start();
+    let parent = |line: String| {
+        let mut row: Value = serde_json::from_str(&line).unwrap();
+        row["sessionId"] = json!("parent");
+        row.to_string()
+    };
+    let file = cli.write(&[
+        parent(api("A-req", "2026-12-08T09:59:58Z")),
+        parent(reply("A", "A-req", "2026-12-08T09:59:59Z")),
+        api("B-req", "2026-12-08T10:00:00Z"),
+        reply("B", "B-req", "2026-12-08T10:00:01Z"),
+    ]);
+    let source = ["claude-code", "--file", &file, "--finalize"];
+    let inspect = ["ingest", "inspect"];
+    assert_eq!(cli.json(&[&inspect[..], &source].concat())["requests"], 2);
+    let since = T.to_string();
+    let range = ["--since-ms", &since];
+    let preview = cli.json(&[&inspect[..], &source, &range].concat());
+    assert_eq!(preview["requests"], 1);
+    assert_eq!(preview["range"]["first_request_at_ms"], T);
+    cli.json(&[&["ingest"][..], &source, &range].concat());
+    assert_eq!(requests(&run_file), 1);
+}
+
+#[test]
 fn versions_and_starts_follow_only_the_selected_requests() {
     let cli = Cli::new();
     let file = cli.write(&[
