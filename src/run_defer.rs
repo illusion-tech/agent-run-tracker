@@ -37,7 +37,7 @@ pub(super) struct Plan {
 /// transcript, which selects a range by where each unit starts, so that a
 /// request started before the cutoff stays in the Run when its result comes
 /// later. The OTel log selects by completion and is not supported yet.
-const READER: &str = "claude-code";
+pub(super) const READER: &str = crate::CliAdapterKind::ClaudeCode.name();
 
 fn unsupported(id: &str, source: &str) -> CliError {
     CliError::Validation(format!(

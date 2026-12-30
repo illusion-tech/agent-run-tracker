@@ -49,6 +49,55 @@ check [verified process metering](sources/codex_cli_jsonl.md#verified-process-me
 before importing stdout or a matching rollout. Keep the other file local
 until the primary has been registered.
 
+## Check a workflow offline
+
+Run the ordinary JSON capability query first. With
+`workflow_schema_version: 1`, narrow it to the operation and, if known,
+the actual native engine version. For T3 always specify the runtime
+when comparing versions.
+
+```sh
+art --json ingest capabilities --harness t3tools/t3code/desktop --runtime openai/codex --workflow inherited-history
+art --json ingest capabilities --harness t3tools/t3code/desktop --runtime openai/codex --workflow incremental-replay --native-version 0.180.0
+art --json ingest capabilities --harness anthropic/claude-code/desktop --workflow defer
+```
+
+Match `sources[].source`, then a single row of its `workflows` by
+`workflow`, `via` and the applicable `schema_version`. Read that row's
+`requires` and `limits`. Omit `--json` for an explanation in the display
+language. A null `native_version_match` means no comparison was made.
+Never treat `first_observed` as a guarantee that a file exists.
+
+- For `requires_evidence`, independently verify the specified evidence.
+  For `check_input`, check the records in the actual source. Both need
+  authorization and a matching preview before a write.
+- For `preview_only`, use only the authorized native
+  `ingest inspect <preview_adapter>` preview. It cannot establish a hosted
+  binding. For `unsupported` or `native_version_match: false`, stop on
+  that route.
+- Treat `undeclared`, missing rows and unknown schema versions or statuses
+  as unknown. On an older binary, rely only on an explicit declaration
+  for the same operation. ART 0.12.1 reports T3 Codex reader support
+  without declaring inherited history. Retain the gap.
+
+Check `native-child` for an engine's own child. For a Codex child with
+copied history, also require `inherited-history` and the [v1 guarded
+launch fields](#other-hosted-launches). Check `host-delegation` for the
+child engine on a distinct T3 thread. A [delegated Claude Code thread](#collect-a-delegated-claude-code-thread)
+requires timeline v5, a delegation receipt and a separate Run with
+`--parent`. A native Claude subagent file alone allows only a preview
+in T3. Check `engine-switch` for each segment on the same thread.
+Preserve the exact `threadId` and `runId`, including the host's encoding.
+Never select a `thread:delegated-task:` thread as an independent root.
+
+Query `compaction` separately from the main file. For Claude in T3,
+check for `timeline.compaction_file_index = "enclosed_answered_calls"`
+before adding a separately authorized log to the timeline. Check
+`incremental-replay` before collecting another batch.
+Before another executor takes over, check [`defer`](#defer-the-end)
+independently. The Run must contain only bound direct Claude transcript
+imports.
+
 ## Hosted T3 requests
 
 Verify the installed release and the data repository pin. Check the

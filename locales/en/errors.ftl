@@ -149,6 +149,7 @@ host-lock-unverified = ART could not verify the Run lock owner. Check for active
 host-write-failed = Cannot write the local Run. Check the data repository and repeat the preview before retrying.
 invalid-runtime-version = Supply three numeric version components or omit --runtime-version.
 source-mismatch = The harness, runtime and detected source must match an entry in ingest capabilities.
+workflow-version-error = Use X.Y.Z for --native-version and also specify --runtime for T3.
 candidates = Candidates: { $values }
 work-item-elsewhere = Work item { $task } is outside dataset { $dataset } for { $repo }.
 missing-data-config = Declare the work item repository for { $dataset } in data/v1/datasets.json.

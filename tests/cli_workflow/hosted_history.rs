@@ -63,6 +63,65 @@ fn log(w: &Workspace, run: &str, branch: bool, later: bool) -> Value {
 }
 
 #[test]
+fn workflow_revert_launch_distinguishes_native_and_host_delegation() {
+    for native in [true, false] {
+        let (w, id) = started("reverted-delegation");
+        let mut launch = log(&w, &id, true, false);
+        let thread = "private-branch-child";
+        launch["agent_ref"] = json!("child-1");
+        let workflow = if native {
+            launch["thread_id"] = json!(thread);
+            launch["native_delegation"] = json!({
+                "parent_thread_id": SESSION, "child_thread_id": thread, "delegation_id": "private-native"
+            });
+            let file = w.tree.join("cx.jsonl");
+            let mut rows = fs::read_to_string(&file)
+                .unwrap()
+                .lines()
+                .map(|l| serde_json::from_str::<Value>(l).unwrap())
+                .collect::<Vec<_>>();
+            rows[0]["payload"]["id"] = json!(thread);
+            rows[0]["payload"]["parent_thread_id"] = json!(SESSION);
+            rows[1]["payload"]["thread_id"] = json!(thread);
+            fs::write(file, format!("{}\n{}\n", rows[0], rows[1])).unwrap();
+            "native-child"
+        } else {
+            launch["host_thread_id"] = json!(thread);
+            launch["delegation"] = json!({
+                "parent_host_thread_id": ROOT, "child_host_thread_id": thread, "delegation_id": "private-host"
+            });
+            "host-delegation"
+        };
+        fs::write(w.tree.join("cx.json"), launch.to_string()).unwrap();
+        let routes = crate::registry::workflow(
+            &w.tree,
+            T3,
+            &["--runtime", CX, "--native-version", "0.179.0"],
+            workflow,
+            "codex_desktop_jsonl",
+        );
+        let route = routes
+            .iter()
+            .find(|r| r["schema_version"] == launch["schema_version"])
+            .unwrap();
+        assert_eq!(route["native_version_match"], true);
+        assert_eq!(route["status"], "requires_evidence");
+        let ingest = |selection| {
+            super::super::collect_bounds(&w, &id, CX, selection, Some("child-1"), ("3", "3"))
+        };
+        let dry = success(ingest(None));
+        assert_eq!(
+            dry["binding"]["delegation_kind"],
+            if native { "native" } else { "host" }
+        );
+        let token = dry["selection"].as_str();
+        success(ingest(token));
+        assert_eq!(success(ingest(token))["events_written"], 0);
+        success(command(&w, &["validate"]));
+    }
+}
+
+#[test]
 fn a13_revert_reuses_ordinal_and_keeps_distinct_responses_in_either_order() {
     for later in [false, true] {
         let (w, run) = started("hosted-revert");

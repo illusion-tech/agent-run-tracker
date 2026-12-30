@@ -6,7 +6,7 @@ use diagnostic::{check_record, check_run};
 pub(super) mod meter;
 mod supplement;
 pub(super) mod timeline;
-mod turn;
+pub(super) mod turn;
 mod uri;
 use agent_run_tracker::adapters::antigravity::results as planner;
 
@@ -35,6 +35,10 @@ use crate::{
 /// T3 reserves this prefix for delegated tasks across all providers.
 /// An automatic selection needs independent evidence of the parent.
 const DELEGATED_THREAD_PREFIX: &str = "thread:delegated-task:";
+
+pub(super) const LAUNCH: u32 = 1;
+pub(super) const PLANNER_LAUNCH: u32 = 2;
+pub(super) const REVERT_LAUNCH: u32 = 3;
 
 #[derive(clap::Args, Default)]
 pub(super) struct Import {
@@ -420,7 +424,7 @@ impl Guard {
             serde_json::from_str(&proof).map_err(|_| Reason::Format.error(cli))?;
         let mut activity = None;
         let mut snapshot = None;
-        let launch: Launch = if version.schema_version == 4 {
+        let launch: Launch = if version.schema_version == turn::SCHEMA_VERSION {
             if !matches!(log.adapter, CliAdapterKind::Codex) || log.source_anchor.is_some() {
                 return Err(Reason::Context.error(cli));
             }
@@ -448,10 +452,11 @@ impl Guard {
             CliAdapterKind::Antigravity => s.from_step.zip(s.to_step),
             _ => None,
         };
-        let outcomes =
-            launch.schema_version == 2 && matches!(log.adapter, CliAdapterKind::Antigravity);
-        let branch = launch.schema_version == 3 && matches!(log.adapter, CliAdapterKind::Codex);
-        if !(launch.schema_version == 1 || outcomes || branch || activity.is_some())
+        let outcomes = launch.schema_version == PLANNER_LAUNCH
+            && matches!(log.adapter, CliAdapterKind::Antigravity);
+        let branch =
+            launch.schema_version == REVERT_LAUNCH && matches!(log.adapter, CliAdapterKind::Codex);
+        if !(launch.schema_version == LAUNCH || outcomes || branch || activity.is_some())
             || (!outcomes && launch.ordered_tool_results)
             || (!outcomes && launch.requests.iter().any(|w| w.usage_revision.is_some()))
         {
@@ -582,7 +587,7 @@ impl Guard {
                 return Err(stale(cli));
             }
             self.snapshot = raw;
-        } else if l.schema_version == 2 {
+        } else if l.schema_version == PLANNER_LAUNCH {
             let selection = planner::guarded(&raw, l.from, l.to, l.ordered_tool_results, finalize)
                 .ok_or_else(|| Reason::Planner.error(cli))?;
             self.snapshot = selection.measurements;
@@ -600,7 +605,7 @@ impl Guard {
     fn native(&self, diagnostics: Option<&codex::Diagnostics>) -> Result<NativeSelection, Reason> {
         let launch = &self.launch;
         let inherited = diagnostics.is_some_and(|d| d.child_history.is_some());
-        if inherited && (launch.schema_version != 1 || launch.native_delegation.is_none()) {
+        if inherited && (launch.schema_version != LAUNCH || launch.native_delegation.is_none()) {
             return Err(Reason::Delegation);
         }
         // Only the native reader can certify an unfinished last line. The
@@ -851,7 +856,7 @@ impl Guard {
                 if anchor != PublicAnchor::derive(ANTIGRAVITY, &l.session_id) {
                     return Err(Reason::Session);
                 }
-                if (l.schema_version == 1 && *status == RunStatus::Incomplete)
+                if (l.schema_version == LAUNCH && *status == RunStatus::Incomplete)
                     || witness.response_id.is_some()
                     || started_at_ms.is_none()
                     || *started_at_ms != witness.created_at_ms
@@ -1093,7 +1098,7 @@ impl Guard {
                         requested: s.requested.clone(),
                     })
                 });
-            let outcomes = if l.schema_version == 2 {
+            let outcomes = if l.schema_version == PLANNER_LAUNCH {
                 self.planners
                     .get(&witness.position)
                     .ok_or_else(|| Reason::Position.error(cli))?
@@ -1427,14 +1432,15 @@ impl Import {
                     // A file may grow while waiting for the catalog. Reread the
                     // projection on change, including late joins beyond the end.
                     let current = read(log.file, cli)?;
-                    let mut output = if matches!(guard.launch.schema_version, 1 | 4)
-                        && current == guard.snapshot
-                    {
-                        initial
-                    } else {
-                        guard.refresh(current, log.selection.finalize, None, cli)?;
-                        project(&guard)?
-                    };
+                    let mut output =
+                        if matches!(guard.launch.schema_version, LAUNCH | turn::SCHEMA_VERSION)
+                            && current == guard.snapshot
+                        {
+                            initial
+                        } else {
+                            guard.refresh(current, log.selection.finalize, None, cli)?;
+                            project(&guard)?
+                        };
                     let batch = guard.bind(
                         &target,
                         txn.contents(),

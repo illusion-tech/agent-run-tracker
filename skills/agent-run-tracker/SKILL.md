@@ -191,6 +191,12 @@ These queries read no logs. Check `supported` and the matching entry in
 Respect `inspect_only`. Report a gap if the installed CLI or pinned reader
 lacks a capability. Never record a hosted session as a direct launch.
 
+For multi-agent work, [check each workflow](references/ingestion.md#check-a-workflow-offline)
+on that source. Look for `workflow_schema_version: 1` before using
+`--workflow` or `--native-version`. Treat a missing declaration as
+`undeclared`. Never infer workflow support from `supported: true`.
+The query leaves `input_checked: false` and grants no access.
+
 | Work to collect | Procedure |
 | --- | --- |
 | A T3 task, including Claude Code or a change of engine | Check `timeline.pages.schema_version = 1` and [plan from pages](references/ingestion.md#collect-a-t3-task-across-engines) with `ingest t3 --pages --plan`. [Collect in batches](references/ingestion.md#long-t3-threads) while launch records remain available. |

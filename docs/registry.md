@@ -49,6 +49,9 @@ search fragments. It never chooses a candidate. See the
 - **Readers.** `harness.adapters` lists candidate readers. A registered
   surface may have none. Query [engine capabilities](adapters.md#hosting-a-native-engine)
   for the source file, selectors and proof needed for a particular import.
+  Check the [workflow rows](cli-design.md#check-a-workflow-offline) of
+  that source separately. A registry entry cannot establish support for
+  a delegation or a particular native version.
 
 ## 2. Harness Registry
 

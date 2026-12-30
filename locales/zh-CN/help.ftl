@@ -31,6 +31,8 @@ arg-ingest-antigravity-source-anchor = 上游会话 ID。缺省取标准转录�
 arg-ingest-antigravity-to-step = 可选：按 PLANNER_RESPONSE 步号筛选，仅导入 step_index <= to_step 的请求及其关联工具组（关联工具步号可越过上界）。
 arg-ingest-antigravity-until-ms = 可选：按 PLANNER_RESPONSE.created_at_ms 筛选，仅导入 <= until_ms 的请求及其关联工具组（关联工具时间可越过上界）。
 arg-ingest-capabilities-harness = 已登记的完整执行框架 ID，例如 minimax/minimax-code/desktop。
+arg-ingest-capabilities-workflow = 按工作流查询证据版本和限制。仅声明能力，不核实输入或授权。
+arg-ingest-capabilities-native-version = 按原生引擎版本 X.Y.Z 检查各路径。T3 须同时指定 --runtime。
 arg-ingest-claude-code-events-since-ms = 可选：按轮次起点筛选 >= since_ms 的整轮（Unix 毫秒，含边界）。取值见 art ingest inspect claude-code-events --turns。
 arg-ingest-claude-code-events-source-anchor = 要导入的会话 UUID（事件中的 session_id）。文件含多个会话时必填。只发布其摘要。
 arg-ingest-claude-code-events-until-ms = 可选：按轮次起点筛选 <= until_ms 的整轮（Unix 毫秒，含边界）。

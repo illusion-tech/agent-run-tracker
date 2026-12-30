@@ -1,5 +1,6 @@
 //! #188. Use only synthetic launch references and native files.
 use super::{MONTH, Workspace, success, work_item};
+use crate::registry::workflow;
 use serde_json::{Value, json};
 use std::{fs, process::Output};
 
@@ -308,6 +309,21 @@ fn evidence_messages_localize_the_hint_and_preserve_the_code() {
 #[test]
 fn a03_two_native_children_keep_one_root_session_and_disjoint_work() {
     let (w, id) = started("hosted-native");
+    let routes = workflow(
+        &w.tree,
+        T3,
+        &["--runtime", CX, "--native-version", "0.179.0"],
+        "native-child",
+        "codex_desktop_jsonl",
+    );
+    assert_eq!(routes[0]["schema_version"], 1);
+    assert_eq!(routes[0]["status"], "requires_evidence");
+    assert!(
+        routes[0]["requires"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("native_delegation"))
+    );
     let root = preview(&w, &id, CX);
     let file = w.runs().join(format!("{id}.jsonl"));
     let put = |body: &str, proof: &Value| {
@@ -423,6 +439,24 @@ fn concurrent_replays_keep_one_atomic_batch_and_block_an_alternate_owner() {
 fn a18_hosted_parent_and_child_keep_their_engines_in_either_order() {
     for order in [[CX, AG], [AG, CX]] {
         let (w, run) = started("hosted-mixed");
+        let routes = workflow(
+            &w.tree,
+            T3,
+            &["--runtime", AG],
+            "host-delegation",
+            "antigravity_transcript",
+        );
+        let route = routes
+            .iter()
+            .find(|r| r["schema_version"] == ag(&run)["schema_version"])
+            .unwrap();
+        assert_eq!(route["status"], "requires_evidence");
+        assert!(
+            route["requires"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("delegation"))
+        );
         let file = w.runs().join(format!("{run}.jsonl"));
         let original = fs::read(&file).unwrap();
         let first = preview(&w, &run, order[0]);

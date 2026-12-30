@@ -19,6 +19,8 @@ use std::{
     path::Path,
 };
 
+pub(crate) const SCHEMA_VERSION: u32 = 1;
+
 pub(crate) fn invalid(cli: &GlobalOpts) -> CliError {
     Reason::Meter.error(cli)
 }
@@ -293,7 +295,7 @@ impl Input<'_> {
 
     fn check(&self, contents: &str, proof: &str, raw: &str) -> Result<Batch, Reason> {
         let w: Witness = serde_json::from_str(proof).map_err(|_| Reason::Format)?;
-        if w.schema_version != 1 {
+        if w.schema_version != SCHEMA_VERSION {
             return Err(Reason::Version);
         }
         if w.run_id != self.target.id {

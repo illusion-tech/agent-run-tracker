@@ -306,9 +306,12 @@ pub(super) fn session(raw: &str) -> Result<String, Reason> {
     Ok(h.id)
 }
 
+pub(crate) const SCHEMA_VERSION: u32 = 4;
+pub(crate) const NUMBERED_VERSIONS: &str = ">=0.180.0,<1.0.0";
+
 // Newer 0.x builds can supply the same numbered root records. This
 // grants no model, process, fork or Code Mode evidence by itself.
-fn numbered_version(v: &str) -> bool {
+pub(crate) fn numbered_version(v: &str) -> bool {
     let mut fields = v.split('.');
     let valid = |s: &str| s.parse::<u32>().ok().filter(|n| n.to_string() == s);
     fields.next() == Some("0")
@@ -325,7 +328,7 @@ impl Activity {
     pub(super) fn anchor(&self) -> Result<(&str, &str), Reason> {
         let host = &self.thread.thread_id;
         let run = &self.run;
-        if self.schema_version != 4
+        if self.schema_version != SCHEMA_VERSION
             || !usable(host)
             || !usable(&run.provider_instance_id)
             || run.ordinal == 0
@@ -580,7 +583,7 @@ impl Activity {
                 ),
                 compactions,
             }),
-            schema_version: 4,
+            schema_version: SCHEMA_VERSION,
             run_id: self.run_id.clone(),
             harness_id: T3_DESKTOP.into(),
             runtime_id: CODEX.into(),

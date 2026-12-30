@@ -29,6 +29,11 @@ paths. Later guarded snapshots can supply missing usage fields on
 the same verified message. Zero is evidence. Conflicting amounts remain
 disputed. The session's compaction log can join the same import as a second
 authorized file, [bound to the launch by its boundary](../cli-design.md#collect-a-t3-task-across-engines).
+Check the [workflow rows](../cli-design.md#check-a-workflow-offline) for
+`host-delegation`, `native-child`, `compaction` and `defer` separately.
+A [delegated T3 thread](../cli-design.md#delegated-claude-code-threads)
+uses its own Run with a registered parent. A Claude native subagent
+transcript alone qualifies only for a file preview in T3.
 The remaining instructions describe direct imports.
 
 Every direct import also writes [coverage proofs](#coverage-proof), which carry

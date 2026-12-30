@@ -149,6 +149,42 @@ fn a_single_turn_matches_the_encoded_launch_of_its_thread() {
 }
 
 #[test]
+fn workflow_turn_versions_match_the_numbered_reader() {
+    let (w, id) = started("turn-capabilities");
+    let p = proof(&id, true);
+    let file = w.runs().join(format!("{id}.jsonl"));
+    let before = fs::read(&file).unwrap();
+    let mut log = rows();
+    for (version, allowed) in [
+        ("0.179.0", false),
+        ("1.0.0", false),
+        ("0.180.0", true),
+        ("0.181.0", true),
+    ] {
+        let routes = crate::registry::workflow(
+            &w.tree,
+            T3,
+            &["--runtime", CX, "--native-version", version],
+            "incremental-replay",
+            "codex_desktop_jsonl",
+        );
+        let turn = routes.iter().find(|r| r["via"] == "turn").unwrap();
+        assert_eq!(turn["schema_version"], p["schema_version"]);
+        log[0]["payload"]["cli_version"] = json!(version);
+        source(&w, &log);
+        let out = read(&w, &id, &p, None, &[]);
+        if allowed {
+            assert_eq!(turn["status"], "requires_evidence");
+            assert_eq!(success(out)["requests"], 2);
+        } else {
+            assert_eq!(turn["status"], "unsupported");
+            reject(out, "unsupported_evidence_version");
+        }
+        assert_eq!(fs::read(&file).unwrap(), before);
+    }
+}
+
+#[test]
 fn t3_native_item_selects_only_its_turn_and_replays_after_close() {
     let (w, id) = started("turn-join");
     let p = proof(&id, true);
