@@ -2352,6 +2352,9 @@ for delegation and ancestry checks, including incremental replay after
 reopening the cache. Rebuilding replaces these witnesses atomically with
 the rest of the projection. They create no Run, member, usage or link rows
 and cannot satisfy a work result, registration or publication dependency.
+Incremental admission checks all event owners against this same snapshot
+before admitting any claims or projecting any events, independently of
+whether the batch affects the delegation graph.
 
 The [local draft commands](cli-design.md#local-drafts) preview without
 writing. Confirmation rechecks the exact scope under the worktree lock,

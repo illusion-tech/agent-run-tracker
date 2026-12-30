@@ -19,6 +19,11 @@ or change the data root while a receipt is outstanding. Resolve any
 Rebuilding the cache preserves local T3 parent checks for linked children
 while excluding draft usage and links. Publication still requires a
 publishable parent or an existing endpoint at the pinned base.
+Rust callers must refresh a projection with `TelemetryDb::load_repo_dir`
+or `rebuild_repo_dir` after a local disposition or resume. Reopening the
+SQLite file retains its last snapshot. `ingest_events` rejects an entire
+batch containing a draft owner in that snapshot with `run_is_draft`,
+including a replay of the original start.
 
 The next release can [plan from T3 pages](cli-design.md#plan-from-host-pages).
 Check `sources[].timeline.pages.schema_version = 1`. ART 0.12.1

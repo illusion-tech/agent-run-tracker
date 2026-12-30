@@ -492,6 +492,17 @@ fn check_draft_cache(w: &Workspace, parent: &str, oid: &str, id: &str, child: &s
     let rows = db.list_runs(None, None).unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].run_id, id);
+    // Its start and measurements remain unavailable even though the
+    // parent is a valid endpoint for this visible child.
+    let draft = snapshot(w, &[parent.to_owned()]).remove(0);
+    let events: Vec<_> = draft
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    let before = db.global_summary().unwrap();
+    assert_eq!(db.ingest_events(&events).unwrap_err(), "run_is_draft");
+    assert_eq!(db.global_summary().unwrap(), before);
+    assert!(db.member_endpoint(parent).unwrap().is_none());
     // The draft's original thread still constrains the child. A failed
     // rebuild must also roll back the private context for incremental replay.
     use agent_run_tracker::{

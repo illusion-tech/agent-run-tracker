@@ -226,6 +226,54 @@ fn shelving_keeps_commit_facts_and_requires_the_reviewed_task_and_worktree() {
 }
 
 #[test]
+fn incremental_replay_cannot_readmit_a_draft_owner() {
+    use agent_run_tracker::{schema::EventEnvelope, store::TelemetryDb};
+    for action in ["shelve", "abandon"] {
+        let w = Workspace::new("draft-incremental");
+        let (id, file) = start(&w, "openai/codex/desktop");
+        let read = |path: &std::path::Path| {
+            fs::read_to_string(path)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<EventEnvelope>(line).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let draft = read(&file);
+        assert_eq!(draft.len(), 1);
+        apply(&w, &[action, "--expect-run", &id]);
+        let dir = w.data.join("data/v1/repos/demo");
+        let cache = w.tree.join("cold.sqlite");
+        TelemetryDb::open(&cache)
+            .unwrap()
+            .rebuild_repo_dir(&dir)
+            .unwrap();
+        let mut db = TelemetryDb::open(&cache).unwrap();
+        let before = db.global_summary().unwrap();
+        assert_eq!(before.total_runs, 0);
+        let other = success(w.start(&w.tree, "two"));
+        run(&w, END);
+        let visible = read(std::path::Path::new(other["jsonl_path"].as_str().unwrap()));
+        for batch in [
+            &draft[..],
+            &[visible.as_slice(), &draft].concat(),
+            &[&draft[..], &visible].concat(),
+        ] {
+            let result = db.ingest_events(batch);
+            assert_eq!(db.global_summary().unwrap(), before, "{action}: {result:?}");
+            assert_eq!(result.unwrap_err(), "run_is_draft");
+            assert!(db.list_runs(None, None).unwrap().is_empty());
+            assert!(db.member_endpoint(&id).unwrap().is_none());
+        }
+        assert_eq!(db.ingest_events(&visible).unwrap(), visible.len());
+        apply(&w, &["resume", "--run", &id, "--task", &work_item("one")]);
+        db.load_repo_dir(&dir).unwrap();
+        assert_eq!(db.ingest_events(&draft).unwrap(), 0);
+        assert_eq!(db.global_summary().unwrap().total_runs, 2);
+        assert!(db.member_endpoint(&id).unwrap().is_some());
+    }
+}
+
+#[test]
 fn an_import_is_private_but_still_owned_even_after_catalog_rebuild() {
     let w = Workspace::new("draft-claims");
     let (a, file) = start(&w, "openai/codex/cli");
