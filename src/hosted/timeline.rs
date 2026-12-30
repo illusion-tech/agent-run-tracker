@@ -1218,6 +1218,12 @@ impl Input {
         };
         let mut result = json!({"ok":true,"run_id":targets[0].id,"turns":turns,
             "dry_run":self.expect_selection.is_none(),"selection":selection});
+        if let Some(recovery) = checkpoint
+            .as_ref()
+            .and_then(checkpoint::Batch::recovery_summary)
+        {
+            result["checkpoint_recovery"] = recovery;
+        }
         if self.pages {
             pages::describe(&segments, &mut result);
         }
@@ -1315,6 +1321,9 @@ impl Input {
                 pages::print_summary(&result, cli);
             }
             cli.lang.field("host-observation", 18, &result["turns"]);
+            if let Some(recovery) = result.get("checkpoint_recovery") {
+                cli.lang.field("checkpoint-recovery", 18, recovery);
+            }
             cli.lang.field("selection", 18, &result["selection"]);
             if let Some(written) = result["events_written"].as_u64() {
                 cli.lang.field("host-written", 18, written);

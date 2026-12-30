@@ -2355,8 +2355,24 @@ After T3 headers expire, a replay may omit leading segments whose
 commits ART verifies. The remaining suffix must keep the same order,
 owners, ranges and input bindings. A missing launch retains the last
 verified state for that owner, including any pending tool result.
-Previously unseen launches remain gaps. Separately bound child imports use their own
-evidence and cannot advance the root thread's launch intervals. The
+Previously unseen launches remain gaps.
+
+If the entire interrupted batch has been written, ART verifies its
+prefixes before checking the next T3 window against the recovered
+owners. If any writes are unproven, a new window strictly after the
+batch can defer them. The preview binds the intent, the verified
+prefix and the deferred ranges to the selection. The writer repeats
+that decision under the ingest lock and atomically saves it with
+the new intent. Recovery by itself never changes progress on disk.
+
+Deferred ranges keep their original owner, source keys and fingerprints
+separate from confirmed coverage. They remain in the owner index and
+block a complete end, including when an earlier import covered the
+same positions. A later backfill can split the outstanding range.
+Overlapping windows leave unseen launches deferred. The original
+bindings still apply to each remaining piece. Separately bound child
+imports use their own evidence and cannot advance the root thread's
+launch intervals. The
 journal checksum detects accidental damage. It provides no authorization.
 
 #### Local draft receipts

@@ -1719,7 +1719,8 @@ in `checkpoints` has these fields.
 | --- | --- |
 | `scope` | Adapter, opaque source identity, work items and fixed bounds |
 | `confirmed` | Committed intervals with Run ID, storage month, primary `sources` and outstanding gaps. Optional `auxiliary_sources` maps launch ordinals to verified diagnostic file keys. `reassigned` lists former placeholders resolved by another Run |
-| `unconfirmed` | Holes and tail of the authorized interval, excluding committed ranges even when they still have gaps |
+| `unconfirmed` | Holes and tail of the authorized interval, including deferred writes. Check `confirmed` separately for outstanding evidence gaps |
+| `deferred` | Unwritten T3 segments set aside by a later window. Each retains its original Run, month, range and input bindings. These segments confer no coverage |
 | `in_flight` | Interrupted or ongoing batch. `committed` counts confirmed writes. An optional `prepared` fingerprint lets ART check whether the next segment reached its Run |
 | `sources` | Local file identities and verified byte lengths and digests |
 | `next` | Replay a batch, collect a missing range, resolve pending evidence or verify the sources |
@@ -1782,6 +1783,30 @@ An expired header preserves any previous verified result or pending
 tool on its owner. The preview describes the current inputs. Use
 `run checkpoints` after confirmation to inspect cumulative gaps.
 
+If all the headers needed to replay an interrupted batch have expired,
+check `sources[].checkpoint.resume_after_interruption`. With this capability,
+keep the original thread, tasks and checkpoint bounds. Preview the next
+legal T3 window **after the entire interrupted batch**. For example,
+with `--checkpoint 1 60` and only 11–60 visible, preview 11–60 after
+an interruption on 1–10. The same rules apply to `--pages` and timeline
+evidence files. Existing timeline ownership and continuity checks still apply.
+
+Review the optional `checkpoint_recovery` in the preview before confirming
+with `--expect-selection`. Both arrays use inclusive `first` and `last`.
+
+- `verified` lists segments whose writes ART can prove from the Run
+  files. If all of 1–10 reached the Run, the preview can recover that
+  progress without the old page. Any pending tools remain pending.
+- `deferred` lists segments whose writes cannot be proven. If A wrote
+  1–5 and B never wrote 6–10, confirming 11–60 leaves 6–10 in
+  `unconfirmed`. Retrieve the original authorized evidence and backfill
+  those positions on B, in smaller ranges if needed. Check the remaining
+  gaps before declaring a complete end.
+
+Preview alone changes nothing. A changed recovery decision requires
+a fresh preview. An overlapping retry of a partially written batch
+still needs its full unwritten suffix.
+
 Keep the primary transcript for each Run. A later batch may explicitly
 bind an authorized Claude compaction log or Antigravity ACP log, or
 omit a diagnostic file it does not use. Preview the new selection.
@@ -1825,7 +1850,7 @@ Explicit `--run` preserves the pointer.
 
 | Blocker | Recovery |
 | --- | --- |
-| `checkpoint_replay_required` | Check for a live writer. Re-preview the original batch or its remaining T3 segments after a verified prefix |
+| `checkpoint_replay_required` | Check for a live writer. Re-preview the batch or its remaining T3 suffix. If the old headers have expired, preview a legal window after the entire batch and review any deferred ranges |
 | `checkpoint_range_missing`, `checkpoint_pending` | Inspect missing intervals and per-segment gaps. Re-import the affected positions with adequate evidence |
 | `checkpoint_sources_required`, `checkpoint_source_unreadable` | Check access and re-supply the original authorized files |
 | `checkpoint_source_grew` | Re-preview the affected range. Only append-only growth may advance a prior snapshot |

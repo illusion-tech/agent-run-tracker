@@ -18,7 +18,11 @@ An ended T3 owner may replay its recorded segment. A previous partial
 declaration and its gap reasons remain in the public records even
 after a late import resolves a local checkpoint gap.
 Check `sources[].checkpoint.verified_prefix_replay` before resuming
-with only the remaining T3 segments. Keep the local journal and owner
+with only the remaining T3 segments. Check
+`sources[].checkpoint.resume_after_interruption` before previewing a
+window beyond an interrupted batch. The local reader accepts earlier
+journals without deferred segments. After deferring a write, keep using
+a CLI that understands those segments. Keep the local journal and owner
 index together. They need no public schema change or cache rebuild.
 
 The next release supports [local drafts](cli-design.md#local-drafts)
