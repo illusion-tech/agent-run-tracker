@@ -10,6 +10,7 @@ mod i18n;
 mod help;
 use i18n::Lang;
 mod capabilities;
+mod direct;
 mod hosted;
 mod inspect;
 mod locate;
@@ -623,6 +624,8 @@ enum IngestCommand {
     /// 导入 Claude Code 会话转录（Desktop 与交互式终端 CLI 写入的 `~/.claude/projects/<项目>/<会话>.jsonl`）并幂等追加到对应 Run 文件。
     ClaudeCode {
         #[arg(long)]
+        expect_selection: Option<String>,
+        #[arg(long)]
         file: PathBuf,
         #[command(flatten)]
         target: RunSelection,
@@ -640,6 +643,8 @@ enum IngestCommand {
 
     /// 导入 Claude Code 经 OpenTelemetry 导出的日志事件（本机 OTLP 接收端写出的 OTLP/JSON 行文件）并幂等追加到对应 Run 文件。
     ClaudeCodeOtel {
+        #[arg(long)]
+        expect_selection: Option<String>,
         #[arg(long)]
         file: PathBuf,
         #[command(flatten)]
@@ -659,6 +664,8 @@ enum IngestCommand {
     /// 导入 Claude Code 云端会话（Claude 项目线程）的会话事件页（`list_events` 的返回结果，一页或多页拼成的文件）并幂等追加到对应 Run 文件。
     ClaudeCodeEvents {
         #[arg(long)]
+        expect_selection: Option<String>,
+        #[arg(long)]
         file: PathBuf,
         #[command(flatten)]
         target: RunSelection,
@@ -674,6 +681,8 @@ enum IngestCommand {
 
     /// 显式导入 GitHub Copilot 本地 OTel file exporter 的一个完整 session 文件。
     CopilotOtel {
+        #[arg(long)]
+        expect_selection: Option<String>,
         #[arg(long)]
         file: PathBuf,
         /// Copilot ownership 不从当前 active Run 推断；显式指定目标 Run。
@@ -726,6 +735,8 @@ enum IngestCommand {
     /// 导入 MiniMax Code 本地会话日志（会话目录下的 `messages.jsonl`）并幂等追加到对应 Run 文件。
     Mcode {
         #[arg(long)]
+        expect_selection: Option<String>,
+        #[arg(long)]
         file: PathBuf,
         #[command(flatten)]
         target: RunSelection,
@@ -744,6 +755,8 @@ enum IngestCommand {
     /// 导入 ZCode 本地会话库的用量表（`<data-dir>/db/db.sqlite`，只读打开）并幂等追加到对应 Run 文件。
     Zcode {
         #[arg(long)]
+        expect_selection: Option<String>,
+        #[arg(long)]
         file: PathBuf,
         #[command(flatten)]
         target: RunSelection,
@@ -761,6 +774,8 @@ enum IngestCommand {
 
     /// 导入 OpenCode 本地会话库（`<data-dir>/opencode.db`，只读打开）并幂等追加到对应 Run 文件。
     Opencode {
+        #[arg(long)]
+        expect_selection: Option<String>,
         #[arg(long)]
         file: PathBuf,
         #[command(flatten)]
@@ -800,10 +815,12 @@ enum IngestCommand {
         primary_source: Option<String>,
         #[arg(long, requires = "runtime", conflicts_with_all = ["located_stdin", "turns"])]
         evidence_file: Option<PathBuf>,
-        #[arg(long, requires = "evidence_file")]
+        #[arg(long, requires = "run")]
         year_month: Option<String>,
-        #[arg(long, default_value = INSPECT_RUN)]
-        run: String,
+        #[arg(long)]
+        run: Option<String>,
+        #[arg(long, conflicts_with_all = ["located_stdin", "turns", "evidence_file"])]
+        session: Option<String>,
         #[arg(long)]
         execution_id: Option<String>,
         #[arg(long, default_value = INSPECT_PRODUCER)]
@@ -2600,13 +2617,16 @@ impl RunTarget {
     /// The Copilot records in the Run file now, by `ingest_event_id`. A line
     /// that is no record is left for the transaction to refuse.
     fn copilot_records(&self) -> Result<HashMap<String, EventEnvelope>, CliError> {
-        Ok(self
-            .contents()?
+        Ok(Self::copilot_records_in(&self.contents()?))
+    }
+
+    fn copilot_records_in(contents: &str) -> HashMap<String, EventEnvelope> {
+        contents
             .lines()
             .filter(|line| line.contains(COPILOT_SESSION))
             .filter_map(|line| serde_json::from_str::<EventEnvelope>(line).ok())
             .map(|event| (event.ingest_event_id.clone(), event))
-            .collect())
+            .collect()
     }
 
     /// `prepare` 在事务内读取目标 Run 与同一来源的其他 Run，再决定待写批次。
@@ -2619,6 +2639,10 @@ impl RunTarget {
         after_commit: impl FnOnce(),
     ) -> Result<CommitReport, CliError> {
         let repo = DataRepo::new(&self.root);
+        Self::commit_with(self.begin(&repo)?, prepare, before_commit, after_commit)
+    }
+
+    fn begin<'r>(&self, repo: &'r DataRepo) -> Result<RunTxn<'r>, CliError> {
         let target = RunRef {
             repo: &self.repo,
             month: &self.month,
@@ -2630,13 +2654,22 @@ impl RunTarget {
         } else {
             RunOpen::CreateOrAppend
         };
-        let mut txn = repo.begin(target, mode)?;
+        let txn = repo.begin(target, mode)?;
         if let Some(active) = &self.active {
             let end = run_end::check_active_record(&txn, &active.run)?;
             if active.guard.is_some() && end.is_some() {
                 return Err(active_error("active_run_ended"));
             }
         }
+        Ok(txn)
+    }
+
+    fn commit_with<'a>(
+        mut txn: RunTxn<'_>,
+        prepare: impl FnOnce(&RunTxn<'_>) -> Result<Cow<'a, [EventEnvelope]>, CliError>,
+        before_commit: impl FnOnce() -> Result<(), String>,
+        after_commit: impl FnOnce(),
+    ) -> Result<CommitReport, CliError> {
         let events = prepare(&txn)?;
         txn.stage(&events)?;
         before_commit()?;
@@ -3423,9 +3456,12 @@ fn read_source(
             // 一致性检查，指向错误会话时仍然拒绝。
             // Located snapshots have already checked their sibling manifest via
             // the authorized directory handle. Never reopen a supplied path.
-            if snapshot.is_none() {
-                mcode::resolve_source_anchor(log.file, log.source_anchor)
-                    .map_err(CliError::Validation)?;
+            let mut preview = agent_run_tracker::adapters::preview::Evidence::default();
+            if snapshot.is_none()
+                && let Some(id) = mcode::resolve_source_anchor(log.file, log.source_anchor)
+                    .map_err(CliError::Validation)?
+            {
+                preview.observe_session(&id);
             }
             let parsed = mcode::parse_mcode_jsonl_with_filter(
                 run_id,
@@ -3439,6 +3475,7 @@ fn read_source(
             )
             .map_err(CliError::Validation)?;
             Ok(SourceOutput {
+                preview,
                 events: parsed.events,
                 mcode: Some(parsed.pending),
                 ..SourceOutput::default()
@@ -3501,6 +3538,7 @@ fn ingest_log(
     log: SourceLog<'_>,
     target: (RunSelection, Option<String>),
     session: Option<&str>,
+    expected: Option<&str>,
     cwd: &Path,
     cfg: &UserConfig,
     cli: &GlobalOpts,
@@ -3510,7 +3548,20 @@ fn ingest_log(
         session,
         incomplete: false,
     };
-    ingest_log_inner(log, target, copilot, None, cwd, cfg, cli)
+    ingest_log_inner(
+        log,
+        target,
+        copilot,
+        ImportInput::File(expected),
+        cwd,
+        cfg,
+        cli,
+    )
+}
+
+enum ImportInput<'a> {
+    File(Option<&'a str>),
+    Watch(&'a str),
 }
 
 /// Import one log, optionally from a prepared snapshot instead of the file.
@@ -3521,12 +3572,16 @@ fn ingest_log_inner(
     log: SourceLog<'_>,
     (target, producer_id): (RunSelection, Option<String>),
     copilot: CopilotScope<'_>,
-    snapshot: Option<&str>,
+    input: ImportInput<'_>,
     cwd: &Path,
     cfg: &UserConfig,
     cli: &GlobalOpts,
 ) -> Result<(), CliError> {
     let name = log.adapter.name();
+    let (snapshot, expected) = match input {
+        ImportInput::File(expected) => (None, expected),
+        ImportInput::Watch(text) => (Some(text), None),
+    };
     let target = target.resolve(cwd, cfg, cli)?;
     let run_id = &target.id;
     // Reject an unbound import before reading the native input or
@@ -3537,36 +3592,31 @@ fn ingest_log_inner(
             "T3 原生导入缺少选区与归属证据 (unverified_host_selection)",
         )));
     }
-    let bound =
-        run_registration::backfill::Input::read(&target, &log, copilot.session, snapshot, cli)?;
+    // A confirmation reads its native input after acquiring the writer lock.
+    // Nothing observed before waiting for another writer can authorize a batch.
+    let repo = DataRepo::new(&target.root);
+    let locked = expected.map(|_| target.begin(&repo)).transpose()?;
     let (effective_producer_id, should_persist_producer) = match producer_id {
         Some(explicit) => (explicit, false),
         None => resolve_or_prepare_producer_id(run_id, name, log.file)?,
     };
-    // Read before the file: a range that the Run holds closed at its cutoff
-    // is one that this import reads after `art run finalize` did.
-    let known = match log.adapter {
-        CliAdapterKind::ClaudeCode => Known {
-            coverage: Held::read(&target.contents()?),
-            ..Known::default()
-        },
-        CliAdapterKind::CopilotOtel => Known {
-            copilot: target.copilot_records()?,
-            ..Known::default()
-        },
-        _ => Known::default(),
-    };
-    let source = read_source(
+    let direct::Batch {
+        source,
+        bound,
+        selection,
+    } = direct::read(
+        &target,
         &log,
-        run_id,
         &effective_producer_id,
-        CodexUsage::Defer,
-        bound.as_ref().map(|b| b.text.as_str()).or(snapshot),
-        Some(&known),
         copilot,
+        match &locked {
+            Some(txn) => direct::Input::Review(txn.contents()),
+            None => direct::Input::Unbound(snapshot),
+        },
+        cli,
     )?;
-    if let Some(input) = &bound {
-        input.check_selection(&log.selection, &source, cli)?;
+    if expected != selection.as_deref() {
+        return Err(direct::stale(cli));
     }
     let SourceOutput {
         mut events,
@@ -3605,7 +3655,12 @@ fn ingest_log_inner(
     let ended = std::cell::Cell::new(false);
     let mark = std::cell::Cell::new(None);
     let moved = std::cell::Cell::new(false);
-    let stats = target.append_with(
+    let txn = match locked {
+        Some(txn) => txn,
+        None => target.begin(&repo)?,
+    };
+    let stats = RunTarget::commit_with(
+        txn,
         |txn| {
             ended.set(run_has_ended(txn.contents()));
             // An ended Run waits for no `finalize`, even if its record is
@@ -3620,11 +3675,13 @@ fn ingest_log_inner(
                 )));
             }
             if let Some(parsed) = copilot_parsed.as_mut() {
-                // The records under the lock decide, not those read before it.
-                parsed.settle_tools(copilot.incomplete, |id| txn.record(id));
-                events = parsed
-                    .events(run_id, &effective_producer_id)
-                    .map_err(CliError::Validation)?;
+                // A reviewed batch was already settled against this locked Run.
+                if expected.is_none() {
+                    parsed.settle_tools(copilot.incomplete, |id| txn.record(id));
+                    events = parsed
+                        .events(run_id, &effective_producer_id)
+                        .map_err(CliError::Validation)?;
+                }
                 if let Some(anchor) = events
                     .iter()
                     .find(|event| matches!(event.payload, EventPayload::CopilotPrimary { .. }))
@@ -3639,11 +3696,14 @@ fn ingest_log_inner(
             if let Some(diagnostics) = codex.as_mut()
                 && diagnostics.source == Some(codex::DESKTOP_SOURCE)
             {
-                if let Some(projection) = diagnostics
-                    .prepare_desktop_usage(&filter, run_id, txn.contents(), &mut events)
-                    .map_err(CliError::Validation)?
-                {
-                    events.push(projection);
+                if expected.is_none() {
+                    direct::project_desktop(
+                        diagnostics,
+                        &log,
+                        run_id,
+                        txn.contents(),
+                        &mut events,
+                    )?;
                 }
                 // Old CLI rows only have their original anchor. Resolve
                 // the counterpart while the native identity is available.
@@ -3759,6 +3819,9 @@ fn ingest_log_inner(
             "events_written": stats.written,
             "events_skipped_duplicate": stats.skipped_duplicates,
         });
+        if let Some(selection) = selection {
+            fields["selection"] = json!(selection);
+        }
         if let Some(mcode_pending) = &mcode {
             fields["pending_tools"] = json!(mcode_pending.pending_tools);
             fields["incomplete_tail"] = json!(mcode_pending.incomplete_tail);
@@ -4467,7 +4530,7 @@ fn watch_copilot_otel(
                     producer_id.clone(),
                 ),
                 scope,
-                Some(&snapshot),
+                ImportInput::Watch(&snapshot),
                 cwd,
                 cfg,
                 cli,
@@ -4907,6 +4970,7 @@ fn handle_ingest(
         }
 
         IngestCommand::ClaudeCode {
+            expect_selection,
             file,
             target,
             producer_id,
@@ -4928,10 +4992,19 @@ fn handle_ingest(
                     ..Selection::default()
                 },
             };
-            ingest_log(log, (target, producer_id), None, cwd, cfg, cli)
+            ingest_log(
+                log,
+                (target, producer_id),
+                None,
+                expect_selection.as_deref(),
+                cwd,
+                cfg,
+                cli,
+            )
         }
 
         IngestCommand::ClaudeCodeOtel {
+            expect_selection,
             file,
             target,
             producer_id,
@@ -4953,10 +5026,19 @@ fn handle_ingest(
                     ..Selection::default()
                 },
             };
-            ingest_log(log, (target, producer_id), None, cwd, cfg, cli)
+            ingest_log(
+                log,
+                (target, producer_id),
+                None,
+                expect_selection.as_deref(),
+                cwd,
+                cfg,
+                cli,
+            )
         }
 
         IngestCommand::ClaudeCodeEvents {
+            expect_selection,
             file,
             target,
             producer_id,
@@ -4976,10 +5058,19 @@ fn handle_ingest(
                     ..Selection::default()
                 },
             };
-            ingest_log(log, (target, producer_id), None, cwd, cfg, cli)
+            ingest_log(
+                log,
+                (target, producer_id),
+                None,
+                expect_selection.as_deref(),
+                cwd,
+                cfg,
+                cli,
+            )
         }
 
         IngestCommand::CopilotOtel {
+            expect_selection,
             file,
             run,
             producer_id,
@@ -4998,6 +5089,7 @@ fn handle_ingest(
                 log,
                 (RunSelection::explicit(run, year_month), producer_id),
                 session.as_deref(),
+                expect_selection.as_deref(),
                 cwd,
                 cfg,
                 cli,
@@ -5041,6 +5133,7 @@ fn handle_ingest(
         }
 
         IngestCommand::Mcode {
+            expect_selection,
             file,
             target,
             producer_id,
@@ -5062,10 +5155,19 @@ fn handle_ingest(
                     ..Selection::default()
                 },
             };
-            ingest_log(log, (target, producer_id), None, cwd, cfg, cli)
+            ingest_log(
+                log,
+                (target, producer_id),
+                None,
+                expect_selection.as_deref(),
+                cwd,
+                cfg,
+                cli,
+            )
         }
 
         IngestCommand::Zcode {
+            expect_selection,
             file,
             target,
             producer_id,
@@ -5087,10 +5189,19 @@ fn handle_ingest(
                     ..Selection::default()
                 },
             };
-            ingest_log(log, (target, producer_id), None, cwd, cfg, cli)
+            ingest_log(
+                log,
+                (target, producer_id),
+                None,
+                expect_selection.as_deref(),
+                cwd,
+                cfg,
+                cli,
+            )
         }
 
         IngestCommand::Opencode {
+            expect_selection,
             file,
             target,
             producer_id,
@@ -5112,11 +5223,20 @@ fn handle_ingest(
                     ..Selection::default()
                 },
             };
-            ingest_log(log, (target, producer_id), None, cwd, cfg, cli)
+            ingest_log(
+                log,
+                (target, producer_id),
+                None,
+                expect_selection.as_deref(),
+                cwd,
+                cfg,
+                cli,
+            )
         }
 
         IngestCommand::Inspect {
             adapter,
+            session,
             file,
             located,
             runtime,
@@ -5141,6 +5261,13 @@ fn handle_ingest(
             turns,
             previous_ended_ms,
         } => {
+            let explicit_run = run.is_some();
+            let run = run.unwrap_or_else(|| INSPECT_RUN.to_owned());
+            if session.is_some() && !matches!(adapter, CliAdapterKind::CopilotOtel) {
+                return Err(CliError::Validation(
+                    cli.error_text("direct-session", "invalid_session_selector"),
+                ));
+            }
             validate_run_id(&run).map_err(|err| {
                 if located.located_stdin {
                     locate::Error::InvalidArguments.into()
@@ -5305,7 +5432,7 @@ fn handle_ingest(
                 {
                     return Err(hosted::Reason::Context.error(cli));
                 }
-                let target = resolve_run_target(cwd, cfg, cli, run.clone(), year_month)?;
+                let target = resolve_run_target(cwd, cfg, cli, run.clone(), year_month.clone())?;
                 let guard = hosted::Guard::read(
                     &mut log,
                     &proof,
@@ -5317,6 +5444,59 @@ fn handle_ingest(
                 Some((target, guard))
             } else {
                 None
+            };
+            let copilot = CopilotScope {
+                session: session.as_deref(),
+                incomplete: false,
+            };
+            // Never infer a destination for a standalone preview. In particular,
+            // a locate snapshot cannot authorize reopening an arbitrary path.
+            let bind_direct = explicit_run
+                && cli.data_repo.is_some()
+                && cli.repo.is_some()
+                && context.is_none()
+                && !from_locate
+                && harness.as_deref() != Some(capabilities::T3)
+                && !matches!(adapter, CliAdapterKind::CopilotSession);
+            let (source, direct_selection) = if bind_direct {
+                let target = resolve_run_target(cwd, cfg, cli, run.clone(), year_month)?;
+                if target.is_hosted()? {
+                    return Err(hosted::Reason::Selection.error(cli));
+                }
+                let batch = direct::read(
+                    &target,
+                    &log,
+                    &producer_id,
+                    copilot,
+                    direct::Input::Review(&target.contents()?),
+                    cli,
+                )?;
+                (batch.source, batch.selection)
+            } else {
+                let source = read_source(
+                    &log,
+                    &run,
+                    &producer_id,
+                    context
+                        .as_ref()
+                        .map_or(CodexUsage::Project, |(_, guard)| guard.codex_usage()),
+                    context
+                        .as_ref()
+                        .map(|(_, g)| g.snapshot.as_str())
+                        .or(snapshot.as_deref()),
+                    None,
+                    copilot,
+                )
+                .map_err(|e| {
+                    if from_locate {
+                        locate::Error::InvalidLog.into()
+                    } else if context.is_some() {
+                        hosted::Reason::Native.error(cli)
+                    } else {
+                        e
+                    }
+                })?;
+                (source, None)
             };
             let SourceOutput {
                 preview,
@@ -5333,29 +5513,7 @@ fn handle_ingest(
                 copilot_parsed: _,
                 content_digest: _,
                 content_len: _,
-            } = read_source(
-                &log,
-                &run,
-                &producer_id,
-                context
-                    .as_ref()
-                    .map_or(CodexUsage::Project, |(_, guard)| guard.codex_usage()),
-                context
-                    .as_ref()
-                    .map(|(_, g)| g.snapshot.as_str())
-                    .or(snapshot.as_deref()),
-                None,
-                CopilotScope::default(),
-            )
-            .map_err(|e| {
-                if from_locate {
-                    locate::Error::InvalidLog.into()
-                } else if context.is_some() {
-                    hosted::Reason::Native.error(cli)
-                } else {
-                    e
-                }
-            })?;
+            } = source;
             let mut violations = Vec::new();
             for ev in &events {
                 if let Err(mut errs) = check_public_redaction(ev) {
@@ -5365,6 +5523,7 @@ fn handle_ingest(
             if from_locate && !violations.is_empty() {
                 return Err(locate::Error::Redaction.into());
             }
+            let direct_selection = direct_selection.filter(|_| violations.is_empty());
             let authorization = if let Some((target, guard)) = context {
                 if !violations.is_empty() {
                     return Err(hosted::Reason::Redaction.error(cli));
@@ -5434,6 +5593,8 @@ fn handle_ingest(
                 if let Some(batch) = &authorization {
                     fields["selection"] = json!(batch.selection);
                     fields["binding"] = batch.summary();
+                } else if let Some(selection) = direct_selection {
+                    fields["selection"] = json!(selection);
                 }
                 if claude_events.is_some() {
                     fields["request_count_known"] = json!(false);
@@ -5465,6 +5626,8 @@ fn handle_ingest(
                 println!("{}", msg!(cli.lang, "parsed", n = parsed));
                 if let Some(batch) = &authorization {
                     cli.lang.field("selection", 18, &batch.selection);
+                } else if let Some(selection) = direct_selection {
+                    cli.lang.field("selection", 18, selection);
                 }
                 if claude_events.is_some() {
                     cli.lang
@@ -5990,6 +6153,7 @@ fn print_pin_notice(check: &PinCheck, lang: Lang) {
 }
 
 fn render_publish(report: &PublishReport, lang: Lang) {
+    lang.field("selection", 18, &report.selection);
     if let Some(scope) = &report.member_scope {
         lang.field(
             "member-tasks",
@@ -6013,7 +6177,6 @@ fn render_publish(report: &PublishReport, lang: Lang) {
                     .join(", "),
             );
         }
-        lang.field("selection", 18, &scope.selection);
     }
     let unit = report
         .task

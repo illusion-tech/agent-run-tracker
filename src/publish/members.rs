@@ -1,6 +1,6 @@
 //! Review the exact files and the baseline that would be visible together.
 //! An approval for a task must not silently authorize a second task's work.
-use super::{FileKind, Repo, Request, Selected, WriteError, blob, tracked_path, unit_name};
+use super::{FileKind, Repo, Request, Selected, WriteError, blob, tracked_path};
 use crate::{
     attribution::{Graph, Run, change},
     layout::{ReadLayout, repo_sources, repos_dir},
@@ -9,7 +9,6 @@ use crate::{
     work_item::{DATASETS_FILE, Datasets, work_item_violation},
 };
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, Serialize)]
@@ -99,8 +98,8 @@ pub(super) fn review(
     req: &Request<'_>,
     repo: &Repo,
     base: &str,
-    destination: (&str, &str),
     files: &[Selected],
+    selection: &str,
 ) -> Result<Option<MemberScope>, WriteError> {
     let changed = files
         .iter()
@@ -108,22 +107,6 @@ pub(super) fn review(
         .any(|f| super::run_state(&f.bytes).2);
     if !changed {
         return Ok(None);
-    }
-    // A Git remote can point at extra push destinations, even when its
-    // fetch URL and branch still match the reviewed baseline.
-    if req.via == super::Via::Push {
-        let pushes = super::git_text(
-            &repo.top,
-            &["remote", "get-url", "--push", "--all", req.remote],
-        )
-        .map_err(|_| invalid("missing_member_destination"))?;
-        if pushes.trim().is_empty()
-            || pushes
-                .lines()
-                .any(|url| !super::same_repository(url.trim(), destination.0))
-        {
-            return Err(invalid("member_destination_mismatch"));
-        }
     }
     let declaration = blob(&repo.top, base, &format!("{}{DATASETS_FILE}", repo.prefix))?
         .ok_or_else(|| invalid("missing_member_dataset"))?;
@@ -139,24 +122,7 @@ pub(super) fn review(
     let mut tasks = BTreeSet::new();
     let mut checked = BTreeSet::new();
     let mut graph = Graph::default();
-    let mut hash = Sha256::new();
-    hash.update(
-        serde_json::to_vec(&(
-            "art-member-publication-v1",
-            req.dataset,
-            unit_name(&req.unit),
-            req.via,
-            req.remote,
-            destination,
-            base,
-            req.auto_merge,
-            req.merge_method,
-        ))
-        .expect("publication identifiers"),
-    );
     for f in files {
-        hash.update(Sha256::digest(f.git_path.as_bytes()));
-        hash.update(Sha256::digest(&f.bytes));
         if f.kind != FileKind::Run {
             continue;
         }
@@ -212,6 +178,6 @@ pub(super) fn review(
     Ok(Some(MemberScope {
         affected_tasks: tasks,
         required_runs: required,
-        selection: format!("sel_{:x}", hash.finalize()),
+        selection: selection.to_owned(),
     }))
 }

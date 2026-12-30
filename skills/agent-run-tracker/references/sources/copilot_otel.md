@@ -24,7 +24,7 @@ refuses a file that holds prompt, response or tool content.
 art --json ingest inspect copilot-otel --file "$log"
 ```
 
-The preview takes no `--session` and describes the whole file. Its `events`,
+This standalone preview describes the whole file. Its `events`,
 `requests` and `tools` are always 0, and an empty `redaction_violations` proves
 nothing. Read the object `phase0_copilot_otel` instead:
 
@@ -40,8 +40,14 @@ call of a running invocation is pending. Import after it ends.
 
 ## Import
 
+For an authorized session, [review the target-bound preview](../ingestion.md#inspect-before-writing).
+Keep the session selector and destination fixed across both commands.
+
 ```sh
-art --json ingest copilot-otel --file "$log" --run "$run" --session "$session"
+art --json --repo "$repo" --data-repo "$data" ingest inspect copilot-otel \
+  --file "$log" --run "$run" --year-month "$month" --session "$session"
+art --json --repo "$repo" --data-repo "$data" ingest copilot-otel \
+  --file "$log" --run "$run" --year-month "$month" --session "$session" --expect-selection "$selection"
 ```
 
 - `--run` is required. The active Run is not used.

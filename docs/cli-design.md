@@ -1487,8 +1487,11 @@ preview does not accept `--expect-run`.
 
 `art ingest inspect <adapter> --file <PATH>` previews an import, where
 `<adapter>` is the name of the import command. It checks the parsed events for
-redaction violations and appends nothing. Use the same range and finalization
-options for preview and import.
+redaction violations and appends nothing. To confirm a reviewed batch, use
+[a target-bound preview](#confirm-a-direct-import) and pass its `selection`
+to the import as `--expect-selection`. Keep the same range and finalization
+options. A one-step direct import without that option still reads the current
+source and makes no comparison with a previous preview.
 
 **Explicit host context.** With `--file`, pass `--harness` and optionally
 `--runtime` to check the selected adapter and the actual detected format
@@ -2832,9 +2835,9 @@ preview needs neither ART configuration nor a Run. It may read records outside t
 selection to resolve context. Omit `--finalize` for a log that is still being
 written.
 
-Without `--evidence-file`, the preview reports what the same import would
-offer for writing, before the duplicate and ownership checks. It opens no
-Run and changes no stored event.
+Without a destination or `--evidence-file`, the preview reports the source
+before the duplicate and ownership checks. It opens no Run and changes no
+stored event. The standalone Copilot previews are file diagnostics.
 It cannot prove ownership or coverage, or decide which model a commit should
 declare. After you have checked the selection and the active Run, use the same
 file, source options and bounds for an authorized import.
@@ -2890,6 +2893,48 @@ file, source options and bounds for an authorized import.
 | OpenCode | `first_seq`, `last_seq` of published assistant messages | `session_v2.version` |
 | Copilot | None, null unit and inclusivity | None |
 
+#### Confirm a direct import
+
+For an authorized file and destination, supply all three of `--data-repo`,
+`--repo` and `--run` to `ingest inspect`. Use the actual Run month on both
+commands, especially across a UTC month boundary. Review the returned
+`selection` with the range, identity, counts, gaps and redaction result.
+Keep it local. For example, for a bounded MiniMax import:
+
+```sh
+art --json --data-repo "$data" --repo "$repo" ingest inspect mcode \
+  --file "$log" --run "$run" --year-month "$month" --since-ms "$start" --until-ms "$end"
+art --json --data-repo "$data" --repo "$repo" ingest mcode \
+  --file "$log" --run "$run" --year-month "$month" --since-ms "$start" --until-ms "$end" \
+  --expect-selection "$selection"
+```
+
+The preview reads the target Run without creating a producer or reserving
+claims. It uses the import projection, including Claude coverage proofs,
+prior Codex Desktop admissions and any registered backfill interval.
+It returns no selection on redaction failure. Use this flow for the
+[explicit imports](#explicit-imports) and Copilot OTel. Located snapshots,
+turn listings, journal probes and the watcher have no direct confirmation.
+T3 and Codex process metering still require their own execution evidence.
+
+The confirmation reads the source under the data repository's writer lock.
+It binds the canonical file and data root, session and source options,
+requested and observed bounds, finalization, dataset, Run, month and the
+evidence offered for writing. A change returns exit `2` with
+`stale_selection` before appending. An independently invalid source or
+destination can fail its own checks first. Review a fresh preview before
+retrying. A match grants no permission and bypasses no validation.
+Another Run can still acquire the records after preview and cause
+`record_owned_by_other_run`.
+
+Growth outside a range is harmless when the selection and its evidence
+stay the same. A new in-range request, a result for a selected tool even
+after the upper bound, a changed cumulative baseline, or a new usage
+revision requires review. A Desktop revision includes its source end
+ordinal. A different producer alone does not change the selection.
+The JSON receipt echoes the confirmed `selection`. Exact replays write
+zero events.
+
 #### Copilot sources
 
 Copilot has two readers. The OTel reader writes the accounting facts. The
@@ -2899,7 +2944,7 @@ explicit `--run`.
 
 | Command | Purpose |
 | --- | --- |
-| `art ingest copilot-otel --file <OTEL_JSONL> --run <RUN_ID> [--session <ID>] [--producer-id <ID>] [--year-month <YYYY-MM>]` | Imports one source session of an [OTel file](sources/copilot_otel.md). |
+| `art ingest copilot-otel --file <OTEL_JSONL> --run <RUN_ID> [--session <ID>] [--producer-id <ID>] [--year-month <YYYY-MM>] [--expect-selection <SELECTION>]` | Imports one source session of an [OTel file](sources/copilot_otel.md). |
 | `art ingest copilot-session --file <EVENTS_JSONL> --run <RUN_ID> [--year-month <YYYY-MM>]` | Checks a [session journal](sources/copilot_session_journal.md) against the import and writes no event. |
 | `art copilot watch --file <OTEL_JSONL> --run <RUN_ID> [--producer-id <ID>] [--year-month <YYYY-MM>] [--interval-ms <MS>] [--once] [--hook]` | Follows a growing OTel file and imports what is finished. |
 | `art copilot install-hooks --otel-file <OTEL_JSONL> --run <RUN_ID> [--year-month <YYYY-MM>] [--event <EVENT>]... [--repo-hook] [--output <PATH>] [--force] [--print]` | Writes a hook file that runs one round of the watcher when an event fires. |
@@ -2910,13 +2955,13 @@ requests and the tools of the session atomically. The Copilot App appends every
 session to one file. `--session` selects one `gen_ai.conversation.id` from such
 a file; without it a file of several sessions is rejected.
 
-**Preview.** `art ingest inspect copilot-otel` and
+**Preview.** Standalone `art ingest inspect copilot-otel` and
 `art ingest inspect copilot-session` report the counts of the file in
 `phase0_copilot_otel` and `phase0_copilot_session`. They build no events, so
 `events`, `requests` and `tools` are 0, and they reject the range options and
-`--finalize` with exit code `2`. The OTel preview takes no `--session`. Its
-statistics describe the whole file, not the session that a later import with
-`--session` accounts.
+`--finalize` with exit code `2`. A [target-bound OTel preview](#confirm-a-direct-import)
+also builds the import events. Repeat any `--session` on both commands.
+Check the selected records separately from the file diagnostics.
 
 **Journal.** `copilot-session` rejects a journal call that the import does not
 hold. Its JSON reports `dry_run: true`, `events_written: 0` and
@@ -3127,19 +3172,29 @@ link records of the work item. `--run` selects one Run file. ART refuses a Run
 that has not ended (`run_not_ended`) or links no work item
 (`run_without_work_item`), and a unit that selects nothing.
 
+**Confirmation.** Preview every changed unit with `--dry-run`. Require
+`base_current: true`, read the actual file changes and check the destination
+and affected pull requests. After authorization, replace `--dry-run` with
+`--expect-scope <selection>` using the top-level result. Repeat the same
+dataset, unit, remote, base branch, mode, auto-merge and merge method.
+The selection covers every selected logical and tracked path and its exact
+bytes, the local data checkout, baseline commit, destination branch and
+effective fetch and push URLs. A PR push also requires the reviewed branch
+head or its continued absence. A retry can reuse the earlier selection when
+the branch already holds the reviewed candidate and needs no push.
+Even a file listed as unchanged participates. A missing or stale
+confirmation stops a changed publication before push or forge operations
+(`publication_scope_changed` or `member_scope_changed`). Review again on
+change. An unchanged baseline comparison needs no confirmation.
+
 **Corrections and results.** Task selection follows original links and both
 sides of [member changes](#member-attribution-and-corrections), even
 after a withdrawal. A file can contain work for several items. Review
 `files`, `member_scope.affected_tasks` and `member_scope.required_runs`
 with `--dry-run`. All delegation, reviewer and handoff endpoints in the
 history must be selected or already present at the baseline. A missing
-endpoint stops publication. Review the missing Run separately. After obtaining permission
-for the whole scope, repeat the same publication with
-`--expect-scope <member_scope.selection>` in place of `--dry-run`.
-A changed remote, base branch, baseline commit, selection or file
-requires fresh review. Push URLs must point to the reviewed repository,
-including with `--via push`. An unchanged unit needs no additional
-confirmation.
+endpoint stops publication. Review the missing Run separately. When present,
+`member_scope.selection` equals the top-level `selection`.
 
 **Steps.** The working tree, index and branch of the data repository do not
 change.
@@ -3247,7 +3302,8 @@ its place.
 
 **Remote.** ART takes the repository of the pull request from the first fetch URL
 of the remote, and `git push` sends the commit to every push URL
-(`git remote get-url --push --all`). With `--via pr`, ART checks them all before
+(`git remote get-url --push --all`). Both modes require every push URL to
+name the repository of the fetch URL. With `--via pr`, ART checks them all before
 anything is fetched or asked, in a dry run too, and stops with exit code `1`
 unless:
 
@@ -3286,8 +3342,9 @@ submitted from a fork by hand.
 **`--dry-run`** lists the files and how each differs from the baseline. It
 fetches nothing, creates no worktree or branch and pushes nothing. It compares
 with the local remote-tracking branch and reports in `base_current` whether
-that is still what the remote names. It does not compare with the branch of
-the unit.
+that is still what the remote names. For a PR, it reads the unit branch
+head without fetching or comparing its contents. The real publication
+checks the contents and applies the push lease.
 
 **JSON.** `--json` reports:
 
@@ -3295,6 +3352,7 @@ the unit.
 | --- | --- |
 | `dataset`, `task` or `run`, `via`, `dry_run`, `remote`, `base_branch` | The request as resolved |
 | `base`, `base_current` | The baseline commit; `base_current` in a dry run only |
+| `selection` | Local file and destination confirmation for `--expect-scope`. Keep it out of published records. |
 | `files` | For each file, `path` relative to the data repository, `git_path` as Git tracks it, `kind` (`run`, `pr`, `task` or `links`) and `status` |
 | `published` | Whether a commit was pushed |
 | `branch`, `commit` | The branch, and the commit pushed or the head of the branch that already held the files |

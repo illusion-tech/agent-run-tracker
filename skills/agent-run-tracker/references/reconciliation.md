@@ -303,8 +303,11 @@ nothing:
 art --repo "$repo" --data-repo "$data" --json publish --task "$task" --via "$via" --dry-run
 ```
 
-Do not publish yet. Set `$remote` and `$branch` to the `remote` and `branch` of
-the result, and check:
+Do not publish yet. Save the top-level `selection` locally as `$selection`
+for every changed candidate. Older releases can lack this check. Verify
+the pinned CLI before relying on it. Preview with the exact intended
+options, including any separately authorized auto-merge and merge method.
+Set `$remote` and `$branch` to the `remote` and `branch` of the result, and check:
 
 - `base_current` must be `true`. Otherwise the remote has moved: run
   `git -C "$data" fetch "$remote"` and preview again.
@@ -313,6 +316,9 @@ the result, and check:
   and link records; `--run <RUN_ID>` selects one Run file.
 - Read the actual change of every file that is not `unchanged`: the whole file if
   it is `added`, otherwise its difference from the commit in `base`.
+- Check any `member_scope.affected_tasks` and `required_runs` for work
+  outside the requested task. Confirm that `member_scope.selection`, when
+  present, matches the top-level selection.
 
 If every file is `unchanged`, the baseline already holds the records and there is
 nothing to publish.
@@ -430,12 +436,15 @@ repeat the check for forks [above](#decide-whether-to-continue), here and before
 every retry.
 
 ```sh
-art --repo "$repo" --data-repo "$data" --json publish --task "$task" --via "$via"
+art --repo "$repo" --data-repo "$data" --json publish --task "$task" --via "$via" --expect-scope "$selection"
 ```
 
-Use the selection and options of the preview. The command fetches and reads the
-files again, so if the remote, a file or a pull request may have changed since the
-check, start again from the preview.
+Use the selection and options of the approved preview. The command fetches
+and reads the files again. On `publication_scope_changed` or
+`member_scope_changed`, or if a pull request may have changed, repeat
+the preview, diff and permission checks. Never substitute a freshly
+computed selection without review. The digest does not authorize a push
+or replace candidate validation and branch protections.
 
 The result is a receipt, not a check:
 
@@ -535,22 +544,25 @@ art --repo "$repo" --data-repo "$data" --json run link-commit --oid "$oid" --run
 
 Preview first, and import only if the preview passes the
 [checks](ingestion.md#inspect-before-writing). Use the saved destination, Run and
-month, and the options of the original import on both commands: bounds,
-`--producer-id` and `--finalize`. The producer and the path of the file never
-change an identity, so an identical replay adds no events. Stop if the original
+month, bounds, `--producer-id` and `--finalize` on both commands. Set
+`$selection` from each approved preview. Moving the file requires another
+review even when its records still deduplicate. Stop if the original
 boundary cannot be established. Keep native IDs private, and verify that any
 other active pointer stayed unchanged.
 
 **Codex Desktop session**
 
 ```sh
-art --json ingest inspect codex --file "$log" --run "$run" --from-ordinal "$first" --to-ordinal "$last"
+art --repo "$repo" --data-repo "$data" --json ingest inspect codex \
+  --run "$run" --year-month "$month" --file "$log" --from-ordinal "$first" --to-ordinal "$last"
 ```
 
 If the preview passes:
 
 ```sh
-art --repo "$repo" --data-repo "$data" --json ingest codex --file "$log" --run "$run" --year-month "$month" --from-ordinal "$first" --to-ordinal "$last"
+art --repo "$repo" --data-repo "$data" --json ingest codex \
+  --run "$run" --year-month "$month" --file "$log" --from-ordinal "$first" --to-ordinal "$last" \
+  --expect-selection "$selection"
 ```
 
 Keep the original selection and the complete source prefix when checking
@@ -576,25 +588,31 @@ the first reading from the lower bound. Keep the original files and check
 `missing_initial_baseline` before interpreting a changed subtotal.
 
 ```sh
-art --json ingest inspect codex --file "$log" --run "$run" --execution-id "$exec"
+art --repo "$repo" --data-repo "$data" --json ingest inspect codex \
+  --run "$run" --year-month "$month" --file "$log" --execution-id "$exec"
 ```
 
 If the preview passes:
 
 ```sh
-art --repo "$repo" --data-repo "$data" --json ingest codex --file "$log" --run "$run" --year-month "$month" --execution-id "$exec"
+art --repo "$repo" --data-repo "$data" --json ingest codex \
+  --run "$run" --year-month "$month" --file "$log" --execution-id "$exec" \
+  --expect-selection "$selection"
 ```
 
 **Claude Code session transcript**
 
 ```sh
-art --json ingest inspect claude-code --file "$log" --run "$run" --since-ms "$start" --until-ms "$end"
+art --repo "$repo" --data-repo "$data" --json ingest inspect claude-code \
+  --run "$run" --year-month "$month" --file "$log" --since-ms "$start" --until-ms "$end"
 ```
 
 If the preview passes:
 
 ```sh
-art --repo "$repo" --data-repo "$data" --json ingest claude-code --file "$log" --run "$run" --year-month "$month" --since-ms "$start" --until-ms "$end"
+art --repo "$repo" --data-repo "$data" --json ingest claude-code \
+  --run "$run" --year-month "$month" --file "$log" --since-ms "$start" --until-ms "$end" \
+  --expect-selection "$selection"
 ```
 
 - Restore the bounds saved for this Run and this file. `--run` chooses only where

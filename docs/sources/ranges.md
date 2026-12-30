@@ -21,8 +21,10 @@ selects request groups by step bounds or by time,
 ## Bounds
 
 `--since-ms` and `--until-ms` are times in milliseconds since the Unix epoch,
-both inclusive and each optional. `art ingest inspect` previews the same
-selection that an import with the same bounds makes.
+both inclusive and each optional. A file can grow between preview and import.
+Use a [target-bound preview](../cli-design.md#confirm-a-direct-import)
+and `--expect-selection` to detect changes to the selected evidence,
+including results outside the interval that belong to calls inside it.
 
 Adjacent Runs of one session use bounds that do not overlap, such as
 `--until-ms T-1` for the earlier Run and `--since-ms T` for the later one. The

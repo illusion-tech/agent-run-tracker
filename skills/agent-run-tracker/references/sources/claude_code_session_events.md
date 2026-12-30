@@ -54,8 +54,11 @@ Set `$start` to the `since_ms` of the last listing. If its `until_ms` is not
 null, set `$end` to it and add `--until-ms "$end"` to both commands.
 
 ```sh
-art --json ingest inspect claude-code-events --file "$events" --since-ms "$start"
-art --json ingest claude-code-events --file "$events" --since-ms "$start"
+art --json --repo "$repo" --data-repo "$data" ingest inspect claude-code-events \
+  --run "$run" --year-month "$month" --file "$events" --since-ms "$start"
+art --json --repo "$repo" --data-repo "$data" ingest claude-code-events \
+  --run "$run" --year-month "$month" --file "$events" --since-ms "$start" \
+  --expect-selection "$selection"
 ```
 
 | Field | Check |
