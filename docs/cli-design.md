@@ -1165,6 +1165,9 @@ art run defer --status <STATUS> [--gap-reason <TEXT>] [--known-wait-ms <MS>]
               [--until-ms <MS>] [--expect-run <RUN_ID>]
 ```
 
+- **Work items.** [Link at least one work item](#link-work-items) with
+  `run start --task` or `run link-task --task`. Without one, `defer` fails
+  with `run_without_work_item` and leaves the Run active.
 - **Sources.** Only a Run that holds nothing but Claude Code transcript
   imports (`art ingest claude-code`) can be deferred. The transcript selects a
   range by where each unit starts, so a request that started before the cutoff
@@ -1455,11 +1458,16 @@ measurement and imposes no minimum.
 | `engine-switch` | Check [timeline v5](#collect-a-t3-task-across-engines) for every measured segment. Start another Run on an engine, instance or native session change, including a return. |
 | `compaction` | Inspect a [direct Claude compaction file](sources/claude_code_transcript.md#compaction-calls) separately. In T3, supply the authorized file with `compactionFileIndex` on timeline v5. A Codex marker alone supplies no usage. For [CLI metering](#verified-codex-process-metering) verify a matching rollout. |
 | `incremental-replay` | Reuse the original targets and verify overlapping records. Re-preview after changes. Revisit an active prefix after the turn ends. Manual replay provides no automatic checkpoint. |
-| `defer` | Only [bound direct Claude transcript imports](#defer-the-end) qualify. Another executor can finalize after the files stop growing. A replayable source can still lack this operation. |
+| `defer` | The active Run must link at least one work item (`linked_work_item`) and contain only [bound direct Claude transcript imports](#defer-the-end). Another executor can finalize after the files stop growing. |
 
 For a [direct Claude fork or continuation](sources/claude_code_transcript.md#session-and-anchor),
 set `--since-ms` to the timestamp of the first prompt the new session
 wrote. Check that the range excludes copies even if their `sessionId` changed.
+
+For a [MiniMax Code fork](sources/minimax_code_session_jsonl.md#identity),
+stable IDs deduplicate replays within the same Run. For a separate Run,
+verify that the selected request creation times cover only its own work.
+If inherited records cannot be excluded, skip the import and keep the gap.
 
 For Codex CLI replay, match the original import method. The `direct` row
 applies to the whole execution output with its original `--execution-id`.

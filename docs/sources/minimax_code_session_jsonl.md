@@ -162,8 +162,19 @@ A record is keyed by the upstream ID that survives a rewrite of the history:
 
 Neither the session nor the `message_id` takes part. A compaction rebuilds the
 history with new message IDs, and a fork or a side chat inherits the parent's
-history under its own session ID. The same reply is one record in all of these
-logs, so a log that grows, is rebuilt or is inherited stays idempotent.
+history under its own session ID. Within the same Run, replaying any of
+these logs skips replies and tool calls already recorded.
+
+Stable IDs cannot establish which Run owns a request. A full fork selects
+both inherited and new requests. A separate Run could claim an unrecorded
+parent request. If another Run already owns it, the import fails before
+writing with `record_owned_by_other_run`.
+
+For a separate Run, verify that the [range](#range-import) contains only
+its own records. Preview and import with the same inclusive `--since-ms`
+and `--until-ms` bounds on request creation times (`message.timestamp`).
+If the times cannot reliably separate the work, skip the import and record
+the gap.
 
 ### Pending tools and the last line
 

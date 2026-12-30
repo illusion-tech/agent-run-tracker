@@ -33,8 +33,10 @@ are described on their GitHub Release pages.
   check the engine version against each route. Codex CLI replay distinguishes
   direct imports from verified process metering. T3 Codex queries explain
   when a missing compaction response blocks a launch. Direct Claude
-  transcript queries explain how to exclude copied history. Copilot OTel
-  queries explain how compactions count as ordinary chat requests.
+  transcript queries explain how to exclude copied history. MiniMax Code
+  queries distinguish replay in the same Run from verifying a separate
+  Run's own range. A deferred closure requires a linked work item.
+  Copilot OTel queries explain how compactions count as ordinary chat requests.
 - **Protect a Run from a previous executor's retries** (#200). Supply the
   original `--expect-run <RUN_ID>` to `run end`, `run defer`, `run link-task`,
   `run link-commit` and direct imports that can use the current Run.
