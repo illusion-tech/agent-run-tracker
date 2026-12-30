@@ -21,6 +21,11 @@ pub const CODEX: &str = "openai/codex";
 pub fn claude_message(id: &str) -> PublicAnchor {
     PublicAnchor::derive("art-claude-message-v1", id)
 }
+
+/// Keep native compaction request identifiers off the public T3 ledger.
+pub fn claude_compaction(id: &str) -> PublicAnchor {
+    PublicAnchor::derive("art-claude-compaction-v1", id)
+}
 pub const ANTIGRAVITY_RUNTIME: &str = "google/antigravity";
 
 pub(crate) const MEMBER_KEYS: &[&str] = &[
@@ -159,9 +164,11 @@ impl HostedMember {
                 && self.native_parent.is_none()
                 && self.host_thread != self.root_thread
         } else if self.agent_ref == "root" {
-            self.delegation.is_none()
-                && self.native_parent.is_none()
-                && self.host_thread == self.root_thread
+            // The root of an ART Run can itself be a T3 delegate. Only a
+            // Claude Code timeline records that relation on its own Run.
+            self.native_parent.is_none()
+                && (self.host_thread == self.root_thread) == self.delegation.is_none()
+                && (self.delegation.is_none() || self.runtime_id == CLAUDE)
         } else {
             self.delegation.is_some()
                 && (self.host_thread == self.root_thread) == self.native_parent.is_some()
@@ -195,7 +202,10 @@ impl HostedMember {
                         && self.cli_thread.is_some()
                         && self.response.is_some()
                 }
-                RecordKey::ClaudeTranscript(crate::identity::TranscriptRecord::Message(id)) => {
+                RecordKey::ClaudeTranscript(
+                    crate::identity::TranscriptRecord::Message(id)
+                    | crate::identity::TranscriptRecord::CompactRequest(id),
+                ) => {
                     self.runtime_id == CLAUDE
                         && PublicAnchor::parse(&id).is_ok()
                         && self.agent_ref == "root"
@@ -217,6 +227,21 @@ impl HostedMember {
                 }
                 _ => false,
             }
+    }
+
+    /// The T3 thread that anchors this Run. A delegate that has its own Run
+    /// keeps its own thread. `root_thread` then names the delegating thread.
+    pub(crate) fn run_thread(&self) -> &PublicAnchor {
+        if self.agent_ref == "root" {
+            &self.host_thread
+        } else {
+            &self.root_thread
+        }
+    }
+
+    /// The delegating thread, when this Run records only the delegate.
+    pub(crate) fn delegated_root(&self) -> Option<&PublicAnchor> {
+        (self.agent_ref == "root" && self.delegation.is_some()).then_some(&self.root_thread)
     }
 
     pub(crate) fn native_source(
@@ -429,6 +454,7 @@ pub(crate) fn check_run(
         return Err("host_mismatch");
     }
     let mut declaration = None;
+    let mut parent = false;
     let mut targets = HashSet::new();
     let mut hosts = Vec::new();
     let mut subjects = HashMap::new();
@@ -438,6 +464,9 @@ pub(crate) fn check_run(
         } = &event.payload
         {
             declaration = Some(r.runtime_id.as_str());
+        }
+        if let EventPayload::RunStarted { parent_run_id, .. } = &event.payload {
+            parent = parent_run_id.is_some();
         }
         let Some(m) = member(event) else { continue };
         if subjects.insert(m.subject(), m).is_some() {
@@ -450,6 +479,9 @@ pub(crate) fn check_run(
             return Err("invalid_hosted_member");
         }
         hosts.push((m, target.source_anchor().ok_or("missing_hosted_anchor")?));
+    }
+    if !parent && hosts.iter().any(|(m, _)| m.delegated_root().is_some()) {
+        return Err("invalid_delegation");
     }
     let root = check_host_sources(
         declaration,
@@ -516,10 +548,11 @@ pub(crate) fn check_host_sources<'a>(
             &m.cli_thread,
             anchor,
             &m.delegation,
+            &m.root_thread,
         );
         if root
-            .replace(&m.root_thread)
-            .is_some_and(|r| r != &m.root_thread)
+            .replace(m.run_thread())
+            .is_some_and(|r| r != m.run_thread())
             || agents
                 .insert(agent, context)
                 .is_some_and(|old| old != context)

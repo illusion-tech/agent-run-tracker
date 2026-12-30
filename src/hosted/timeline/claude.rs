@@ -1,9 +1,10 @@
 //! T3 exposes several native references to one Claude Code message. Resolve
 //! them before dropping child records, then let the transcript adapter fold
 //! all blocks of each proved message. This is never an inventory of the turn.
-use super::{Item, Reason, antigravity::decode_uri};
+use super::{Item, Reason, uri};
 use agent_run_tracker::{
     adapters::claude_transcript,
+    identity::{RecordKey, TranscriptRecord},
     schema::{EventEnvelope, EventPayload, MetricScope},
 };
 use serde_json::Value;
@@ -34,7 +35,7 @@ fn uuid(id: &str) -> bool {
 }
 
 fn reference(item: &Item) -> Option<(String, Key)> {
-    let native = decode_uri(
+    let native = uri::decode(
         item.item_id
             .strip_prefix("turn-item:provider:claudeAgent:native-item:")?,
     )?;
@@ -186,13 +187,101 @@ pub(super) fn session(raw: &str, items: &[&Item]) -> Result<String, Reason> {
     Ok(selection(raw, items)?.session)
 }
 
+fn parse_log(raw: &str) -> Result<Vec<Value>, Reason> {
+    raw.trim_start_matches('\u{feff}')
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).map_err(|_| Reason::Native))
+        .collect()
+}
+
+pub(super) struct Selected {
+    pub events: Vec<EventEnvelope>,
+    pub pending: usize,
+    pub compactions: usize,
+    /// Boundaries inside or next to this launch without an attributed call.
+    pub missing_compactions: usize,
+}
+
+/// Attribute a call only when the launch encloses it on both sides. Its
+/// boundary lies between two matched messages of this launch, it names the
+/// root of the segment that this boundary closes, and it ran between them.
+/// A boundary at the edge of the launch can belong to a neighbor.
+fn compactions(
+    lines: &[(usize, Value)],
+    selected: &HashSet<String>,
+    session: &str,
+    log: Option<&[Value]>,
+) -> Result<(HashSet<String>, usize), Reason> {
+    let rows: Vec<_> = lines.iter().map(|(_, row)| row).collect();
+    let calls = match log {
+        Some(records) => {
+            if !claude_transcript::is_compaction_log_of(records, session) {
+                return Err(Reason::Session);
+            }
+            claude_transcript::answered_compactions(records, session).ok_or(Reason::Native)?
+        }
+        None => vec![],
+    };
+    let boundaries = claude_transcript::compaction_boundaries(&rows);
+    if boundaries.is_empty() {
+        return Ok((HashSet::new(), 0));
+    }
+    // A precomputed summary may start several messages before its boundary.
+    // Never extend that window across a message of another launch.
+    let mut first = None;
+    let mut messages = Vec::new();
+    for (at, row) in rows.iter().enumerate() {
+        if row["type"] == "assistant" && root(row) {
+            let id = row["message"]["id"].as_str();
+            if id.is_some_and(|id| selected.contains(id)) {
+                first.get_or_insert(at);
+            } else {
+                first = None;
+            }
+            messages.push((at, id, first));
+        }
+    }
+    let mut requests = HashSet::new();
+    let mut missing = 0;
+    for (at, segment) in boundaries {
+        let split = messages.partition_point(|(pos, ..)| *pos < at);
+        let left = messages[..split].last().filter(|m| m.2.is_some());
+        let right = messages[split..].first().filter(|m| m.2.is_some());
+        if left.is_none() && right.is_none() {
+            continue;
+        }
+        let window = left
+            .zip(right)
+            .and_then(|(&(.., before, first), &(next, after, _))| {
+                let from = claude_transcript::timestamp(rows[first?])?;
+                let boundary = claude_transcript::timestamp(rows[at])?;
+                let to = claude_transcript::timestamp(rows[next])?;
+                (before != after && boundary <= to).then_some(from..=boundary)
+            });
+        let mut enclosed = calls.iter().filter(|call| {
+            segment.is_some()
+                && call.root == segment
+                && window.as_ref().is_some_and(|w| {
+                    w.contains(&call.started_at_ms) && w.contains(&call.ended_at_ms)
+                })
+        });
+        match (enclosed.next(), enclosed.next()) {
+            (Some(call), None) if requests.insert(call.request.clone()) => (),
+            _ => missing += 1,
+        }
+    }
+    Ok((requests, missing))
+}
+
 pub(super) fn select(
     run: &str,
     producer: &str,
     raw: &str,
     items: &[&Item],
     ended: bool,
-) -> Result<(Vec<EventEnvelope>, usize), Reason> {
+    log: Option<&str>,
+) -> Result<Selected, Reason> {
     let Selection {
         session,
         selected,
@@ -221,7 +310,24 @@ pub(super) fn select(
         .len()
         .checked_sub(events.len())
         .ok_or(Reason::Response)?;
-    Ok((events, pending))
+    let log = log.map(parse_log).transpose()?;
+    let (requests, missing_compactions) = compactions(&lines, &selected, &session, log.as_deref())?;
+    if let Some(log) = log.filter(|_| !requests.is_empty()) {
+        let log: Vec<_> = log.into_iter().enumerate().collect();
+        let calls = claude_transcript::parse(run, producer, Some(&session), false, &log)
+            .map_err(|_| Reason::Native)?;
+        events.extend(calls.into_iter().filter(|event| {
+            matches!(RecordKey::decode(&event.ingest_event_id),
+                Ok(RecordKey::ClaudeTranscript(TranscriptRecord::CompactRequest(id)))
+                if requests.contains(&id))
+        }));
+    }
+    Ok(Selected {
+        events,
+        pending,
+        compactions: requests.len(),
+        missing_compactions,
+    })
 }
 
 #[cfg(test)]
@@ -262,7 +368,7 @@ mod tests {
             .map(Value::to_string)
             .collect::<Vec<_>>()
             .join("\n");
-        select("sample", "producer", &raw, items, false).map(|(events, _)| events)
+        select("sample", "producer", &raw, items, false, None).map(|s| s.events)
     }
 
     #[test]
@@ -379,7 +485,8 @@ mod tests {
                 "producer",
                 "{}",
                 &[&item("dynamic_tool", "toolu_7")],
-                false
+                false,
+                None
             ),
             Err(Reason::Native)
         ));

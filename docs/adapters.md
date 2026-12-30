@@ -21,11 +21,13 @@ directory discovery.
 | Runtime ID | File for [`art ingest t3`](cli-design.md#collect-a-t3-task-across-engines) | Other supported selections |
 | --- | --- | --- |
 | `openai/codex` | Native session JSONL and matching T3 activity | [One root turn](cli-design.md#select-a-codex-turn-from-t3) or a [verified launch](cli-design.md#import-a-verified-launch) |
-| `anthropic/claude-code` | Main session transcript | Use the task timeline even for one segment. |
+| `anthropic/claude-code` | Main session transcript and, with separate authorization, the compaction log | Use the timeline even for one segment. Import a [delegated thread](cli-design.md#delegated-claude-code-threads) on its own Run. |
 | `google/antigravity` | Planner transcript and, when needed, the full transcript and [ACP server log](sources/antigravity_transcript.md#steps) | [Verified launch](cli-design.md#import-a-verified-launch) |
 
-Check `sources[].timeline.schema_version = 5` for all three. For Antigravity
-with ACP receipts also check `timeline.acp_log_index`. Timeline and launch
+Check `sources[].timeline.schema_version = 5` for all three. For Claude
+Code check `timeline.delegation` and `timeline.compaction_file_index` before
+using those options. For Antigravity with ACP receipts also check
+`timeline.acp_log_index`. Timeline and launch
 versions describe the private inputs. Public records use schema v3.
 
 For [guarded imports](cli-design.md#guarded-t3-imports), read

@@ -400,6 +400,8 @@ pub(super) fn execute(
                     value["ranges"]=json!([]);
                     value["required_args"]=json!(["--run","--file","--evidence-file"]);
                     value["guidance"]=json!(opts.lang.text("host-timeline"));
+                    value["timeline"]["compaction_file_index"]=json!("enclosed_answered_calls");
+                    value["timeline"]["delegation"]=json!("own_run_with_parent");
                     value["version_target"]=serde_json::Value::Null;
                     value["version_source"]=serde_json::Value::Null;
                 }

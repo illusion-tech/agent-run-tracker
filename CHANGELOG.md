@@ -14,6 +14,17 @@ are described on their GitHub Release pages.
   ART checks the parent and child headers and counts only the child's
   selected requests and tools. A missing compaction response leaves a
   gap until the child response is imported.
+- **Import T3 threads with escaped IDs** (#198). T3 encodes the thread
+  inside a launch ID. ART compared the raw text, so threads of delegated
+  tasks failed with `unverified_t3_item`. The single-turn and timeline
+  imports now check the exact ID that T3 builds, for all three engines.
+- **Keep delegated Claude Code work apart from its parent** (#198). A
+  delegated thread is imported on its own Run with its parent, its actual
+  engine and the delegation evidence. Its requests never count as work of
+  the parent thread.
+- **Count Claude Code compactions in T3 imports** (#198). Supply the
+  session's compaction log to count each call that a launch encloses.
+  `missing_compactions` shows the ones that remain unattributed.
 
 ### Upgrading
 
@@ -22,6 +33,16 @@ are described on their GitHub Release pages.
   remain readable without migration. Check for
   `guarded_import.native_child_history`, then preview the original log
   again using the [child's inclusive boundary](docs/sources/codex_desktop_jsonl.md#inherited-native-child-history).
+- Preview rejected threads again with the T3 identifiers unchanged.
+  Existing references and replays of ordinary threads stay the same.
+- A `thread:delegated-task:` thread with Claude Code launches needs
+  `delegation` and a Run started with `--parent`. Publish the registered
+  T3 parent first or include it with the child.
+- Upgrade the validator of the data repository before you publish
+  delegated Claude Code Runs or hosted compactions. ART 0.12.1 and
+  earlier reject these records. Writers rebuild the local claim catalog
+  at version 22 to prevent a direct import from duplicating a hosted
+  compaction or vice versa.
 
 ## 0.12.1
 

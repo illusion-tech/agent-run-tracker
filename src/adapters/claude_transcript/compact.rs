@@ -36,6 +36,8 @@ pub(super) struct LogCall {
     pub answered: Option<i64>,
     /// The root of the segment it summarized, if it names one.
     pub root: Option<String>,
+    /// The upstream request ID, once the call ended with one.
+    pub request: Option<String>,
 }
 
 /// The calls of `session` in a compaction log; `None` when the import would
@@ -55,6 +57,9 @@ pub(super) fn session_calls(records: &[Value], session: &str) -> Option<Vec<LogC
             .map(|Call { sent, came, .. }| LogCall {
                 digest: call_digest(sent.uuid),
                 start: sent.start,
+                request: came
+                    .as_ref()
+                    .and_then(|(_, came)| came.request.map(str::to_owned)),
                 answered: came
                     .filter(|(_, came)| came.status == RunStatus::Succeeded)
                     .map(|(_, came)| came.end),

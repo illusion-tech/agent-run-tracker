@@ -159,7 +159,7 @@ impl Change {
 }
 
 pub(crate) fn needs_graph<'a>(
-    mut held: impl Iterator<Item = &'a EventEnvelope>,
+    held: impl Iterator<Item = &'a EventEnvelope>,
     incoming: impl Iterator<Item = &'a EventEnvelope>,
 ) -> bool {
     let mut member = false;
@@ -174,18 +174,28 @@ pub(crate) fn needs_graph<'a>(
         }
         member |= crate::execution::member(e).is_some();
     }
-    (member || position)
-        && held.any(|e| {
-            (position && change(e).is_some())
-                || (member
-                    && matches!(
-                        e.payload,
-                        EventPayload::RunStarted {
-                            parent_run_id: Some(_),
-                            ..
-                        }
-                    ))
-        })
+    if !member && !position {
+        return false;
+    }
+    let mut measured = false;
+    for e in held {
+        if (position && change(e).is_some())
+            || (member
+                && matches!(
+                    e.payload,
+                    EventPayload::RunStarted {
+                        parent_run_id: Some(_),
+                        ..
+                    }
+                ))
+        {
+            return true;
+        }
+        measured |= crate::execution::member(e).is_some();
+    }
+    // A child may have identified this Run's thread before the first
+    // measurement of the parent. Later members must keep that same thread.
+    member && !measured
 }
 
 /// Apply the same delegation preconditions before the first segment
@@ -319,6 +329,9 @@ pub(crate) struct Header {
     t3: bool,
     pub(crate) runtime: Option<String>,
     root: Option<PublicAnchor>,
+    /// The T3 thread that delegated this whole Run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delegator: Option<PublicAnchor>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -384,7 +397,15 @@ impl Run {
     }
 
     pub fn changed(&self) -> bool {
-        !self.evidence.is_empty() || !self.results.is_empty() || !self.responses.is_empty()
+        self.header.delegator.is_some()
+            || !self.evidence.is_empty()
+            || !self.results.is_empty()
+            || !self.responses.is_empty()
+    }
+
+    pub(crate) fn delegating_parent(&self) -> Option<&str> {
+        self.header.delegator.as_ref()?;
+        self.header.parent.as_deref()
     }
 
     pub fn runtime_for(&self, id: &str) -> Option<String> {
@@ -688,7 +709,10 @@ impl Run {
             EventPayload::ExecutionEvidence {
                 fact: ExecutionFact::HostedMember(m),
             } => {
-                self.header.root = Some(m.root_thread.clone());
+                self.header.root = Some(m.run_thread().clone());
+                if let Some(thread) = m.delegated_root() {
+                    self.header.delegator = Some(thread.clone());
+                }
                 self.subjects.insert(m.subject(), m.record_id.clone());
                 if let Ok(RecordKey::CodexDesktop { anchor, .. }) = RecordKey::decode(&m.record_id)
                 {
@@ -851,6 +875,25 @@ impl Graph {
     pub fn check(&self) -> Result<()> {
         self.work.check(&self.headers)?;
         crate::registration::check(&self.headers, &self.tasks)?;
+        // Siblings must agree even before the parent's first measurement.
+        let mut parents = BTreeMap::new();
+        for (id, child) in &self.headers {
+            let Some(thread) = &child.delegator else {
+                continue;
+            };
+            let owner = child.parent.as_ref().ok_or("invalid_delegation")?;
+            let parent = self.headers.get(owner).ok_or("missing_member_endpoint")?;
+            if !parent.t3
+                || parent.start.is_none()
+                || parent.root.as_ref().is_some_and(|t| t != thread)
+                || parents
+                    .insert(owner, thread)
+                    .is_some_and(|old| old != thread)
+            {
+                return Err("invalid_member_endpoint");
+            }
+            self.check_ancestry(id)?;
+        }
         let mut threads = BTreeMap::new();
         for (owner, edge) in &self.edges {
             let d = &edge.proof;
@@ -869,14 +912,19 @@ impl Graph {
             {
                 return Err("invalid_member_endpoint");
             }
-            let mut seen = BTreeSet::new();
-            let mut current = Some(&d.target_run);
-            while let Some(id) = current {
-                if !seen.insert(id) {
-                    return Err("member_delegation_cycle");
-                }
-                current = self.headers.get(id).and_then(|h| h.parent.as_ref());
+            self.check_ancestry(&d.target_run)?;
+        }
+        Ok(())
+    }
+
+    fn check_ancestry(&self, child: &str) -> Result<()> {
+        let mut seen = BTreeSet::new();
+        let mut current = Some(child);
+        while let Some(id) = current {
+            if !seen.insert(id) {
+                return Err("member_delegation_cycle");
             }
+            current = self.headers.get(id).and_then(|h| h.parent.as_deref());
         }
         Ok(())
     }

@@ -1016,6 +1016,13 @@ fn run_state(bytes: &[u8]) -> (bool, Vec<String>, bool) {
                     links.push(task.to_owned());
                 }
             }
+            Some("execution_evidence")
+                if value["fact"]["kind"] == "hosted_member"
+                    && value["fact"]["agent_ref"] == "root"
+                    && !value["fact"]["delegation"].is_null() =>
+            {
+                changed = true;
+            }
             Some("execution_evidence") if value["fact"]["kind"] == "member_change" => {
                 changed = true;
                 if let Ok(event) = serde_json::from_value::<crate::schema::EventEnvelope>(value)

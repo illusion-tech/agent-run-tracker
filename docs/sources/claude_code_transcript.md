@@ -24,7 +24,9 @@ coverage. Hosted requests have derived message keys and reserve the
 corresponding direct claims. Never import the same message through both
 paths. Later guarded snapshots can supply missing usage fields on
 the same verified message. Zero is evidence. Conflicting amounts remain
-disputed. The remaining instructions describe direct imports.
+disputed. The session's compaction log can join the same import as a second
+authorized file, [bound to the launch by its boundary](../cli-design.md#collect-a-t3-task-across-engines).
+The remaining instructions describe direct imports.
 
 Every direct import also writes [coverage proofs](#coverage-proof), which carry
 `claude-code-transcript-0.3`.

@@ -87,8 +87,9 @@ backfill and replay even when the missing turn later proves to belong
 to that same session. A previously measured middle launch remains valid
 when the host later omits its file. Preserve the earlier Run IDs and
 their months. Only use this procedure for one
-continuous task interval on the root thread. Handle delegated work with
-its own launch evidence.
+continuous task interval on one thread. Import a delegated Claude Code
+thread [on its own Run](#collect-a-delegated-claude-code-thread). Handle
+other delegated work with its own launch evidence.
 
 1. From a fresh `t3_thread_read` obtain `thread.threadId`, `thread.runCount`,
    `thread.activeRunId` and `recentRuns`. Set `view: "activity"`,
@@ -110,7 +111,12 @@ its own launch evidence.
    matching completed item as described below. For Claude Code pass
    the main transcript, including messages with only tool or thinking
    blocks and server search results. Check `pending_requests` for an
-   unsettled last message. For Antigravity use the native conversation's transcript
+   unsettled last message. If `missing_compactions` is not zero, ask for
+   permission to read the session's compaction log
+   (`subagents/model-calls/calls.jsonl.record`). Check for
+   `timeline.compaction_file_index`, pass the log as another `--file` and
+   set `compactionFileIndex`. Without permission or an unambiguous match
+   keep the gap. For Antigravity use the native conversation's transcript
    with matching planner tool IDs. For ACP without matching IDs, use
    `transcript_full.jsonl` and pass the authorized ACP server log as
    another `--file`. Check for `timeline.acp_log_index` and set
@@ -169,9 +175,9 @@ function taskProof(view, pages, artRun, first, last, bindings, previous) {
   for (const r of [...launches.values()].sort((a, b) => a.ordinal - b.ordinal)) {
     const { runId, ordinal, status, providerInstanceId } = r
     if (ordinal < first || ordinal > last) continue
-    const { driverKind, fileIndex, itemId, steps, acpLogIndex } = bindings.get(ordinal) ?? {}
+    const { driverKind, fileIndex, itemId, steps, acpLogIndex, compactionFileIndex } = bindings.get(ordinal) ?? {}
     const driver = driverKind ?? providerInstanceId
-    recentRuns.push({ runId, ordinal, status, providerInstanceId, driverKind, fileIndex, steps, acpLogIndex })
+    recentRuns.push({ runId, ordinal, status, providerInstanceId, driverKind, fileIndex, steps, acpLogIndex, compactionFileIndex })
     if (fileIndex === undefined) continue
     const rows = [...all.values()].filter(i => i.runId === runId &&
       i.itemId.startsWith("turn-item:provider:" + driver + ":native-item:"))
@@ -238,6 +244,30 @@ launches only. It checks overlaps against the fresh header and rebuilds
 file indexes from the current bindings. Discard raw activity pages and
 file contents. If launch headers were lost, include the missing ordinals
 in the requested range. Report the gap until evidence is available.
+
+### Collect a delegated Claude Code thread
+
+Check for `timeline.delegation = "own_run_with_parent"`. If it is absent,
+preserve the gap. Register the child with `run start --parent "$parent"`,
+runtime `anthropic/claude-code` and its actual role, such as `review`.
+Then build `taskProof` from the delegated thread and add this object to the
+result:
+
+```js
+delegation: { delegationId, parentThreadId, childThreadId: threadId }
+```
+
+Use the issuing thread's delegation receipt. Copy its `taskId` as
+`delegationId` and check its `childThreadId` and the issuing thread against
+the child's `threadId` and `parentThreadId`. Copy every T3 identifier
+unchanged, including `%` escapes. Never infer a relation from the thread
+name, a model or matching amounts. If evidence is missing, leave the work
+out and report the gap.
+
+Check `delegated`, `pending_requests`, `compactions` and `missing_compactions`
+in the preview. Verify the same `request_set_sha256` and observed usage
+after writing. The requests belong to the child Run. The parent must be
+registered in the same dataset and published first or with the child.
 
 ### Collect a T3 Codex turn
 

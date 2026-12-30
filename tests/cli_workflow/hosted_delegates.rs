@@ -1,0 +1,585 @@
+//! #198. Synthetic T3 threads whose names need URI escapes, delegated
+//! Claude Code work in its own Run and adjacent compaction logs.
+use super::*;
+
+const TASK_THREAD: &str = "thread:delegated-task:command%3Aprivate-1";
+const MSG: &str = "private-main.jsonl";
+const LOG: &str = "private-calls.jsonl";
+
+/// Keep the expected encodings literal, independent of the implementation.
+const THREADS: [(&str, &str); 5] = [
+    ("demo", "demo"),
+    ("child:demo", "child%3Ademo"),
+    ("child:demo%2F1", "child%3Ademo%252F1"),
+    ("half%", "half%25"),
+    (
+        TASK_THREAD,
+        "thread%3Adelegated-task%3Acommand%253Aprivate-1",
+    ),
+];
+
+fn rethread(proof: &Value, raw: &str, encoded: &str) -> Value {
+    let text = proof.to_string().replace(
+        &format!("run:thread:{ROOT}:"),
+        &format!("run:thread:{encoded}:"),
+    );
+    let mut p: Value = serde_json::from_str(&text).unwrap();
+    p["thread"]["threadId"] = json!(raw);
+    p
+}
+
+fn child_run(w: &Workspace, parent: Option<&str>) -> String {
+    let task = work_item("one");
+    let mut args = vec![
+        "start",
+        "--harness",
+        T3,
+        "--runtime",
+        CC,
+        "--role",
+        "review",
+        "--year-month",
+        MONTH,
+        "--task",
+        &task,
+    ];
+    if let Some(id) = parent {
+        args.extend(["--parent", id]);
+    }
+    let id = success(w.run(&w.tree, &args))["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    success(w.run(&w.tree, &["end", "--status", "succeeded"]));
+    id
+}
+
+/// One completed launch with two messages around a compaction. The first
+/// message has two blocks.
+fn delegate(run: &str, thread: (&str, &str)) -> Value {
+    let id = format!("run:thread:{}:ordinal:1", thread.1);
+    let item = |kind: &str, native: &str| {
+        json!({"runId":id, "type":kind,
+            "itemId":format!("turn-item:provider:claudeAgent:native-item:{native}")})
+    };
+    json!({
+        "schema_version":5, "run_id":run,
+        "thread":{"threadId":thread.0, "activeRunId":null, "runCount":1},
+        "fromOrdinal":1, "toOrdinal":1,
+        "recentRuns":[{"ordinal":1, "runId":id, "status":"completed",
+            "providerInstanceId":"claudeAgent", "fileIndex":0}],
+        "items":[
+            item("assistant_message", "msg_private-a%3Atext%3A0"),
+            item("dynamic_tool", "toolu_private-a"),
+            item("assistant_message", "msg_private-b%3Atext%3A0")
+        ],
+        "delegation":{"delegationId":"private-delegation", "parentThreadId":ROOT,
+            "childThreadId":thread.0}
+    })
+}
+
+fn message(id: &str, second: u32, content: Value, input: u64) -> Value {
+    json!({"type":"assistant", "uuid":format!("private-{id}-{second}"), "parentUuid":"private-x",
+        "sessionId":"private-cc", "version":"2.1.358",
+        "timestamp":format!("2026-12-04T02:00:{second:02}Z"),
+        "message":{"id":id, "role":"assistant", "model":"claude-opus-4-6",
+            "content":[content], "stop_reason":"end_turn",
+            "usage":{"input_tokens":input, "cache_read_input_tokens":0,
+                     "cache_creation_input_tokens":0, "output_tokens":10}}})
+}
+
+fn boundary(uuid: &str, second: u32) -> Value {
+    json!({"type":"system", "subtype":"compact_boundary", "uuid":uuid, "parentUuid":null,
+        "sessionId":"private-cc", "version":"2.1.358",
+        "timestamp":format!("2026-12-04T02:00:{second:02}Z")})
+}
+
+fn transcript() -> Vec<Value> {
+    vec![
+        json!({"type":"user", "uuid":"private-seg", "parentUuid":null, "sessionId":"private-cc",
+            "version":"2.1.358", "timestamp":"2026-12-04T02:00:00Z",
+            "message":{"content":"private-prompt"}}),
+        message(
+            "msg_private-a",
+            10,
+            json!({"type":"text","text":"private"}),
+            100,
+        ),
+        message(
+            "msg_private-a",
+            11,
+            json!({"type":"tool_use","id":"toolu_private-a","name":"Read","input":{}}),
+            100,
+        ),
+        boundary("private-seg-2", 20),
+        message(
+            "msg_private-b",
+            30,
+            json!({"type":"text","text":"private"}),
+            40,
+        ),
+    ]
+}
+
+fn call(id: &str, root: &str, from: u32, to: u32) -> [Value; 2] {
+    let row = |uuid: String, parent: Value, second: u32, body: Value| {
+        let mut attachment = json!({"type":"model_call", "source":"compact"});
+        attachment
+            .as_object_mut()
+            .unwrap()
+            .extend(body.as_object().unwrap().clone());
+        json!({"type":"attachment", "agentId":"model-calls", "isSidechain":true,
+            "uuid":uuid, "parentUuid":parent, "sessionId":"private-cc", "version":"2.1.358",
+            "timestamp":format!("2026-12-04T02:00:{second:02}Z"), "attachment":attachment})
+    };
+    let sent = format!("private-sent-{id}");
+    [
+        row(
+            sent.clone(),
+            Value::Null,
+            from,
+            json!({"sent":{"model":"claude-opus-4-6",
+            "output_config":{"effort":"high"}, "from":{"runs":[{"first":root}]}}}),
+        ),
+        row(
+            format!("private-came-{id}"),
+            json!(sent),
+            to,
+            json!({"came":{
+            "requestId":format!("req_private-{id}"), "isAnswered":true, "isAborted":false,
+            "stop_reason":"end_turn", "usage":{"input_tokens":7, "output_tokens":3,
+            "cache_read_input_tokens":0, "cache_creation_input_tokens":0}}}),
+        ),
+    ]
+}
+
+fn save(w: &Workspace, name: &str, rows: &[Value]) {
+    let text: String = rows.iter().map(|r| format!("{r}\n")).collect();
+    fs::write(w.tree.join(name), text).unwrap();
+}
+
+/// A parent Run on `ROOT` and a child Run that names it.
+fn family(label: &str) -> (Workspace, String, [String; 1]) {
+    let (w, parent) = started(label);
+    success(w.run(&w.tree, &["end", "--status", "succeeded"]));
+    let child = child_run(&w, Some(&parent));
+    save(&w, MSG, &transcript());
+    save(&w, LOG, &call("one", "private-seg", 12, 19));
+    (w, parent, [child])
+}
+
+fn authorized(mut proof: Value) -> Value {
+    proof["recentRuns"][0]["compactionFileIndex"] = json!(1);
+    proof
+}
+
+#[test]
+fn escaped_threads_import_every_engine_and_reject_other_encodings() {
+    // One workspace per spelling would only repeat the setup. A preview
+    // stores nothing, so one fixture serves all threads.
+    let (w, runs, full) = fixture("delegate-encoding");
+    let codex_only = {
+        let mut p = full.clone();
+        p["toOrdinal"] = json!(1);
+        p["recentRuns"].as_array_mut().unwrap().truncate(1);
+        p["items"].as_array_mut().unwrap().truncate(1);
+        p
+    };
+    let base = success(ingest(&w, &runs, &full, &FILES, None));
+    for (raw, encoded) in &THREADS[..4] {
+        let p = rethread(&full, raw, encoded);
+        let dry = success(ingest(&w, &runs, &p, &FILES, None));
+        assert_eq!(dry["turns"], base["turns"], "{raw}");
+    }
+    for (raw, wrong) in [
+        ("child:demo", "child:demo"),
+        ("child:demo", "child%3ademo"),
+        ("child:demo", "child%253Ademo"),
+        ("child:demo%2F1", "child%3Ademo%2F1"),
+        ("demo", "dem%6F"),
+        ("demo", "child%3Ademo"),
+    ] {
+        for (runs, proof) in [(&runs[..], &full), (&runs[..1], &codex_only)] {
+            let p = rethread(proof, raw, wrong);
+            reject(ingest(&w, runs, &p, &FILES, None), "unverified_t3_item");
+        }
+    }
+    let mut p = rethread(&full, "child:demo", "child%3Ademo");
+    p["recentRuns"][1]["runId"] = json!("run:thread:child%3Ademo:ordinal:3");
+    reject(ingest(&w, &runs, &p, &FILES, None), "unverified_t3_item");
+    // An activity item of another thread cannot attach to the same ordinal.
+    let mut p = rethread(&full, "child:demo", "child%3Ademo");
+    p["items"][1]["runId"] = json!("run:thread:child%2Fdemo:ordinal:2");
+    reject(ingest(&w, &runs, &p, &FILES, None), "unverified_t3_item");
+}
+
+#[test]
+fn escaped_threads_persist_replay_and_keep_ordinary_references() {
+    let (w, runs, full) = fixture("delegate-replay");
+    success(w.run(&w.tree, &["end", "--status", "succeeded"]));
+    let p = rethread(&full, "child:demo%2F1", "child%3Ademo%252F1");
+    let dry = success(ingest(&w, &runs, &p, &FILES, None));
+    let token = dry["selection"].as_str();
+    success(ingest(&w, &runs, &p, &FILES, token));
+    let saved = snapshot(&w, &runs);
+    assert_eq!(
+        success(ingest(&w, &runs, &p, &FILES, token))["events_written"],
+        0
+    );
+    assert_eq!(snapshot(&w, &runs), saved);
+    // The public reference digests exactly the host identifier.
+    let reference = |id: &str| {
+        agent_run_tracker::identity::PublicAnchor::derive("art-t3-run-v1", id).to_string()
+    };
+    for (n, text) in saved.iter().enumerate() {
+        let id = format!("run:thread:child%3Ademo%252F1:ordinal:{}", n + 1);
+        assert!(text.contains(&reference(&id)));
+    }
+    observed(&w, &runs, 4, 1200, 350);
+
+    let (w, runs, full) = fixture("delegate-ordinary");
+    let dry = success(ingest(&w, &runs, &full, &FILES, None));
+    success(ingest(&w, &runs, &full, &FILES, dry["selection"].as_str()));
+    for (n, text) in snapshot(&w, &runs).iter().enumerate() {
+        assert!(text.contains(&reference(&format!("run:thread:{ROOT}:ordinal:{}", n + 1))));
+    }
+}
+
+#[test]
+fn a_delegated_review_keeps_its_parent_without_joining_the_parent_thread() {
+    let (w, parent, runs) = family("delegate-review");
+    let p = delegate(&runs[0], THREADS[4]);
+    let files = [MSG];
+    let dry = success(ingest(&w, &runs, &p, &files, None));
+    let turn = &dry["turns"][0];
+    assert_eq!(turn["requests"], 2);
+    assert_eq!(turn["delegated"], true);
+    assert_eq!(turn["observed_usage"]["input_tokens"], 140);
+    // The unread log leaves a visible gap and no guessed usage.
+    assert_eq!(turn["compactions"], 0);
+    assert_eq!(turn["missing_compactions"], 1);
+    let token = dry["selection"].as_str();
+    success(ingest(&w, &runs, &p, &files, token));
+    assert_eq!(
+        success(ingest(&w, &runs, &p, &files, token))["events_written"],
+        0
+    );
+    let text = snapshot(&w, &runs).remove(0);
+    assert!(!text.contains("private-") && !text.contains("sel_"));
+    success(command(&w, &["validate"]));
+    success(command(&w, &["sync", "rebuild"]));
+    let report = success(command(
+        &w,
+        &["report", "task", &work_item("one"), "--members"],
+    ));
+    assert!(report["total_tokens"].is_null());
+    assert_eq!(report["observed_input_tokens"], 140);
+    let members = report["member_work"]["members"].as_array().unwrap();
+    assert_eq!(members.len(), 2);
+    for m in members {
+        assert_eq!(m["storing_run"], runs[0].as_str());
+        assert_eq!(m["agent"]["value"]["agent"], format!("{}:root", runs[0]));
+        assert_eq!(m["runtime"], CC);
+        assert_eq!(m["declared_role"], "review");
+    }
+    let start: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+    assert_eq!(start["parent_run_id"], parent.as_str());
+    let member = text
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|e| e["fact"]["kind"] == "hosted_member")
+        .unwrap();
+    let thread = |id: &str| {
+        agent_run_tracker::identity::PublicAnchor::derive("art-t3-thread-v1", id).to_string()
+    };
+    assert_eq!(member["fact"]["root_thread"], thread(ROOT));
+    assert_eq!(member["fact"]["host_thread"], thread(TASK_THREAD));
+    assert!(member["fact"]["delegation"].is_string());
+}
+
+#[test]
+fn a_delegate_needs_matching_evidence_and_a_parent_run() {
+    let (w, parent, runs) = family("delegate-evidence");
+    let good = delegate(&runs[0], THREADS[4]);
+    let before = snapshot(&w, &runs);
+    let mut missing = good.clone();
+    missing.as_object_mut().unwrap().remove("delegation");
+    let mut cases = vec![missing];
+    for (field, value) in [
+        ("childThreadId", json!("private-other")),
+        ("parentThreadId", json!(TASK_THREAD)),
+        ("parentThreadId", json!("")),
+        ("delegationId", json!(" ")),
+    ] {
+        let mut p = good.clone();
+        p["delegation"][field] = value;
+        cases.push(p);
+    }
+    let mut p = good.clone();
+    p["recentRuns"][0]["providerInstanceId"] = json!("codex");
+    cases.push(p);
+    for p in &cases {
+        reject(ingest(&w, &runs, p, &[MSG], None), "invalid_delegation");
+    }
+    let orphan = [child_run(&w, None)];
+    let mut p = good.clone();
+    p["run_id"] = json!(orphan[0]);
+    reject(ingest(&w, &orphan, &p, &[MSG], None), "invalid_delegation");
+    // Once the parent's own thread is known, the evidence must name it.
+    fs::write(w.tree.join(FILES[0]), codex_log(1)).unwrap();
+    let mut own = projection(&parent);
+    own["toOrdinal"] = json!(1);
+    own["thread"]["runCount"] = json!(1);
+    own["recentRuns"].as_array_mut().unwrap().truncate(1);
+    own["items"].as_array_mut().unwrap().truncate(1);
+    let target = [parent];
+    let dry = success(ingest(&w, &target, &own, &FILES[..1], None));
+    success(ingest(
+        &w,
+        &target,
+        &own,
+        &FILES[..1],
+        dry["selection"].as_str(),
+    ));
+    let mut p = good.clone();
+    p["delegation"]["parentThreadId"] = json!("private-stranger");
+    reject(
+        ingest(&w, &runs, &p, &[MSG], None),
+        "invalid_member_endpoint",
+    );
+    assert_eq!(snapshot(&w, &runs), before);
+    let dry = success(ingest(&w, &runs, &good, &[MSG], None));
+    success(ingest(&w, &runs, &good, &[MSG], dry["selection"].as_str()));
+    success(command(&w, &["validate"]));
+    success(command(&w, &["sync", "rebuild"]));
+}
+
+#[test]
+fn the_first_parent_measurement_must_agree_with_an_existing_child() {
+    let (w, parent, runs) = family("delegate-parent-later");
+    let p = delegate(&runs[0], THREADS[4]);
+    let dry = success(ingest(&w, &runs, &p, &[MSG], None));
+    success(ingest(&w, &runs, &p, &[MSG], dry["selection"].as_str()));
+
+    fs::write(w.tree.join(FILES[0]), codex_log(1)).unwrap();
+    let mut own = projection(&parent);
+    own["toOrdinal"] = json!(1);
+    own["thread"]["runCount"] = json!(1);
+    own["recentRuns"].as_array_mut().unwrap().truncate(1);
+    own["items"].as_array_mut().unwrap().truncate(1);
+    let target = [parent];
+    let before = snapshot(&w, &target);
+    let wrong = rethread(&own, "other", "other");
+    reject(
+        ingest(&w, &target, &wrong, &FILES[..1], None),
+        "invalid_member_endpoint",
+    );
+    assert_eq!(snapshot(&w, &target), before);
+    let dry = success(ingest(&w, &target, &own, &FILES[..1], None));
+    success(ingest(
+        &w,
+        &target,
+        &own,
+        &FILES[..1],
+        dry["selection"].as_str(),
+    ));
+    success(command(&w, &["validate"]));
+    success(command(&w, &["sync", "rebuild"]));
+}
+
+#[test]
+fn a_delegate_depends_on_the_registered_parent_in_the_dataset_and_at_publication() {
+    let (w, parent, runs) = family("delegate-publication");
+    evidence::members::baseline(&w);
+    let p = delegate(&runs[0], THREADS[4]);
+    let dry = success(ingest(&w, &runs, &p, &[MSG], None));
+    success(ingest(&w, &runs, &p, &[MSG], dry["selection"].as_str()));
+    let child_only = ["publish", "--run", &runs[0], "--via", "push", "--dry-run"];
+    reject_other(command(&w, &child_only), "missing_member_endpoint");
+    let full = success(command(
+        &w,
+        &[
+            "publish",
+            "--task",
+            &work_item("one"),
+            "--via",
+            "push",
+            "--dry-run",
+        ],
+    ));
+    assert_eq!(full["member_scope"]["required_runs"], json!([parent]));
+    let file = w.runs().join(format!("{parent}.jsonl"));
+    fs::rename(file, w.tree.join("withheld.jsonl")).unwrap();
+    reject_other(command(&w, &["validate"]), "missing_member_endpoint");
+    assert!(!command(&w, &["sync", "rebuild"]).status.success());
+}
+
+#[test]
+fn an_authorized_enclosed_compaction_is_one_separate_request() {
+    use sha2::{Digest, Sha256};
+
+    let (w, _, runs) = family("delegate-compaction");
+    let plain = delegate(&runs[0], THREADS[4]);
+    let first = success(ingest(&w, &runs, &plain, &[MSG], None));
+    success(ingest(
+        &w,
+        &runs,
+        &plain,
+        &[MSG],
+        first["selection"].as_str(),
+    ));
+    // Authorization can arrive later. The earlier requests stay unchanged.
+    let p = authorized(plain);
+    let files = [MSG, LOG];
+    let dry = success(ingest(&w, &runs, &p, &files, None));
+    let turn = &dry["turns"][0];
+    assert_eq!(turn["requests"], 3);
+    assert_eq!(turn["compactions"], 1);
+    assert_eq!(turn["missing_compactions"], 0);
+    assert_eq!(turn["observed_usage"]["input_tokens"], 147);
+    assert_eq!(turn["observed_usage"]["output_tokens"], 23);
+    let token = dry["selection"].as_str();
+    let before = snapshot(&w, &runs);
+    save(&w, LOG, &call("changed", "private-seg", 12, 19));
+    reject(ingest(&w, &runs, &p, &files, token), "stale_selection");
+    assert_eq!(snapshot(&w, &runs), before);
+    save(&w, LOG, &call("one", "private-seg", 12, 19));
+    let write = success(ingest(&w, &runs, &p, &files, token));
+    assert_eq!(write["turns"], dry["turns"]);
+    assert_eq!(
+        success(ingest(&w, &runs, &p, &files, token))["events_written"],
+        0
+    );
+    let text = snapshot(&w, &runs).remove(0);
+    assert!(!text.contains("private-") && !text.contains("req_"));
+    success(command(&w, &["validate"]));
+    success(command(&w, &["sync", "rebuild"]));
+    let report = success(command(
+        &w,
+        &["report", "task", &work_item("one"), "--members"],
+    ));
+    let mut ids: Vec<_> = report["member_work"]["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["record_id"].as_str().unwrap())
+        .collect();
+    ids.sort_unstable();
+    assert_eq!(
+        turn["request_set_sha256"],
+        format!("{:x}", Sha256::digest(ids.join("\n")))
+    );
+    assert_ne!(
+        turn["request_set_sha256"],
+        first["turns"][0]["request_set_sha256"]
+    );
+    assert_eq!(report["request_coverage"]["observed_request_count"], 3);
+    assert_eq!(report["observed_input_tokens"], 147);
+    assert_eq!(report["observed_output_tokens"], 23);
+    assert!(report["total_tokens"].is_null());
+}
+
+#[test]
+fn an_unattributed_compaction_stays_a_gap() {
+    let (w, _, runs) = family("delegate-compaction-gap");
+    let p = authorized(delegate(&runs[0], THREADS[4]));
+    let files = [MSG, LOG];
+    let pair = |id: &str| call(id, "private-seg", 12, 19);
+    let mut unanswered = pair("one");
+    unanswered[1]["attachment"]["came"] =
+        json!({"isAnswered":false, "isAborted":true, "requestId":null, "usage":null});
+    for (label, rows) in [
+        (
+            "another segment",
+            call("one", "private-other", 12, 19).to_vec(),
+        ),
+        (
+            "before the launch",
+            call("one", "private-seg", 5, 19).to_vec(),
+        ),
+        (
+            "after the launch",
+            call("one", "private-seg", 12, 40).to_vec(),
+        ),
+        (
+            "after the boundary",
+            call("one", "private-seg", 21, 24).to_vec(),
+        ),
+        ("two candidates", [pair("one"), pair("two")].concat()),
+        ("no answer", unanswered.to_vec()),
+        ("still running", pair("one")[..1].to_vec()),
+    ] {
+        save(&w, LOG, &rows);
+        let dry = success(ingest(&w, &runs, &p, &files, None));
+        assert_eq!(dry["turns"][0]["requests"], 2, "{label}");
+        assert_eq!(dry["turns"][0]["missing_compactions"], 1, "{label}");
+    }
+    // Do not cross an unselected request even between two selected messages.
+    save(&w, LOG, &pair("one"));
+    let mut other_launch = transcript();
+    other_launch.insert(3, message("msg_neighbor", 12, json!({"type":"text"}), 9000));
+    save(&w, MSG, &other_launch);
+    let dry = success(ingest(&w, &runs, &p, &files, None));
+    assert_eq!(dry["turns"][0]["requests"], 2);
+    assert_eq!(dry["turns"][0]["missing_compactions"], 1);
+    // A compaction at the edge can belong to the neighboring launch.
+    let mut edge = transcript();
+    edge.swap(3, 4);
+    save(&w, MSG, &edge);
+    let dry = success(ingest(&w, &runs, &p, &files, None));
+    assert_eq!(dry["turns"][0]["requests"], 2);
+    assert_eq!(dry["turns"][0]["missing_compactions"], 1);
+    save(&w, MSG, &transcript());
+    // The wrong or a damaged file is an error, never an empty result.
+    let mut other = pair("one");
+    for row in &mut other {
+        row["sessionId"] = json!("private-another");
+    }
+    save(&w, LOG, &other);
+    reject(
+        ingest(&w, &runs, &p, &files, None),
+        "evidence_session_mismatch",
+    );
+    save(&w, LOG, &pair("one")[1..]);
+    reject(ingest(&w, &runs, &p, &files, None), "invalid_native_input");
+    let mut same = p.clone();
+    same["recentRuns"][0]["compactionFileIndex"] = json!(0);
+    reject(
+        ingest(&w, &runs, &same, &files, None),
+        "evidence_range_mismatch",
+    );
+}
+
+#[test]
+fn a_direct_log_and_t3_cannot_charge_the_same_compaction_in_either_order() {
+    for hosted_first in [true, false] {
+        let (w, _, runs) = family("delegate-claims");
+        let p = authorized(delegate(&runs[0], THREADS[4]));
+        let files = [MSG, LOG];
+        success(w.run(
+            &w.tree,
+            &[
+                "start",
+                "--harness",
+                "anthropic/claude-code/desktop",
+                "--task",
+                &work_item("one"),
+                "--year-month",
+                MONTH,
+            ],
+        ));
+        let dry = success(ingest(&w, &runs, &p, &files, None));
+        let hosted = || ingest(&w, &runs, &p, &files, dry["selection"].as_str());
+        let direct = || command(&w, &["ingest", "claude-code", "--file", LOG]);
+        if hosted_first {
+            success(hosted());
+            rejection(direct());
+        } else {
+            success(direct());
+            let before = snapshot(&w, &runs);
+            reject(hosted(), "conflicting_host_claim");
+            assert_eq!(snapshot(&w, &runs), before);
+        }
+        success(command(&w, &["validate"]));
+    }
+}

@@ -1135,7 +1135,14 @@ The evidence key uses the same Run-scoped digest as a declaration.
 The fact carries the runtime, any safely observed engine version, the
 Run-local agent reference, and separate opaque references to the provider
 instance, native session and host threads. All agents share one host
-root. T3 delegates have distinct host threads. A first-level native
+root. T3 delegates have distinct host threads. A Claude Code delegate
+has its own Run with a declared parent. Its `root` agent keeps the
+delegate's own `host_thread`, and `root_thread` names the delegating
+thread beside a delegation reference. The launches of that Run use the
+delegate's thread. The parent is a required T3 Run in the same dataset.
+Its children must agree on the delegating thread, and its own hosted
+requests must match that thread, in either arrival order. The parent must
+be present in the publication or its baseline. A first-level native
 Codex delegate shares the host thread and root session, has its own
 native thread and needs an explicit native parent. One agent cannot
 silently change instance or thread. The file may establish a child before
@@ -1416,6 +1423,7 @@ The direct Claude transcript reader reserves an additional claim for
 the public message digest. This prevents cross-reader double counting
 without changing the original record. The hosted reader folds all blocks
 of the same message before replacing its ID and drops the raw usage object.
+Compaction calls follow the same rule with a digest of their request ID.
 A matched subset cannot prove transcript completeness. Distinct tool-use
 IDs in one message cannot multiply the token amount.
 
