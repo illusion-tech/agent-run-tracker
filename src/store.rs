@@ -5038,6 +5038,57 @@ mod tests {
     };
 
     #[test]
+    fn a_failed_schema_build_publishes_neither_markers_nor_partial_tables() {
+        for stale in [false, true] {
+            let mut db = TelemetryDb {
+                conn: rusqlite::Connection::open_in_memory().unwrap(),
+                dirty_streams: Default::default(),
+                defer_recompute: false,
+                meter_context: None,
+            };
+            if stale {
+                crate::cache_file::mark(&db.conn, crate::cache_file::PROJECTION).unwrap();
+                db.conn
+                    .execute_batch("PRAGMA user_version=999; CREATE TABLE old AS SELECT 42 AS n;")
+                    .unwrap();
+            }
+            let layout = |conn: &rusqlite::Connection| {
+                conn.query_row(
+                    "SELECT user_version, application_id, (SELECT count(*) FROM sqlite_master)
+                     FROM pragma_user_version, pragma_application_id",
+                    [],
+                    |r| {
+                        Ok((
+                            r.get::<_, i32>(0)?,
+                            r.get::<_, i32>(1)?,
+                            r.get::<_, i64>(2)?,
+                        ))
+                    },
+                )
+                .unwrap()
+            };
+            let before = layout(&db.conn);
+            // Allow the reset and the first tables, then exhaust the database.
+            db.conn.execute_batch("PRAGMA max_page_count=8").unwrap();
+            let err = db.init_schema().unwrap_err();
+            assert_eq!(err.sqlite_error_code(), Some(rusqlite::ErrorCode::DiskFull));
+            assert_eq!(layout(&db.conn), before);
+            if stale {
+                let old: i64 = db
+                    .conn
+                    .query_row("SELECT n FROM old", [], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(old, 42);
+            }
+            db.conn
+                .execute_batch("PRAGMA max_page_count=10000")
+                .unwrap();
+            assert!(db.init_schema().unwrap());
+            assert!(db.list_runs(None, None).unwrap().is_empty());
+        }
+    }
+
+    #[test]
     fn only_lower_bound_reasons_keep_a_run_out_of_the_gaps() {
         let t = "transcript_unrecorded_calls";
         // Ended as complete: the source's lower bound alone.

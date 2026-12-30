@@ -169,8 +169,16 @@ produces exactly the same token shares and the same `TaskSummary` as a clean
 Reports read usage from the projection. The Codex Desktop adapter pairs tool
 calls and reconciles token counts while it reads the private source, and writes
 only the selected deltas, so a rebuild needs no part of the private session.
-For all reports, the temporary view `run_coverage` combines the gaps that a Run
-declares with the distinct gaps of its requests and tools.
+For all reports, the `run_coverage` query combines the gaps that a Run declares
+with the distinct gaps of its requests and tools. A connection can reuse the
+prepared statement. Each execution reads the current evidence.
+
+Before narrowing a report to a work item, ART checks the whole projection for
+Claude Code transcript requests and coverage proofs in the same read snapshot.
+Either can exist alone. A proof from another Run can settle an earlier gap.
+When either input exists, the query computes the checks once for both the
+coverage decision and the named diagnostics. Only when both inputs are absent
+can the query use an empty set of checks. All other source rules still apply.
 
 #### Usage Bounds
 
@@ -2432,10 +2440,13 @@ Ownership is decided before anything writes, whatever the layout version says
   columns all count. Only SQLite's own objects, whose names start with
   `sqlite_` in any case, are left out of the comparison.
 
-The CLI never deletes a `--db` path itself: opening applies this rule, and a
-load replaces the projection in one transaction. An ART cache with another
-layout version loses every table, index, view and trigger before the current
-layout is created, so nothing of an earlier layout remains.
+Opening a current projection needs only a reader. To initialize or replace a
+layout, ART acquires the SQLite writer lock and checks the version and ownership
+again. Another opener may already have created the layout and ingested records.
+If a reset is still needed, ART drops the previous objects and commits the
+ownership mark, version and new schema together. A failed build rolls back.
+The CLI never deletes a `--db` path itself. Loading records replaces the
+projection in a separate transaction.
 
 #### Trust Boundary
 

@@ -210,6 +210,38 @@ fn a_known_native_message_binds_its_record_identity() {
 mod support;
 
 #[test]
+fn concurrent_first_opens_and_resets_preserve_every_committed_run() {
+    let dir = temp("concurrent");
+    let path = dir.join("cache.sqlite");
+    for stale in [false, true] {
+        if stale {
+            rusqlite::Connection::open(&path)
+                .unwrap()
+                .execute_batch("PRAGMA user_version=999")
+                .unwrap();
+        }
+        let ready = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for n in 1..=4 {
+                let (ready, path) = (&ready, &path);
+                scope.spawn(move || {
+                    ready.wait();
+                    let mut db = TelemetryDb::open(path).unwrap();
+                    let event = started(&support::run(n));
+                    assert_eq!(db.ingest_events(&[event]).unwrap(), 1);
+                });
+            }
+        });
+        let db = TelemetryDb::open(&path).unwrap();
+        let rows = db.list_runs(None, None).unwrap();
+        let runs: Vec<_> = rows.into_iter().map(|row| row.run_id).collect();
+        assert_eq!(runs, (1..=4).map(support::run).collect::<Vec<_>>());
+        assert_eq!(db.global_summary().unwrap().total_runs, 4);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn open_rebuilds_only_a_cache_that_art_created() {
     let dir = temp("ownership");
     // A Run file passed as the cache path keeps its bytes.
