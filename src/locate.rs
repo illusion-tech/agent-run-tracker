@@ -8,6 +8,7 @@ mod platform;
 mod platform;
 mod search;
 
+use crate::describe::Relations;
 use crate::{CliAdapterKind, CliError, GlobalOpts, WriteError, capabilities};
 use clap::Args;
 use serde::{Deserialize, Serialize};
@@ -33,11 +34,11 @@ pub(super) struct Query {
 
 #[derive(Args)]
 pub(super) struct Stdin {
-    #[arg(long, requires_all = ["harness", "sessions_root", "source_anchor"])]
+    #[arg(long, needs = &["harness", "sessions_root", "source_anchor"])]
     pub(super) located_stdin: bool,
     #[arg(long)]
     pub(super) harness: Option<String>,
-    #[arg(long, requires = "located_stdin")]
+    #[arg(long, needs = &["located_stdin"])]
     sessions_root: Option<PathBuf>,
 }
 
@@ -103,7 +104,10 @@ impl From<Error> for CliError {
             }
             _ => WriteError::Validation(message),
         };
-        CliError::Detailed(err, json!({"status":status,"search_complete":false}))
+        CliError::Detailed(
+            err,
+            json!({"code":status,"status":status,"search_complete":false}),
+        )
     }
 }
 

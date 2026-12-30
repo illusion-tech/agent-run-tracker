@@ -285,6 +285,27 @@ import order.
 
 ## Rust and JSON consumers
 
+### CLI diagnostics and command descriptions
+
+The [JSON process contract](cli-design.md#5-exit-code-contract) keeps the
+exit codes, `kind`, `error`, successful output shapes and command-specific
+failure fields. Update strict readers to accept additional fields, including
+`diagnostic_version`, `phase`, `code`, `retry`, `outcome` and `steps`.
+Read stderr line by line for JSON warnings followed by the final failure
+object. Keep stdout for completed checks and earlier watch receipts even
+on failure. Text-only warning consumers should use `warning` in JSON mode.
+
+Probe with `art --json describe` and check `schema_version` before relying
+on the command description. Older binaries can reject the command and emit
+unversioned diagnostics. Preserve their existing exit-code handling and
+stop automated retries when the effect of a write is unclear. In particular,
+absence of `published` does not prove that a push failed to reach the remote.
+Rust callers can use `publish_with_progress` for step details. Existing
+publication entry points and receipt types remain available. These CLI
+changes require no record migration or changes to historical validation.
+
+### Report and record types
+
 [Task field selection](cli-design.md#select-task-fields) is opt-in.
 ART 0.12.1 has no `--fields` option. Check `art report task --help`
 before using it. Existing report commands keep their output. A selected

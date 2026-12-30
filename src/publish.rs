@@ -348,9 +348,70 @@ pub fn publish_scoped(
     watch: Option<PinWatch<'_>>,
     expect_scope: Option<&str>,
 ) -> Result<Report, PublishError> {
+    publish_with_progress(
+        request,
+        forge,
+        watch,
+        expect_scope,
+        &mut Progress::default(),
+    )
+}
+
+/// State of one publication step in this invocation. A failed transport
+/// cannot establish whether a remote mutation took effect.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Step {
+    #[default]
+    NotStarted,
+    Completed,
+    Failed,
+    Unknown,
+}
+
+/// Progress at the point where publication stopped. Keep this separate
+/// from Report.published, whose bool cannot represent a lost push reply.
+#[derive(Debug, Default, Serialize)]
+pub struct Progress {
+    pub fetch_base: Step,
+    pub fetch_branch: Step,
+    pub local_commit: Step,
+    pub push: Step,
+    pub pr_lookup: Step,
+    pub pr_create: Step,
+    pub auto_merge: Step,
+    pub merge_state: Step,
+    /// Stable reason for a failure at a specific publication boundary.
+    #[serde(skip)]
+    pub code: Option<&'static str>,
+    /// Target to check when the push outcome is unknown.
+    #[serde(skip)]
+    pub attempted_push: Option<(String, String)>,
+}
+
+impl Progress {
+    fn failure<E>(&mut self, code: &'static str, error: E) -> E {
+        self.code = Some(code);
+        error
+    }
+}
+
+/// Like [`publish_scoped`], also tracking the attempted steps. The original
+/// report and error types remain usable by existing library clients.
+pub fn publish_with_progress(
+    request: &Request<'_>,
+    forge: &mut dyn Forge,
+    watch: Option<PinWatch<'_>>,
+    expect_scope: Option<&str>,
+    progress: &mut Progress,
+) -> Result<Report, PublishError> {
+    *progress = Progress::default();
     let runtime = WriteError::Runtime;
     if request.auto_merge && request.via != Via::Pr {
-        return Err(WriteError::Validation("--auto-merge 只用于 --via pr".to_owned()).into());
+        return Err(progress.failure(
+            "invalid_publish_options",
+            WriteError::Validation("--auto-merge 只用于 --via pr".to_owned()).into(),
+        ));
     }
     if request.merge_method.is_some() && !request.auto_merge {
         return Err(
@@ -374,11 +435,12 @@ pub fn publish_scoped(
 
     let repo = open_repo(request.root)?;
     let top = &repo.top;
-    let destination = Destination::read(top, request)?;
+    let destination = Destination::read(top, request, progress)?;
     let remote_url = &destination.fetch;
     let base_branch = match request.base_branch {
         Some(branch) => branch.to_owned(),
-        None => default_branch(top, request.remote)?,
+        None => default_branch(top, request.remote)
+            .map_err(|e| progress.failure("base_lookup_failed", e))?,
     };
     let branch = match request.via {
         Via::Pr => {
@@ -403,18 +465,40 @@ pub fn publish_scoped(
                 request.remote, request.remote
             ))
         })?;
-        let remote = remote_branch(top, request.remote, &base_branch)?;
+        let remote = remote_branch(top, request.remote, &base_branch)
+            .map_err(|e| progress.failure("preview_remote_read_failed", e))?;
         let current = remote.as_deref() == Some(local.as_str());
         (local, Some(current))
     } else {
-        let base = fetch(top, request.remote, &base_branch, &tracking(&base_branch))?;
+        let base = fetch(
+            top,
+            request.remote,
+            &base_branch,
+            &tracking(&base_branch),
+            &mut progress.fetch_base,
+        )
+        .map_err(|e| progress.failure("fetch_failed", e))?;
         (base, None)
     };
     let unit_head = if request.via == Via::Pr {
-        match remote_branch(top, request.remote, &branch)? {
-            Some(_) if !request.dry_run => {
-                Some(fetch(top, request.remote, &branch, &tracking(&branch))?)
-            }
+        let lookup_code = if request.dry_run {
+            "preview_remote_read_failed"
+        } else {
+            "branch_lookup_failed"
+        };
+        match remote_branch(top, request.remote, &branch)
+            .map_err(|e| progress.failure(lookup_code, e))?
+        {
+            Some(_) if !request.dry_run => Some(
+                fetch(
+                    top,
+                    request.remote,
+                    &branch,
+                    &tracking(&branch),
+                    &mut progress.fetch_branch,
+                )
+                .map_err(|e| progress.failure("fetch_failed", e))?,
+            ),
             head => head,
         }
     } else {
@@ -457,10 +541,14 @@ pub fn publish_scoped(
         && let Some(head) = &unit_head
     {
         let (missing, current) = check_branch(top, &base, head, &branch, &selected)?;
+        if !missing.is_empty() {
+            progress.code = Some("unit_branch_ahead");
+        }
         violations.extend(missing);
         current_head = current.then(|| head.clone());
     }
     if !violations.is_empty() {
+        progress.code.get_or_insert("published_record_rewritten");
         return Err(WriteError::Validation(format!(
             "发布会去掉已发布或已推送的记录，已停止：\n- {}",
             violations.join("\n- ")
@@ -492,12 +580,16 @@ pub fn publish_scoped(
         reviewed_head,
         &selected,
     );
-    let member_scope = members::review(request, &repo, &base, &selected, &selection)?;
+    let member_scope =
+        members::review(request, &repo, &base, &selected, &selection).map_err(|err| {
+            progress.code = err.code;
+            err.error
+        })?;
     if !request.dry_run
         && files.iter().any(|f| f.status != FileStatus::Unchanged)
         && Some(selection.as_str()) != expect_scope
     {
-        return Err(scope_changed(member_scope.is_some()).into());
+        return Err(scope_changed(member_scope.is_some(), progress).into());
     }
     let mut report = Report {
         selection,
@@ -526,21 +618,27 @@ pub fn publish_scoped(
     if let Some(head) = &current_head {
         // Another writer may have pushed the same files without ever running
         // the repository-wide and baseline checks. Verify before using the forge.
-        candidate()?.verify_tree(head)?;
+        candidate()
+            .map_err(|e| progress.failure("candidate_failed", e))?
+            .verify_tree(head, progress)?;
     }
     if request.via == Via::Pr {
         // Push access is needed for a push and for auto-merge; a retry that
         // only reads back the pull request of a branch that already holds
         // these files needs none.
         let write = current_head.is_none() || request.auto_merge;
-        forge.check(remote_url, write).map_err(runtime)?;
+        forge
+            .check(remote_url, write)
+            .map_err(|e| progress.failure("forge_check_failed", runtime(e)))?;
         if request.auto_merge {
-            forge.check_auto_merge(remote_url).map_err(runtime)?;
+            forge
+                .check_auto_merge(remote_url)
+                .map_err(|e| progress.failure("auto_merge_check_failed", runtime(e)))?;
         }
         // A push to a branch that already exists changes every open pull
         // request from it, into whatever base.
         if current_head.is_none() && unit_head.is_some() {
-            check_open_before_update(request, forge, remote_url, &branch, &base_branch)?;
+            check_open_before_update(request, forge, remote_url, &branch, &base_branch, progress)?;
         }
     }
 
@@ -552,15 +650,23 @@ pub fn publish_scoped(
     let body = message_body(&request.unit, &report.files);
     let commit = match &current_head {
         Some(head) => head.clone(),
-        None => candidate()?.commit(&title, &body)?,
+        None => candidate()
+            .and_then(|worktree| worktree.commit(&title, &body, &mut progress.local_commit))
+            .map_err(|e| progress.failure("candidate_failed", e))?,
     };
     // Validation and forge checks can take time. A push has a lease, while
     // reuse needs an explicit check that the validated head is still there.
-    if Destination::read(top, request)? != destination
-        || remote_branch(top, request.remote, &base_branch)?.as_deref() != Some(&base)
-        || (current_head.is_some() && remote_branch(top, request.remote, &branch)? != current_head)
+    if Destination::read(top, request, progress)? != destination
+        || remote_branch(top, request.remote, &base_branch)
+            .map_err(|e| progress.failure("base_lookup_failed", e))?
+            .as_deref()
+            != Some(&base)
+        || (current_head.is_some()
+            && remote_branch(top, request.remote, &branch)
+                .map_err(|e| progress.failure("branch_lookup_failed", e))?
+                != current_head)
     {
-        return Err(scope_changed(report.member_scope.is_some()).into());
+        return Err(scope_changed(report.member_scope.is_some(), progress).into());
     }
     if current_head.is_none() {
         push(
@@ -569,7 +675,13 @@ pub fn publish_scoped(
             &commit,
             &branch,
             (request.via == Via::Pr).then_some(unit_head.as_deref().unwrap_or_default()),
-        )?;
+        )
+        .map_err(|e| {
+            progress.push = Step::Unknown;
+            progress.attempted_push = Some((branch.clone(), commit.clone()));
+            progress.failure("push_outcome_unknown", e)
+        })?;
+        progress.push = Step::Completed;
         report.published = true;
     }
     report.commit = Some(commit.clone());
@@ -583,6 +695,7 @@ pub fn publish_scoped(
             &title,
             &body,
             &mut report,
+            progress,
         )?;
     }
     Ok(report)
@@ -600,6 +713,7 @@ fn open_pull_request(
     title: &str,
     body: &str,
     report: &mut Report,
+    progress: &mut Progress,
 ) -> Result<(), PublishError> {
     let base = report.base_branch.clone();
     let pushed = if report.published {
@@ -613,31 +727,47 @@ fn open_pull_request(
     };
     let found = forge
         .find_open(remote_url, &base, branch, Some(commit))
-        .map_err(|err| failed(report, true, format!("{pushed}，但无法查询它的 PR: {err}")))?;
+        .map_err(|err| {
+            progress.pr_lookup = Step::Failed;
+            progress.failure(
+                "pr_lookup_failed",
+                failed(report, true, format!("{pushed}，但无法查询它的 PR: {err}")),
+            )
+        })?;
+    progress.pr_lookup = Step::Completed;
     let (pr, created) = match found {
         Some(pr) => (pr, Some(false)),
         None => match forge.create(remote_url, &base, branch, title, body) {
-            Ok(pr) => (pr, Some(true)),
+            Ok(pr) => {
+                progress.pr_create = Step::Completed;
+                (pr, Some(true))
+            }
             // The forge may have opened it without answering: look again.
-            Err(err) => match forge.find_open(remote_url, &base, branch, Some(commit)) {
-                Ok(Some(pr)) => (pr, None),
-                Ok(None) => {
-                    return Err(failed(
-                        report,
-                        false,
-                        format!("{pushed}，但未能开出 PR，该分支没有打开的 PR: {err}"),
-                    ));
+            Err(err) => {
+                progress.pr_create = Step::Unknown;
+                match forge.find_open(remote_url, &base, branch, Some(commit)) {
+                    Ok(Some(pr)) => (pr, None),
+                    Ok(None) => {
+                        progress.code = Some("pr_not_found_after_create");
+                        return Err(failed(
+                            report,
+                            false,
+                            format!("{pushed}，但未能开出 PR，该分支没有打开的 PR: {err}"),
+                        ));
+                    }
+                    Err(again) => {
+                        progress.code = Some("pr_create_outcome_unknown");
+                        progress.pr_lookup = Step::Failed;
+                        return Err(failed(
+                            report,
+                            true,
+                            format!(
+                                "{pushed}，开 PR 失败且无法确认是否已开出: {err}；再次查询: {again}"
+                            ),
+                        ));
+                    }
                 }
-                Err(again) => {
-                    return Err(failed(
-                        report,
-                        true,
-                        format!(
-                            "{pushed}，开 PR 失败且无法确认是否已开出: {err}；再次查询: {again}"
-                        ),
-                    ));
-                }
-            },
+            }
         },
     };
     report.pull_request = Some(PullRequestReport {
@@ -654,6 +784,7 @@ fn open_pull_request(
         .as_deref()
         .filter(|head| !head.eq_ignore_ascii_case(commit))
     {
+        progress.code = Some("pr_head_mismatch");
         return Err(failed(
             report,
             false,
@@ -667,6 +798,8 @@ fn open_pull_request(
         forge
             .enable_auto_merge(remote_url, &pr, commit, request.merge_method)
             .map_err(|err| {
+                progress.auto_merge = Step::Unknown;
+                progress.code = Some("auto_merge_outcome_unknown");
                 failed(
                     report,
                     false,
@@ -676,14 +809,18 @@ fn open_pull_request(
                     ),
                 )
             })?;
+        progress.auto_merge = Step::Completed;
     }
     let state = forge.merge_state(remote_url, &pr).map_err(|err| {
+        progress.merge_state = Step::Failed;
+        progress.code = Some("merge_state_failed");
         failed(
             report,
             false,
             format!("{pushed}，{} 已开出，但无法读取它的合并状态: {err}", pr.url),
         )
     })?;
+    progress.merge_state = Step::Completed;
     if let Some(reported) = report.pull_request.as_mut() {
         reported.auto_merge = Some(state.auto_merge);
         reported.in_merge_queue = state.in_merge_queue;
@@ -702,19 +839,23 @@ fn check_open_before_update(
     remote_url: &str,
     branch: &str,
     base: &str,
+    progress: &mut Progress,
 ) -> Result<(), WriteError> {
+    progress.code = Some("pr_check_failed");
     let unchecked = |err: String| {
         WriteError::Runtime(format!(
             "无法核对分支 {branch} 的打开的 PR，未更新该分支: {err}"
         ))
     };
     let mut blocked = Vec::new();
+    let mut unknown = false;
     for (into, pr) in forge
         .list_open_from(remote_url, branch)
         .map_err(unchecked)?
     {
         let state = forge.merge_state(remote_url, &pr).map_err(unchecked)?;
         let allowed = request.auto_merge && into == base;
+        unknown |= state.in_merge_queue.is_none();
         let reason = match state.in_merge_queue {
             None => format!(
                 "in_merge_queue unknown ({})",
@@ -727,8 +868,14 @@ fn check_open_before_update(
         blocked.push(format!("{} (base {into}): {reason}", pr.url));
     }
     if blocked.is_empty() {
+        progress.code = None;
         return Ok(());
     }
+    progress.code = Some(if unknown {
+        "merge_queue_unknown"
+    } else {
+        "merge_authorization_required"
+    });
     Err(WriteError::Runtime(format!(
         "未更新已有分支 {branch}：{OPEN_PR_MERGES}\n- {}",
         blocked.join("\n- ")
@@ -738,13 +885,16 @@ fn check_open_before_update(
 /// The reason of [`check_open_before_update`], which `i18n` reads back.
 const OPEN_PR_MERGES: &str = "它的打开的 PR 会自行合并或无法确认。--auto-merge 只授权合入本次基线分支的那个 PR，不授权合入其他分支的 PR，也不能代替读不到的合并队列。请先在 GitHub 上关闭自动合并或移出合并队列；新记录可以随本次基线的 PR 合并时再加 --auto-merge；读不到合并队列时请在能用 GraphQL 的环境中发布：";
 
-fn scope_changed(members: bool) -> WriteError {
+fn scope_changed(members: bool, progress: &mut Progress) -> WriteError {
     let code = if members {
         "member_scope_changed"
     } else {
         "publication_scope_changed"
     };
-    WriteError::Validation(format!("{code}: --dry-run / --expect-scope"))
+    progress.failure(
+        code,
+        WriteError::Validation(format!("{code}: --dry-run / --expect-scope")),
+    )
 }
 
 /// Keep the effective URLs private. Git can resolve multiple push URLs
@@ -758,7 +908,11 @@ struct Destination {
 }
 
 impl Destination {
-    fn read(top: &Path, request: &Request<'_>) -> Result<Self, WriteError> {
+    fn read(
+        top: &Path,
+        request: &Request<'_>,
+        progress: &mut Progress,
+    ) -> Result<Self, WriteError> {
         let remote = request.remote;
         let fetch = git_text(top, &["remote", "get-url", remote])
             .map_err(|err| WriteError::Runtime(format!("数据仓没有远端 `{remote}`: {err}")))?
@@ -769,12 +923,19 @@ impl Destination {
                 WriteError::Runtime(format!("无法读取远端 `{remote}` 的推送地址: {err}"))
             })?;
         if fetch.is_empty() || pushes.trim().is_empty() {
-            return Err(WriteError::Validation("missing_member_destination".into()));
+            return Err(progress.failure(
+                "missing_member_destination",
+                WriteError::Validation("missing_member_destination".into()),
+            ));
         }
         if request.via == Via::Pr {
-            check_push_targets(remote, &fetch, &pushes)?;
+            check_push_targets(remote, &fetch, &pushes)
+                .map_err(|e| progress.failure("publish_target_invalid", e))?;
         } else if pushes.lines().any(|url| !same_repository(url, &fetch)) {
-            return Err(WriteError::Validation("member_destination_mismatch".into()));
+            return Err(progress.failure(
+                "member_destination_mismatch",
+                WriteError::Validation("member_destination_mismatch".into()),
+            ));
         }
         Ok(Self {
             top: real_path(top)?,
@@ -1416,21 +1577,29 @@ fn push(
         args.push(&lease_arg);
     }
     args.extend([remote, target.as_str()]);
-    git(top, &args).map_err(|err| {
-        WriteError::Runtime(match lease {
-            Some(_) => format!(
-                "推送分支 {branch} 失败（它可能已被另一次发布更新，重新发布即可；没有推送权限时改从 fork 手工提交）: {err}"
-            ),
-            None => format!(
-                "推送到 {remote}/{branch} 失败（基线可能已更新，重新发布即可；没有推送权限时改从 fork 手工提交）: {err}"
-            ),
+    git(top, &args)
+        .map_err(|err| {
+            WriteError::Runtime(match lease {
+                Some(_) => {
+                    format!("推送分支 {branch} 失败（远端状态未知，请先核对分支和提交）: {err}")
+                }
+                None => format!(
+                    "推送到 {remote}/{branch} 失败（远端状态未知，请先核对分支和提交）: {err}"
+                ),
+            })
         })
-    })
-    .map(drop)
+        .map(drop)
 }
 
 /// Fetch `branch` of `remote` into `tracking` and return its commit.
-fn fetch(top: &Path, remote: &str, branch: &str, tracking: &str) -> Result<String, WriteError> {
+fn fetch(
+    top: &Path,
+    remote: &str,
+    branch: &str,
+    tracking: &str,
+    step: &mut Step,
+) -> Result<String, WriteError> {
+    *step = Step::Unknown;
     git(
         top,
         &[
@@ -1442,6 +1611,7 @@ fn fetch(top: &Path, remote: &str, branch: &str, tracking: &str) -> Result<Strin
         ],
     )
     .map_err(WriteError::Runtime)?;
+    *step = Step::Completed;
     rev_parse(top, tracking)
         .ok_or_else(|| WriteError::Runtime(format!("无法解析 {remote}/{branch}")))
 }
@@ -1499,7 +1669,7 @@ struct TempWorktree {
 impl TempWorktree {
     /// Tree IDs cover every path, entry type, mode and blob, independently
     /// of commit metadata. A retry needs no new commit or signing key.
-    fn verify_tree(&self, head: &str) -> Result<(), WriteError> {
+    fn verify_tree(&self, head: &str, progress: &mut Progress) -> Result<(), WriteError> {
         let expected = git_text(&self.path, &["write-tree"]).map_err(WriteError::Runtime)?;
         let actual = git_text(
             &self.path,
@@ -1507,16 +1677,19 @@ impl TempWorktree {
         )
         .map_err(WriteError::Runtime)?;
         if expected.trim() != actual.trim() {
-            return Err(WriteError::Validation(
-                "unit_branch_tree_mismatch".to_owned(),
+            return Err(progress.failure(
+                "unit_branch_tree_mismatch",
+                WriteError::Validation("unit_branch_tree_mismatch".to_owned()),
             ));
         }
         Ok(())
     }
 
-    fn commit(&self, title: &str, body: &str) -> Result<String, WriteError> {
+    fn commit(&self, title: &str, body: &str, step: &mut Step) -> Result<String, WriteError> {
+        *step = Step::Unknown;
         git(&self.path, &["commit", "--quiet", "-m", title, "-m", body])
             .map_err(WriteError::Runtime)?;
+        *step = Step::Completed;
         Ok(git_text(&self.path, &["rev-parse", "HEAD"])
             .map_err(WriteError::Runtime)?
             .trim()

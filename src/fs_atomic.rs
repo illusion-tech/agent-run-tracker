@@ -325,6 +325,12 @@ fn lock_unverified(path: &Path) -> String {
 
 /// The stable code of an error of [`SingleWriterLock`], if it is a conflict.
 pub fn lock_code(err: &str) -> Option<&'static str> {
+    if err.starts_with("等待数据仓导入锁超时（") {
+        return Some("lock_held");
+    }
+    if !err.starts_with("检测到并发写入冲突：") {
+        return None;
+    }
     ["lock_held", "lock_unverified"]
         .into_iter()
         .find(|code| err.ends_with(&format!(" ({code})")))

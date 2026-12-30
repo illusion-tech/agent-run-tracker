@@ -119,6 +119,12 @@ For scripts, use `art --json`, check the [exit code][exit] and inspect
 query can return `null` for an unknown total. Use `--compact` for a short
 [report][reports]. You can also [compare similar work items](docs/cli-design.md#comparing-work-items).
 
+To inspect the installed CLI offline, run
+[`art --json describe run end`](docs/cli-design.md#offline-command-description)
+or supply another command path. If a write fails, check the
+[diagnostic](docs/cli-design.md#json-streams-and-failures) on stderr for
+completed steps and retry guidance.
+
 ## Use it in your project
 
 A **Run** records one executor's work. Several Runs can contribute to the

@@ -13,6 +13,9 @@ fn refused(out: Output, code: &str) {
         serde_json::from_slice(&out.stderr).unwrap_or_else(|e| panic!("{e}: {out:?}"));
     assert_eq!(error["kind"], "runtime");
     assert_eq!(error["code"], code, "{error}");
+    assert_eq!(error["phase"], "execute");
+    assert_eq!(error["outcome"], "failed");
+    assert_eq!(error["retry"], "verify_target");
 }
 
 #[test]
@@ -233,13 +236,17 @@ fn bad_or_conflicting_selectors_never_fall_back_to_the_active_run() {
         let out = cli.art(&[args, &["--run", &run, "--expect-run", &run]].concat());
         assert_eq!(out.status.code(), Some(2), "{out:?}");
         assert!(String::from_utf8_lossy(&out.stderr).contains("--expect-run"));
+        let error: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(error["phase"], "parse");
+        assert_eq!(error["code"], "argument_conflict");
+        assert_eq!(error["retry"], "never");
     }
     let out = cli.art(&["run", "end", "--expect-run", "bad", "--status", "succeeded"]);
     assert_eq!(out.status.code(), Some(2));
-    assert_eq!(
-        serde_json::from_slice::<Value>(&out.stderr).unwrap()["error"],
-        "invalid_expected_run"
-    );
+    let error: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(error["error"], "invalid_expected_run");
+    assert_eq!(error["code"], "invalid_expected_run");
+    assert_eq!(error["retry"], "never");
     assert_eq!(fs::read(file).unwrap(), before);
     assert_eq!(cli.json(&["run", "status"])["active"]["run_id"], run);
 }

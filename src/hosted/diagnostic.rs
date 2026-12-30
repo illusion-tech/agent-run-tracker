@@ -182,11 +182,23 @@ pub(super) fn read_error(cli: &GlobalOpts) -> CliError {
             "host-read-failed",
             "无法读取指定的原生文件或本地执行证据 (host_input_unreadable)",
         )),
-        json!({}),
+        json!({"code":"host_input_unreadable"}),
     )
 }
 
+pub(super) fn page_target_error(error: CliError, cli: &GlobalOpts) -> CliError {
+    match error {
+        CliError::Validation(_) | CliError::Detailed(WriteError::Validation(_), _) => {
+            Reason::Held.error(cli)
+        }
+        _ => read_error(cli),
+    }
+}
+
 pub(super) fn page_write_error(error: CliError, cli: &GlobalOpts) -> CliError {
+    if matches!(error, CliError::Validation(_)) {
+        return Reason::Held.error(cli);
+    }
     let CliError::Runtime(raw) = error else {
         return error;
     };

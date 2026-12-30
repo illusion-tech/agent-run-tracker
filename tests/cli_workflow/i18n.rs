@@ -316,7 +316,11 @@ fn missing_subcommand_json_matches_v070() {
             message.insert_str(end, &format!("{added}\n"));
         }
         let message = align_subcommands(&message);
-        let expected = serde_json::json!({"ok":false,"kind":"validation","error":message});
+        let expected = serde_json::json!({
+            "ok":false, "kind":"validation", "error":message, "diagnostic_version":1,
+            "phase":"parse","code":"missing_subcommand","outcome":"failed",
+            "steps":{},"retry":"never"
+        });
         let expected = format!("{expected}\n");
         for lang in ["en", "zh-CN"] {
             let inline = format!("--lang={lang}");

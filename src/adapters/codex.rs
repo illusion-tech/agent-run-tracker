@@ -26,6 +26,9 @@ use crate::schema::{
 
 pub const SOURCE_NAME: &str = CODEX_CLI;
 pub const ADAPTER_VERSION: &str = "codex-jsonl-0.3";
+/// Legacy refusal for a nonempty file that matches neither Codex format.
+pub const UNSUPPORTED_FORMAT: &str =
+    "不支持的 Codex 日志格式 (unsupported_codex_format)，需要 CLI 或 Desktop JSONL";
 pub(crate) const DESKTOP_USAGE_VERSION: &str = "codex-desktop-0.4";
 
 mod desktop;
@@ -758,9 +761,7 @@ fn read_jsonl(
         && (diagnostics.source.is_none()
             || (diagnostics.source == Some(DESKTOP_SOURCE) && !desktop.recognized()))
     {
-        return Err(
-            "不支持的 Codex 日志格式 (unsupported_codex_format)，需要 CLI 或 Desktop JSONL".into(),
-        );
+        return Err(UNSUPPORTED_FORMAT.into());
     }
     if diagnostics.source == Some(SOURCE_NAME) {
         if let Some(id) = anchor.selected() {

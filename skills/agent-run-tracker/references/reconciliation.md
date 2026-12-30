@@ -467,19 +467,16 @@ token.
   `unit_branch_tree_mismatch`, compare the entire branch tree with the reviewed
   baseline and files, including paths, types and modes. Reconcile differences
   with the other writers and review a new preview before retrying.
-- **Exit `1`**: read the JSON on stderr. `published: true` or a `commit` means
-  that the push happened, and `pull_request` holds what is known.
-  - If `pull_request` is absent, repeat the checks from
-    [where the push goes](#check-where-the-push-goes) on, then publish again.
-    ART validates the candidate again. An identical tree needs no push to
-    open or reuse the pull request.
-  - With `pull_request_unknown: true`, first check the open pull requests of the
-    branch.
-  - A failed push that names the branch means that another publication landed
-    first: start again from the [preview](#preview-the-publication).
-  - After the push, a pull request that shows another head than `commit` means
-    that GitHub had not caught up or someone pushed meanwhile. Publish again,
-    which checks it once more.
+- **Exit `1`** requires checking what already happened. Read the final
+  diagnostic on stderr and [verify the destination](#check-where-the-push-goes).
+  - `published: true` confirms a push. A `commit` by itself can also name a
+    reused branch. If `steps.push` is `unknown`, compare the remote branch
+    with `attempted_commit`. A missing `published` leaves the outcome open.
+  - For `pr_lookup_failed`, `pull_request_unknown: true` or an unknown create
+    step, check the open PRs and their heads before attempting another write.
+    If the head differs from `commit`, confirm who updated it and start again
+    from the [preview](#preview-the-publication). Check auto-merge and queue
+    state independently. Continue only within the authorized scope.
   - Before the push, `art` may stop on a URL of the remote, a fork, the repository
     check of `gh`, or an open pull request that would merge on its own or whose
     merge queue cannot be read. Fix the cause or ask the user; never add
@@ -493,8 +490,20 @@ token.
 | `1` | Check the configuration, Git context, file access and locks. Inspect the current state before you retry a write. |
 | `2` | Stop the write or publication. stderr holds a CLI usage error or `kind: "validation"`. Correct the syntax with `--help`. For data violations or conflicting events, fix the source or binding, then inspect and validate again. |
 
-Parameter errors can produce plain text on stderr even with `--json`. Keep
-diagnostic text local. Never change an ID to get past a failed check.
+Keep stdout for detailed checks or earlier watch receipts even on failure.
+With `--json`, read one object per stderr line. Warnings carry `warning`.
+On failure the last object with `diagnostic_version: 1` gives `phase`,
+`kind`, `code`, `retry`, `outcome` and `steps`. Keep diagnostic text local.
+
+- For `retry`, bound retries of the same call. For `wait`, wait for the
+  condition to clear. Leave other writers' locks in place.
+- For `preview`, repeat the preview and review the selection. For
+  `verify_target`, reconcile the intended target and all completed or unknown
+  steps. Always do this for `partial` and `unknown` outcomes.
+- For `authorize`, obtain specific consent before proceeding. For `never`,
+  stop automatic retries. Never change an ID to get past a failed check.
+- Older releases may return text or an unversioned object. Stop automatic
+  retries if the version or guidance is missing or unfamiliar.
 
 ## Recover a lost receipt
 

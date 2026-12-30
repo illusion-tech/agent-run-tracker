@@ -20,7 +20,7 @@ use std::process::{Command, Stdio};
 use crate::schema::CommitOidMapping;
 
 mod rewrite;
-pub use rewrite::verify_rewrites;
+pub use rewrite::{verify_rewrites, verify_rewrites_with_diagnostics};
 
 /// 单条 Git 提交的 OID、完整提交消息与稳定 `patch-id`。
 #[derive(Clone, Debug, PartialEq, Eq)]

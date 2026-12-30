@@ -12,8 +12,8 @@ use std::process::Command;
 
 use agent_run_tracker::pin::{LocalBuild, PinCheck, PinStatus};
 use agent_run_tracker::publish::{
-    FileKind, FileStatus, Forge, MergeMethod, MergeState, PinWatch, PublishError, PullRequest,
-    Report, Request, Unit, Via, publish_scoped,
+    FileKind, FileStatus, Forge, MergeMethod, MergeState, PinWatch, Progress, PublishError,
+    PullRequest, Report, Request, Step, Unit, Via, publish_scoped, publish_with_progress,
 };
 use agent_run_tracker::schema::{
     Completeness, EVENT_SCHEMA_VERSION, EventEnvelope, EventPayload, MetricMode, MetricScope,
@@ -43,6 +43,19 @@ fn publish_watched(
     };
     let review = agent_run_tracker::publish::publish(&preview, forge)?;
     publish_scoped(request, forge, watch, Some(&review.selection))
+}
+
+fn confirm_with_progress(
+    request: &Request<'_>,
+    forge: &mut dyn Forge,
+    progress: &mut Progress,
+) -> Result<Report, PublishError> {
+    let preview = Request {
+        dry_run: true,
+        ..request.clone()
+    };
+    let review = agent_run_tracker::publish::publish(&preview, forge)?;
+    publish_with_progress(request, forge, None, Some(&review.selection), progress)
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -280,6 +293,7 @@ struct FakeForge {
     create_failure: Option<CreateFailure>,
     /// Lookups fail once an attempt to open a pull request failed.
     lookups_fail_after_create: bool,
+    lookup_fails: bool,
     auto_merge_fails: bool,
     /// Only the REST API answers: auto-merge cannot be turned on and the
     /// merge queue cannot be read.
@@ -341,7 +355,10 @@ impl Forge for FakeForge {
         head_oid: Option<&str>,
     ) -> Result<Option<PullRequest>, String> {
         self.calls.push(format!("find {base} {head}"));
-        if self.lookups_fail_after_create && self.calls.iter().any(|c| c.starts_with("create")) {
+        if self.lookup_fails
+            || (self.lookups_fail_after_create
+                && self.calls.iter().any(|c| c.starts_with("create")))
+        {
             return Err("the lookup timed out".to_owned());
         }
         let head_sha = self
@@ -844,7 +861,10 @@ fn a_pull_request_is_opened_once_and_bound_to_the_pushed_commit() {
     forge.calls.clear();
     let refs = repo.remote_refs();
     let plain = repo.request(Unit::Task(task(1)), Via::Pr);
-    let result = publish(&plain, &mut forge);
+    let mut steps = Progress::default();
+    let result = confirm_with_progress(&plain, &mut forge, &mut steps);
+    assert_eq!(steps.code, Some("merge_authorization_required"));
+    assert_eq!(steps.push, Step::NotStarted);
     assert!(
         matches!(&result, Err(PublishError { error: WriteError::Runtime(message), report: None })
             if message.contains("https://github.com/example/data/pull/1 (base main): auto_merge")),
@@ -1167,7 +1187,13 @@ fn every_open_pull_request_of_the_branch_is_checked_before_an_update() {
     .unwrap();
     let refs = repo.remote_refs();
     forge.calls.clear();
-    let result = publish(&repo.request(Unit::Task(task(1)), Via::Pr), &mut forge);
+    let mut steps = Progress::default();
+    let result = confirm_with_progress(
+        &repo.request(Unit::Task(task(1)), Via::Pr),
+        &mut forge,
+        &mut steps,
+    );
+    assert_eq!(steps.code, Some("other_base_merge_pending"));
     assert!(
         matches!(&result, Err(PublishError { error: WriteError::Runtime(message), report: None })
             if message.contains("pull/2 (base release): auto_merge") && !message.contains("pull/1")),
@@ -1191,7 +1217,11 @@ fn every_open_pull_request_of_the_branch_is_checked_before_an_update() {
     for queued in [false, true] {
         forge.other_bases[0].in_merge_queue = queued;
         forge.calls.clear();
-        let result = publish(&request, &mut forge);
+        let mut steps = Progress::default();
+        let result = confirm_with_progress(&request, &mut forge, &mut steps);
+        assert_eq!(steps.code, Some("other_base_merge_pending"));
+        assert_eq!(steps.local_commit, Step::NotStarted);
+        assert_eq!(steps.push, Step::NotStarted);
         let reason = if queued {
             "pull/2 (base release): in_merge_queue"
         } else {
@@ -1365,8 +1395,12 @@ fn pr_retry_checks_paths_outside_the_selection_and_the_branch_diff() {
     git(&repo.data, &["push", "origin", "main"]);
     let refs = repo.remote_refs();
     forge.calls.clear();
-    let error = validation(publish(&request, &mut forge));
+    let mut steps = Progress::default();
+    let error = validation(confirm_with_progress(&request, &mut forge, &mut steps));
     assert!(error.contains("unit_branch_tree_mismatch"), "{error}");
+    assert_eq!(steps.code, Some("unit_branch_tree_mismatch"));
+    assert_eq!(steps.local_commit, Step::NotStarted);
+    assert_eq!(steps.push, Step::NotStarted);
     assert!(forge.calls.is_empty());
     assert_eq!(repo.remote_refs(), refs);
 }
@@ -1384,8 +1418,11 @@ fn pr_retry_rechecks_the_validated_head_after_forge_preflight() {
         })),
         ..FakeForge::default()
     };
-    let error = validation(publish(&request, &mut forge));
+    let mut steps = Progress::default();
+    let error = validation(confirm_with_progress(&request, &mut forge, &mut steps));
     assert!(error.contains("publication_scope_changed"), "{error}");
+    assert_eq!(steps.code, Some("publication_scope_changed"));
+    assert_eq!(steps.push, Step::NotStarted);
     assert_eq!(forge.calls, ["check read"]);
 }
 
@@ -1782,6 +1819,40 @@ fn the_pinned_release_is_checked_before_the_push() {
 
 /// A failure after the push keeps what was done: the branch, the commit
 /// and, as far as known, the pull request.
+#[test]
+fn a_lookup_failure_distinguishes_a_real_push_from_branch_reuse() {
+    let repo = Repo::new("publish-lookup-failure");
+    repo.ended_run(1, &[1]);
+    let mut forge = FakeForge {
+        lookup_fails: true,
+        ..Default::default()
+    };
+    let request = repo.request(Unit::Task(task(1)), Via::Pr);
+    let mut steps = Progress::default();
+    for pushed in [true, false] {
+        let (_, report) =
+            failed_after_push(confirm_with_progress(&request, &mut forge, &mut steps));
+        assert_eq!(steps.code, Some("pr_lookup_failed"));
+        assert_eq!(
+            steps.push,
+            if pushed {
+                Step::Completed
+            } else {
+                Step::NotStarted
+            }
+        );
+        assert_eq!(steps.pr_lookup, Step::Failed);
+        assert_eq!(steps.pr_create, Step::NotStarted);
+        assert_eq!(steps.auto_merge, Step::NotStarted);
+        assert_eq!(report.published, pushed);
+        assert!(report.pull_request_unknown);
+        assert_eq!(
+            report.commit.unwrap(),
+            git(&repo.remote, &["rev-parse", "art/demo/task-1"]).trim()
+        );
+    }
+}
+
 #[test]
 fn a_failure_after_the_push_reports_what_was_done() {
     let repo = Repo::new("publish-after-push");

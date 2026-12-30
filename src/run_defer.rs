@@ -400,9 +400,14 @@ pub(super) fn defer(
         imports,
     };
     let path = deferred::save(&common, &record).map_err(CliError::Runtime)?;
-    tree.clear(&active).map_err(CliError::Runtime)?;
+    tree.clear(&active).map_err(|err| CliError::Runtime(err)
+        .partial("pointer_cleanup_failed", json!({"defer":"completed","clear_pointer":"failed","pending_cleanup":"not_started"}))
+        .details(json!({"run_id":id})))?;
     if let Err(err) = pending_state::remove(&git_dir, &id) {
-        eprintln!("{}", msg!(cli.lang, "notice", notice = err));
+        cli.warning(
+            "pending_cleanup_failed",
+            msg!(cli.lang, "notice", notice = err),
+        );
     }
     drop(txn);
     let n = record.imports.len();
@@ -708,8 +713,15 @@ pub(super) fn finalize(
             &rows,
         ));
     }
-    txn.commit()?;
-    deferred::remove(&common, run_id).map_err(CliError::Runtime)?;
+    let committed = txn.commit()?;
+    deferred::remove(&common, run_id).map_err(|err| {
+        CliError::Runtime(err)
+            .partial(
+                "deferred_cleanup_failed",
+                json!({"run_end":"completed","deferred_cleanup":"failed"}),
+            )
+            .details(json!({"run_id":run_id,"events_written":committed.report().written}))
+    })?;
     let (mut written, mut skipped) = (0, 0);
     for (row, (w, s)) in rows
         .iter_mut()

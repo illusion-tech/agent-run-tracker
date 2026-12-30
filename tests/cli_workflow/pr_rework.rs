@@ -1381,9 +1381,11 @@ fn sync_pr_replay_runtime_failure_counts_unavailable_and_keeps_paths_local() {
         );
     }
 
-    // 原始错误文本只写本地诊断
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("could not be completed"), "{stderr}");
+    // JSON warnings carry a stable code, without raw Git text or paths.
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stderr).unwrap(),
+        serde_json::json!({"diagnostic_version":1,"warning":"replay_unavailable"})
+    );
 
     // 文本分支不得把运行期失败解释成 Git 版本不支持
     let text_args = [
@@ -1400,6 +1402,8 @@ fn sync_pr_replay_runtime_failure_counts_unavailable_and_keeps_paths_local() {
     ];
     let text_out = command_in(&root, "demo", &text_args);
     assert!(text_out.status.success(), "{text_out:?}");
+    let stderr = String::from_utf8_lossy(&text_out.stderr);
+    assert!(stderr.contains("could not be completed"), "{stderr}");
     let stdout = String::from_utf8_lossy(&text_out.stdout);
     assert!(
         stdout.contains("Replay could not be completed for 1 commits"),

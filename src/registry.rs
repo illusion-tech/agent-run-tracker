@@ -17,16 +17,19 @@ pub(super) enum Command {
     #[command(
         after_help = "art --json registry lookup --harness \"MiniMax Code\" --model MiniMax-M4\nart --json ingest capabilities --harness minimax/minimax-code/desktop"
     )]
+    #[command(add = receipt!(Offline; ok: boolean, registry_version: string))]
     Lookup(Inputs),
     /// 只接受精确的已登记 ID。任一项不符合时报告所有输入并退出 2。
     #[command(
         after_help = "art --json registry check --harness minimax/minimax-code/desktop --model minimax/MiniMax-M4"
     )]
+    #[command(add = receipt!(Offline; ok: boolean, registry_version: string))]
     Check(Inputs),
     /// 查看内置公开参考价格表或按模型/日期查询有效单价。
     #[command(
         after_help = "art --json registry pricelist\nart --json registry pricelist --model google/gemini-4-neon --date 2027-01-12"
     )]
+    #[command(add = receipt!(Offline; ok: boolean, registry_version: string, pricelist_version: string, currency: string))]
     Pricelist(PricelistArgs),
 }
 
@@ -194,7 +197,9 @@ pub(super) fn execute(command: Command, opts: &GlobalOpts) -> Result<(), CliErro
         } else {
             lines.join("\n")
         };
-        return Err(CliError::Detailed(WriteError::Validation(reason), report));
+        return Err(
+            CliError::Detailed(WriteError::Validation(reason), report).coded("unregistered_id")
+        );
     }
     if opts.json {
         println!("{report}");

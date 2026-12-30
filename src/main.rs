@@ -2,14 +2,18 @@
 //!
 //! 退出码约定：
 //! - `0`：成功
-//! - `1`：运行时 / IO / 参数错误
-//! - `2`：契约或公开脱敏校验失败
+//! - `1`：运行时 / IO 错误
+//! - `2`：参数、契约或公开脱敏校验失败
 
 #[macro_use]
 mod i18n;
 mod help;
 use i18n::Lang;
 mod capabilities;
+#[macro_use]
+mod describe;
+use describe::Relations;
+mod diagnostic;
 mod direct;
 mod hosted;
 mod inspect;
@@ -52,7 +56,7 @@ use agent_run_tracker::commit_oid::{
 use agent_run_tracker::config::{
     ActiveRun, ActiveRunLock, InterruptedStart, UserConfig, active_runs_in_repository,
     configured_data_repo, current_head_oid, load_active_run, load_user_config, persist_producer_id,
-    resolve_data_repo, resolve_or_prepare_producer_id, resolve_repo_name, save_user_config,
+    resolve_or_prepare_producer_id, resolve_repo_name, save_user_config,
 };
 use agent_run_tracker::copilot::COPILOT_SESSION;
 use agent_run_tracker::copilot::watch::{self, Archive, PendingEvidence, ReadTo, Reason, Unread};
@@ -60,15 +64,16 @@ use agent_run_tracker::deferred;
 use agent_run_tracker::git_dir::common_git_dir;
 use agent_run_tracker::git_sync::{
     ReplayUnavailable, ReplayVerdict, git_merge_tree_replay_supported,
-    map_rebased_commits_with_replay, read_git_commits, verify_rebased_replay, verify_rewrites,
+    map_rebased_commits_with_replay, read_git_commits, verify_rebased_replay,
+    verify_rewrites_with_diagnostics,
 };
 use agent_run_tracker::identity::{ArtCliEvent, PublicAnchor, RecordKey};
 use agent_run_tracker::layout::{repo_key, repos_dir, validate_repo_key, validate_year_month};
 use agent_run_tracker::pending_state;
 use agent_run_tracker::pin::{self, PinCheck};
 use agent_run_tracker::publish::{
-    FileStatus, GhCli, MergeMethod, PinWatch, PublishError, Report as PublishReport,
-    Request as PublishRequest, Unit, Via, publish_scoped,
+    FileStatus, GhCli, MergeMethod, PinWatch, Progress, Report as PublishReport,
+    Request as PublishRequest, Unit, Via, publish_with_progress,
 };
 use agent_run_tracker::redaction::check_public_redaction;
 use agent_run_tracker::rules::harness_violation;
@@ -141,15 +146,6 @@ enum CliError {
     Detailed(WriteError, serde_json::Value),
 }
 
-impl From<PublishError> for CliError {
-    fn from(err: PublishError) -> Self {
-        match err.report.map(|report| serde_json::to_value(*report)) {
-            Some(Ok(done)) => Self::Detailed(err.error, done),
-            _ => err.error.into(),
-        }
-    }
-}
-
 impl From<String> for CliError {
     fn from(value: String) -> Self {
         Self::Runtime(value)
@@ -202,6 +198,14 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// 离线查询命令、参数、JSON 回执、诊断和副作用。
+    #[command(add = receipt!(Offline; schema_version: integer, art_version: string, path: array, subcommands: array, arguments: array, groups: array, diagnostic: object))]
+    Describe {
+        #[arg(value_name = "COMMAND")]
+        path: Vec<String>,
+    },
+
+    #[command(add = receipt!(Config; ok: boolean, config_path: string, data_repo: string, repo: string))]
     Init {
         #[arg(long)]
         data_repo: PathBuf,
@@ -211,6 +215,7 @@ enum Commands {
         db: Option<PathBuf>,
     },
 
+    #[command(add = receipt!(ReadConfig; run_id: string))]
     NewId,
 
     /// 离线查询或校验执行框架与模型 ID，无需配置或数据仓。
@@ -258,6 +263,7 @@ enum Commands {
         action: ReportCommand,
     },
 
+    #[command(add = receipt!(Validate; ok: boolean, files_checked: integer, events_checked: integer, errors: array, notices: array))]
     Validate {
         #[arg(value_name = "DATA_REPO")]
         root: Option<PathBuf>,
@@ -266,15 +272,11 @@ enum Commands {
         base: Option<String>,
     },
 
+    #[command(add = receipt!(Publish; ok: boolean, dataset: string, via: string, remote: string, dry_run: boolean, base: string, files: array, published: boolean, selection: string))]
     Publish {
         #[arg(long, value_name = "SELECTION", conflicts_with = "dry_run")]
         expect_scope: Option<String>,
-        #[arg(
-            long,
-            value_name = "TASK_ID",
-            conflicts_with = "run",
-            required_unless_present = "run"
-        )]
+        #[arg(long, value_name = "TASK_ID", conflicts_with = "run", unless = "run")]
         task: Option<String>,
 
         #[arg(long, value_name = "RUN_ID")]
@@ -286,7 +288,7 @@ enum Commands {
         #[arg(long)]
         auto_merge: bool,
 
-        #[arg(long, value_enum, requires = "auto_merge")]
+        #[arg(long, value_enum, needs = &["auto_merge"])]
         merge_method: Option<CliMergeMethod>,
 
         #[arg(long, default_value = "origin")]
@@ -300,6 +302,7 @@ enum Commands {
     },
 
     /// 报告本次构建的版本、提交与来源，用于核对是否为锁定的版本。
+    #[command(add = receipt!(Offline; version: string, source: string, target: string, registry_version: string))]
     Version,
 }
 
@@ -419,6 +422,7 @@ struct RunSelection {
 #[derive(Subcommand)]
 enum RunCommand {
     /// 在空闲 Git 工作树中写入 `run_started` 并激活新 Run，拒绝覆盖已有指针。
+    #[command(add = receipt!(Pointer; ok: boolean, run_id: string, task_ids: array, year_month: string, started_at_ms: integer, jsonl_path: string))]
     Start {
         #[arg(long = "task", value_name = "TASK_ID")]
         task: Vec<String>,
@@ -428,7 +432,7 @@ enum RunCommand {
         harness: String,
         #[arg(long)]
         runtime: Option<String>,
-        #[arg(long, requires = "runtime")]
+        #[arg(long, needs = &["runtime"])]
         runtime_version: Option<String>,
         #[arg(long, default_value = "unknown")]
         harness_version: String,
@@ -439,9 +443,11 @@ enum RunCommand {
     },
 
     /// 查看当前 worktree 的活动 Run 上下文。
+    #[command(add = receipt!(ReadRun; active: nullable_object, task_ids: nullable_array, pointer_state: string, resume_selection: nullable_string))]
     Status,
 
     /// 预览或确认已释放工作树的交接，保留原 Run 的待收尾证据。
+    #[command(add = receipt!(Handoff; ok: boolean, preview: boolean, written: integer))]
     Handoff {
         #[arg(long)]
         evidence_file: PathBuf,
@@ -450,6 +456,7 @@ enum RunCommand {
     },
 
     /// 预览或确认历史漏记工作的追溯登记，保留活动指针。
+    #[command(add = receipt!(Register; ok: boolean, preview: boolean, written: integer))]
     Backfill {
         #[arg(long)]
         evidence_file: PathBuf,
@@ -460,6 +467,7 @@ enum RunCommand {
     },
 
     /// 为当前（或指定）Run 追加关联工作项。只增不删：已关联的工作项不重复写入，Run 结束后拒绝新的关联。
+    #[command(add = receipt!(Run; ok: boolean, run_id: string, task_ids: array, written: integer, skipped_duplicates: integer, path: string))]
     LinkTask {
         #[arg(long = "task", value_name = "TASK_ID", required = true)]
         task: Vec<String>,
@@ -468,6 +476,7 @@ enum RunCommand {
     },
 
     /// 将提交关联到当前（或指定）Run。
+    #[command(add = receipt!(Run; ok: boolean, run_id: string, original_oid: string, path: string))]
     LinkCommit {
         #[arg(long)]
         oid: Option<String>,
@@ -481,6 +490,7 @@ enum RunCommand {
 
     /// 按原记录的起点结束 Run。隐式结束可复用已有终态并清理指针，显式 --run 保留指针。
     /// 终态只记录 Run 如何结束，不含用量或成本；token 与估算成本用 `art report task <TASK_ID>` 查看，由各 Run 的记录汇总。
+    #[command(add = receipt!(End; ok: boolean, run_id: string, status: string, already_ended: boolean, path: string, ended_at_ms: integer, wall_time_ms: integer, declaration: object, coverage: nullable_object))]
     End {
         #[arg(long, value_enum)]
         status: CliRunStatus,
@@ -497,6 +507,10 @@ enum RunCommand {
     },
 
     /// 只读预检当前（或指定）Run 的收尾条件、可声明的完整度和实际测量覆盖。
+    #[command(add = receipt!(ReadRun; ok: boolean, run_id: string, task_ids: array, state: string,
+        can_end: boolean, can_declare_complete: boolean, blockers: array, suggested_declaration: nullable_object,
+        needs_confirmation: array, pending: object, tool_gaps: object, end_declaration: nullable_object,
+        coverage: object, metric_coverage: object))]
     Readiness {
         #[arg(long)]
         run: Option<String>,
@@ -505,6 +519,7 @@ enum RunCommand {
     },
 
     /// 推迟结束当前工作树的活动 Run：写下待收尾记录并释放指针，待会话停止写入后用 run finalize 收尾。
+    #[command(add = receipt!(Defer; ok: boolean, run_id: string, deferred_at_ms: integer, until_ms: integer, selections: integer))]
     Defer {
         #[arg(long, value_name = "RUN_ID")]
         expect_run: Option<String>,
@@ -519,6 +534,7 @@ enum RunCommand {
     },
 
     /// 按待收尾记录以 --finalize 重新导入各文件与区间，再结束 Run。
+    #[command(add = receipt!(Finalize; ok: boolean, run_id: string, already_ended: boolean))]
     Finalize {
         #[arg(long)]
         run: String,
@@ -527,11 +543,13 @@ enum RunCommand {
     },
 
     /// 列出本仓库的待收尾记录。
+    #[command(add = receipt!(ReadRun; ok: boolean, deferred: array, damaged: array))]
     Deferred,
 
     /// 按原身份重建一个已结束的 Run，用于从私有上游日志重新采集 ART 不再读取的旧记录。
     /// 新建 Run 文件并写入给定的 `run_started` 与 `run_ended`，不读写工作树指针；文件已存在时拒绝。
     /// 之后用 `ingest --run` 与 `run link-commit --run` 补齐请求与提交关联。
+    #[command(add = receipt!(Run; ok: boolean, run_id: string, status: string, started_at_ms: integer, ended_at_ms: integer, wall_time_ms: integer))]
     Restore {
         #[arg(long)]
         run: String,
@@ -564,9 +582,11 @@ enum RunCommand {
     },
 
     /// 只清理已结束的活动运行指针。核对指定 ID 和原记录，不写入终态。
+    #[command(add = receipt!(Clear; ok: boolean, run_id: string, status: string, already_ended: boolean))]
     ClearEnded { run_id: String },
 
     /// 列出历史 Run（可按 task、status 过滤）。
+    #[command(add = receipt!(List; run_id: string, task_ids: array, timing: object))]
     List {
         #[arg(long)]
         task: Option<String>,
@@ -580,16 +600,20 @@ enum RunCommand {
 #[derive(Subcommand)]
 enum IngestCommand {
     /// 只读预览独立的请求清单或提供方回执。使用 --expect-selection 后才写入。
+    #[command(add = receipt!(Evidence; ok: boolean, dry_run: boolean, run_id: string, selection: string, observation: object_or_array, projected_run: object))]
     Evidence(hosted::Evidence),
     /// 按连续引擎段核对同一 T3 任务的原生用量。复核后使用 --expect-selection 导入。
+    #[command(add = receipt!(Timeline; ok: boolean, dry_run: boolean))]
     T3(hosted::timeline::Input),
     /// 在明确授权的本机目录中按原生会话身份只读定位日志。默认不返回路径。
+    #[command(add = receipt!(Source; ok: boolean, status: string, source: string, harness_id: string, search_complete: boolean))]
     Locate(locate::Query),
 
     /// 查询此版本可读取的来源、参数及区间规则。只检查已登记的入口，不探测本机。
     #[command(
         after_help = "art --json ingest capabilities --harness minimax/minimax-code/desktop\nart --json ingest capabilities --harness t3tools/t3code/desktop --runtime openai/codex --workflow inherited-history"
     )]
+    #[command(add = receipt!(Offline; ok: boolean, art_version: string, registry_version: string, harness_id: string, supported: boolean, sources: array))]
     Capabilities {
         #[arg(long)]
         harness: String,
@@ -600,8 +624,9 @@ enum IngestCommand {
     },
 
     /// 自动识别 Codex Desktop 原生 JSONL 与 CLI 事件流并幂等导入。
+    #[command(add = describe::import())]
     Codex {
-        #[arg(long, requires = "evidence_file")]
+        #[arg(long, needs = &["evidence_file"])]
         primary_source: Option<String>,
         #[command(flatten)]
         host: hosted::Import,
@@ -626,6 +651,7 @@ enum IngestCommand {
     },
 
     /// 导入 Claude Code 会话转录（Desktop 与交互式终端 CLI 写入的 `~/.claude/projects/<项目>/<会话>.jsonl`）并幂等追加到对应 Run 文件。
+    #[command(add = describe::import())]
     ClaudeCode {
         #[arg(long)]
         expect_selection: Option<String>,
@@ -646,6 +672,7 @@ enum IngestCommand {
     },
 
     /// 导入 Claude Code 经 OpenTelemetry 导出的日志事件（本机 OTLP 接收端写出的 OTLP/JSON 行文件）并幂等追加到对应 Run 文件。
+    #[command(add = describe::import())]
     ClaudeCodeOtel {
         #[arg(long)]
         expect_selection: Option<String>,
@@ -666,6 +693,7 @@ enum IngestCommand {
     },
 
     /// 导入 Claude Code 云端会话（Claude 项目线程）的会话事件页（`list_events` 的返回结果，一页或多页拼成的文件）并幂等追加到对应 Run 文件。
+    #[command(add = describe::import())]
     ClaudeCodeEvents {
         #[arg(long)]
         expect_selection: Option<String>,
@@ -684,6 +712,7 @@ enum IngestCommand {
     },
 
     /// 显式导入 GitHub Copilot 本地 OTel file exporter 的一个完整 session 文件。
+    #[command(add = describe::import())]
     CopilotOtel {
         #[arg(long)]
         expect_selection: Option<String>,
@@ -702,6 +731,7 @@ enum IngestCommand {
     },
 
     /// 用既有 OTel primary 校验一个 Copilot session journal；不写计量 fact。
+    #[command(add = receipt!(Reconcile; ok: boolean, dry_run: boolean, run_id: string, reconciliation: object, events_written: integer))]
     CopilotSession {
         #[arg(long)]
         file: PathBuf,
@@ -713,6 +743,7 @@ enum IngestCommand {
     },
 
     /// 导入 Antigravity 本地转录 JSONL（`transcript_full.jsonl` / `transcript.jsonl`）并幂等追加到对应 Run 文件。
+    #[command(add = describe::import())]
     Antigravity {
         #[command(flatten)]
         host: hosted::Import,
@@ -737,6 +768,7 @@ enum IngestCommand {
     },
 
     /// 导入 MiniMax Code 本地会话日志（会话目录下的 `messages.jsonl`）并幂等追加到对应 Run 文件。
+    #[command(add = describe::import())]
     Mcode {
         #[arg(long)]
         expect_selection: Option<String>,
@@ -757,6 +789,7 @@ enum IngestCommand {
     },
 
     /// 导入 ZCode 本地会话库的用量表（`<data-dir>/db/db.sqlite`，只读打开）并幂等追加到对应 Run 文件。
+    #[command(add = describe::import())]
     Zcode {
         #[arg(long)]
         expect_selection: Option<String>,
@@ -777,6 +810,7 @@ enum IngestCommand {
     },
 
     /// 导入 OpenCode 本地会话库（`<data-dir>/opencode.db`，只读打开）并幂等追加到对应 Run 文件。
+    #[command(add = describe::import())]
     Opencode {
         #[arg(long)]
         expect_selection: Option<String>,
@@ -800,26 +834,23 @@ enum IngestCommand {
     #[command(
         after_help = "art --json ingest inspect mcode --file <PATH> --since-ms <START> --until-ms <END>"
     )]
+    #[command(add = receipt!(Inspect; ok: boolean, dry_run: boolean, identity: object, range: object, events: integer, requests: integer, tools: integer, redaction_violations: array))]
     Inspect {
         #[arg(value_enum)]
         adapter: CliAdapterKind,
-        #[arg(
-            long,
-            required_unless_present = "located_stdin",
-            conflicts_with = "located_stdin"
-        )]
+        #[arg(long, unless = "located_stdin", conflicts_with = "located_stdin")]
         file: Option<PathBuf>,
         #[command(flatten)]
         located: locate::Stdin,
-        #[arg(long, requires = "harness", conflicts_with = "located_stdin")]
+        #[arg(long, needs = &["harness"], conflicts_with = "located_stdin")]
         runtime: Option<String>,
-        #[arg(long, requires = "evidence_file")]
+        #[arg(long, needs = &["evidence_file"])]
         agent_ref: Option<String>,
-        #[arg(long, requires = "evidence_file")]
+        #[arg(long, needs = &["evidence_file"])]
         primary_source: Option<String>,
-        #[arg(long, requires = "runtime", conflicts_with_all = ["located_stdin", "turns"])]
+        #[arg(long, needs = &["runtime"], conflicts_with_all = ["located_stdin", "turns"])]
         evidence_file: Option<PathBuf>,
-        #[arg(long, requires = "run")]
+        #[arg(long, needs = &["run"])]
         year_month: Option<String>,
         #[arg(long)]
         run: Option<String>,
@@ -853,7 +884,7 @@ enum IngestCommand {
         finalize: bool,
         #[arg(long, default_value_t = false, conflicts_with = "located_stdin")]
         turns: bool,
-        #[arg(long, requires = "turns")]
+        #[arg(long, needs = &["turns"])]
         previous_ended_ms: Option<i64>,
     },
 }
@@ -861,6 +892,7 @@ enum IngestCommand {
 #[derive(Subcommand)]
 enum CopilotCommand {
     /// 跟踪一个 Copilot OTel file exporter 文件，并显式绑定到给定 Run。
+    #[command(add = receipt!(Watch; ok: boolean, run_id: string, events_written: integer, events_skipped_duplicate: integer))]
     Watch {
         /// 要跟踪的 Copilot OTel JSONL 文件。
         #[arg(long)]
@@ -887,6 +919,7 @@ enum CopilotCommand {
     },
 
     /// 生成 Copilot hook 配置文件，让 sessionEnd 触发单次采集。
+    #[command(add = receipt!(Hooks; ok: boolean, hook_file: string, events: array, run_id: string))]
     InstallHooks {
         /// Copilot OTel file exporter 输出路径（写入 hook 命令）。
         #[arg(long)]
@@ -924,6 +957,7 @@ enum CopilotCommand {
 #[derive(Subcommand)]
 enum SyncCommand {
     /// 仅离线合并明确的修复、重试和验收关联。预览不会写入数据仓。
+    #[command(add = receipt!(Links; dry_run: boolean, added: integer, duplicates: integer, preview: string, linked: object))]
     Links {
         #[arg(long)]
         file: PathBuf,
@@ -933,6 +967,7 @@ enum SyncCommand {
         expect: Option<String>,
     },
     /// 对齐最终入队 PR 提交序列与合入 main 后的提交序列，写入 `prs/<bucket>/pr-<n>.json`。
+    #[command(add = receipt!(SyncGit; ok: boolean, pr: integer, total_commits: integer, resolved: integer, replay: object, path: string))]
     Pr {
         #[arg(long)]
         pr: u64,
@@ -946,7 +981,7 @@ enum SyncCommand {
         rewrite: Vec<String>,
         #[arg(long, value_name = "RUN:OLD:...:FINAL")]
         drop_rewrite: Vec<String>,
-        #[arg(long, value_name = "OLD", requires = "rewrite")]
+        #[arg(long, value_name = "OLD", needs = &["rewrite"])]
         keep_base: Vec<String>,
         #[arg(long)]
         task: Option<String>,
@@ -957,6 +992,7 @@ enum SyncCommand {
     },
 
     /// 记录无 PR 的纯调研/评审 Task 闭环状态到 `tasks/<bucket>/task-<n>.json`。
+    #[command(add = receipt!(Sync; ok: boolean, task_id: string, status: string, path: string))]
     Task {
         #[arg(long)]
         issue: u64,
@@ -969,6 +1005,7 @@ enum SyncCommand {
     },
 
     /// 删除并从 JSONL 全量幂等重建本地 SQLite 索引缓存。
+    #[command(add = receipt!(Cache; ok: boolean, db: string, events_ingested: integer))]
     Rebuild {
         #[arg(long)]
         db: Option<PathBuf>,
@@ -978,6 +1015,7 @@ enum SyncCommand {
 #[derive(Subcommand)]
 enum ReportCommand {
     /// 核对已关联的小计和依据。仅指定 Run 时展开可选请求引用。
+    #[command(add = receipt!(Report; task_id: string, links: array, linked: nullable_object))]
     Links {
         task_id: String,
         #[arg(long)]
@@ -988,6 +1026,7 @@ enum ReportCommand {
         db: Option<PathBuf>,
     },
     /// 输出单个 Task 的全景报告（质量 / 投入 / 耗时 / 覆盖率）。
+    #[command(add = receipt!(Report; task_id: string, total_runs: integer, metric_coverage: object, member_work: object))]
     Task {
         task_id: String,
         #[arg(long)]
@@ -1003,6 +1042,7 @@ enum ReportCommand {
     /// 读取工作项内所有命中的 Run 明细。至少指定一个筛选条件，多条件取交集。
     #[command(group(clap::ArgGroup::new("selector")
         .args(["run", "failed_or_cancelled", "incomplete", "unmeasured"]).required(true).multiple(true)))]
+    #[command(add = receipt!(Report; task_id: string, total_runs: integer, matched_runs: integer, runs: array))]
     Runs {
         task_id: String,
         #[arg(long, value_name = "RUN_ID")]
@@ -1018,6 +1058,7 @@ enum ReportCommand {
     },
 
     /// 按维度解释单个工作项的 Token 投入、时间轴和已记录的评审返工。
+    #[command(add = receipt!(Report; task_id: string, runs: integer, by: object, metric_coverage: object))]
     Breakdown {
         task_id: String,
         #[arg(long, value_enum, default_value = "role")]
@@ -1029,6 +1070,7 @@ enum ReportCommand {
     },
 
     /// 对照同类工作项的验收、投入与交付时间。仅使用声明的截止快照。
+    #[command(add = receipt!(Report; scope: object, groups: array, all: object))]
     Compare {
         #[arg(long, value_name = "FILE")]
         cohort: PathBuf,
@@ -1037,12 +1079,14 @@ enum ReportCommand {
     },
 
     /// 输出全局与按模型/档位分组的汇总统计。
+    #[command(add = receipt!(Report; total_tasks: integer, total_runs: integer, request_coverage: object))]
     Summary {
         #[arg(long)]
         db: Option<PathBuf>,
     },
 
     /// 诊断采集不完整的运行、未解析 main_oid 的提交及缺少评审返工轮次的 PR。
+    #[command(add = receipt!(Report; metric_coverage: object, member_gaps: object, art_pin: object))]
     Doctor {
         #[arg(long)]
         db: Option<PathBuf>,
@@ -1051,6 +1095,12 @@ enum ReportCommand {
 
 const INSPECT_RUN: &str = "run_01kbg8m2q4r6t8v9x0z2b4d6f8";
 const INSPECT_PRODUCER: &str = "inspect-proc";
+
+fn private_registration_args() -> bool {
+    env::args_os()
+        .skip_while(|arg| arg != "run")
+        .any(|arg| arg == "handoff" || arg == "backfill")
+}
 
 fn private_ingest_args() -> bool {
     let mut args = env::args_os().skip_while(|arg| arg != "ingest").skip(1);
@@ -1268,65 +1318,37 @@ fn run() -> ExitCode {
         Err(err)
             if err.use_stderr()
                 && env::args_os()
-                    .skip_while(|arg| arg != "run")
-                    .any(|arg| arg == "handoff" || arg == "backfill") =>
+                    .take_while(|a| a != "--")
+                    .any(|a| a == "--json") =>
         {
-            if env::args_os().any(|arg| arg == "--json") {
-                eprintln!(
-                    "{}",
-                    json!({"ok":false,"kind":"validation","error":"invalid_arguments"})
-                );
-            } else {
-                eprintln!("invalid_arguments: art run --help");
+            // Check the private paths before formatting clap's error. It can
+            // contain a supplied value, even when parsing never reached it.
+            let protected = private_registration_args() || private_sync_links();
+            let ingest = !protected && private_ingest_args();
+            if protected || ingest || private_report_action().is_some() {
+                return diagnostic::parse(&err, "invalid_arguments", ingest);
             }
+            return diagnostic::parse(&err, &help::json_error(&err, flag), false);
+        }
+        Err(err) if err.use_stderr() && private_registration_args() => {
+            eprintln!("invalid_arguments: art run --help");
             return ExitCode::from(2);
         }
         Err(err) if err.use_stderr() && private_sync_links() => {
-            if env::args_os().any(|arg| arg == "--json") {
-                eprintln!(
-                    "{}",
-                    json!({"ok":false,"kind":"validation","error":"invalid_arguments"})
-                );
-            } else {
-                eprintln!("invalid_arguments: art sync links --help");
-            }
+            eprintln!("invalid_arguments: art sync links --help");
             return ExitCode::from(2);
         }
         Err(err) if err.use_stderr() && private_ingest_args() => {
-            // Clap diagnostics can quote a private session ID, path or argument.
-            if env::args_os().any(|arg| arg == "--json") {
-                eprintln!(
-                    "{}",
-                    json!({"ok":false, "kind":"validation", "status":"invalid_arguments", "error":"invalid_arguments"})
-                );
-            } else {
-                eprintln!("invalid_arguments: {}", lang.text("check-ingest"));
-            }
+            eprintln!("invalid_arguments: {}", lang.text("check-ingest"));
             return ExitCode::from(2);
         }
-        // A parse failure can contain the offending argument, including a
-        // path. The typed command is unavailable until parsing succeeds.
         Err(err)
             if err.use_stderr()
                 && let Some(action) = private_report_action() =>
         {
-            if env::args_os().any(|arg| arg == "--json") {
-                eprintln!(
-                    "{}",
-                    json!({"ok":false, "kind":"validation", "error":"invalid_arguments"})
-                );
-            } else {
-                eprintln!(
-                    "invalid_arguments: {}",
-                    msg!(lang, "check-report", action = action)
-                );
-            }
-            return ExitCode::from(2);
-        }
-        Err(err) if err.use_stderr() && env::args_os().any(|arg| arg == "--json") => {
             eprintln!(
-                "{}",
-                json!({"ok": false, "kind": "validation", "error": help::json_error(&err, flag)})
+                "invalid_arguments: {}",
+                msg!(lang, "check-report", action = action)
             );
             return ExitCode::from(2);
         }
@@ -1374,80 +1396,22 @@ fn run() -> ExitCode {
     };
     // This also covers failures before dispatch, such as a broken config.
     let result = execute(cli, lang).map_err(|err| match (private_error, err) {
-        (_, CliError::Links(code)) => match code {
-            "read_failed" | "write_conflict" | "lock_held" | "lock_unverified" => {
-                CliError::Runtime(code.into())
-            }
-            _ => CliError::Validation(code.into()),
-        },
-        (Some("compare_query_failed"), CliError::Validation(code)) => {
+        (_, e @ CliError::Links(_)) => e,
+        (Some("compare_query_failed"), CliError::Validation(reason)) => {
             // Only these static diagnostics may cross the redaction boundary.
-            match code.as_str() {
-                "undeclared_dataset" | "invalid_cohort" | "invalid_arguments" => {
-                    CliError::Validation(code)
-                }
-                _ => CliError::Validation("invalid_arguments".into()),
-            }
+            let code = match reason.as_str() {
+                "undeclared_dataset" => "undeclared_dataset",
+                "invalid_cohort" => "invalid_cohort",
+                _ => "invalid_arguments",
+            };
+            CliError::Validation(code.into()).coded(code)
         }
-        (Some(code), _) => CliError::Runtime(code.into()),
+        (Some(code), _) => CliError::Runtime(code.into()).coded(code),
         (None, err) => err,
     });
     match result {
         Ok(()) => ExitCode::SUCCESS,
-        Err(CliError::Runtime(msg)) => {
-            if json_mode {
-                eprintln!(
-                    "{}",
-                    json!({ "ok": false, "kind": "runtime", "error": msg })
-                );
-            } else {
-                eprintln!("{}: {}", lang.text("error"), lang.diagnostic(&msg));
-            }
-            ExitCode::FAILURE
-        }
-        Err(CliError::Links(_)) => unreachable!("mapped above"),
-        Err(CliError::Validation(msg)) => {
-            if json_mode {
-                eprintln!(
-                    "{}",
-                    json!({ "ok": false, "kind": "validation", "error": msg })
-                );
-            } else {
-                eprintln!(
-                    "{}: {}",
-                    lang.text("validation-error"),
-                    lang.diagnostic(&msg)
-                );
-            }
-            ExitCode::from(2)
-        }
-        Err(CliError::Detailed(err, mut done)) => {
-            let (kind, prefix, code) = match &err {
-                WriteError::Validation(_) => ("validation", lang.text("validation-error"), 2),
-                WriteError::Runtime(_) => ("runtime", lang.text("error"), 1),
-            };
-            if json_mode {
-                done["ok"] = json!(false);
-                done["kind"] = json!(kind);
-                done["error"] = json!(err.message());
-                eprintln!("{done}");
-            } else {
-                let detail = if done.get("search_complete").is_some()
-                    && let Some(status) = done["status"].as_str()
-                {
-                    msg!(
-                        lang,
-                        "operation-failed",
-                        code = status,
-                        hint = lang.text("check-selection")
-                    )
-                } else {
-                    lang.diagnostic(err.message())
-                };
-                eprintln!("{prefix}: {detail}");
-            }
-            ExitCode::from(code)
-        }
+        Err(err) => err.emit(lang, json_mode),
     }
 }
 
@@ -1492,6 +1456,11 @@ fn require_utf8_path(path: &Path, name: &str) -> Result<(), CliError> {
     Ok(())
 }
 
+fn resolve_data_repo(path: Option<&Path>, cfg: &UserConfig) -> Result<PathBuf, CliError> {
+    agent_run_tracker::config::resolve_data_repo(path, cfg)
+        .map_err(|e| CliError::Runtime(e).coded("data_repo_required"))
+}
+
 fn load_db_for_query(
     data_repo: &Path,
     repo: &str,
@@ -1523,6 +1492,9 @@ fn query_store(db_opt: Option<&Path>, cfg: &UserConfig) -> Result<TelemetryDb, C
 }
 
 fn execute(cli: Cli, lang: Lang) -> Result<(), CliError> {
+    if let Commands::Describe { path } = &cli.command {
+        return describe::execute(path, lang, cli.json, cli.quiet);
+    }
     let cwd = env::current_dir().map_err(|err| format!("无法获取当前工作目录: {err}"))?;
     let cfg = match &cli.command {
         Commands::Registry { .. } | Commands::Version => UserConfig::default(),
@@ -1538,7 +1510,7 @@ fn execute(cli: Cli, lang: Lang) -> Result<(), CliError> {
         {
             UserConfig::default()
         }
-        _ => load_user_config()?,
+        _ => load_user_config().map_err(|e| CliError::Runtime(e).coded("config_unavailable"))?,
     };
     let opts = GlobalOpts {
         lang,
@@ -1549,6 +1521,7 @@ fn execute(cli: Cli, lang: Lang) -> Result<(), CliError> {
     };
 
     match cli.command {
+        Commands::Describe { .. } => unreachable!("handled before configuration"),
         Commands::Init {
             data_repo,
             repo,
@@ -1674,8 +1647,15 @@ fn execute(cli: Cli, lang: Lang) -> Result<(), CliError> {
                 local: &local,
                 notify: &notify,
             };
-            let report =
-                publish_scoped(&request, &mut GhCli, Some(watch), expect_scope.as_deref())?;
+            let mut progress = Progress::default();
+            let report = publish_with_progress(
+                &request,
+                &mut GhCli,
+                Some(watch),
+                expect_scope.as_deref(),
+                &mut progress,
+            )
+            .map_err(|e| CliError::publication(e, &progress))?;
             if opts.json {
                 let mut value = serde_json::to_value(&report)
                     .map_err(|err| format!("序列化发布结果失败: {err}"))?;
@@ -1690,12 +1670,14 @@ fn execute(cli: Cli, lang: Lang) -> Result<(), CliError> {
         Commands::Validate { root, base } => {
             let explicit = root.as_deref().or(opts.data_repo.as_deref());
             let target = configured_data_repo(explicit, &cfg).unwrap_or_else(|| PathBuf::from("."));
-            let mut report = validate_data_repo(&target)?;
+            let mut report = validate_data_repo(&target)
+                .map_err(|e| CliError::Runtime(e).coded("validation_unavailable"))?;
             // The baseline check runs even when the full validation found
             // errors, so that every violation is listed at once.
             let base_oid = match base.as_deref() {
                 Some(rev) => {
-                    let check = check_against_base(&target, rev)?;
+                    let check = check_against_base(&target, rev)
+                        .map_err(|e| CliError::Runtime(e).coded("baseline_unavailable"))?;
                     report.errors.extend(check.violations);
                     Some(check.base_oid)
                 }
@@ -1753,7 +1735,11 @@ fn execute(cli: Cli, lang: Lang) -> Result<(), CliError> {
                     format!("校验失败：共 {count} 项违规")
                 } else {
                     msg!(lang, "validation-count", count = count)
-                }))
+                }).details(json!({
+                    "code":"validation_failed",
+                    "violation_codes":report.errors.iter().filter_map(|e| diagnostic::rule(e)).collect::<BTreeSet<_>>(),
+                    "stdout":"receipt",
+                })))
             }
         }
     }
@@ -1772,7 +1758,7 @@ fn check_dataset(root: &Path, repo: &str, task_ids: &[String]) -> Result<(), Cli
             .find_map(|task| work_item_violation(datasets.as_ref(), repo, task))
     });
     match violation {
-        Some(violation) => Err(CliError::Validation(violation.to_string())),
+        Some(violation) => Err(CliError::Validation(violation.to_string()).coded(violation.code)),
         None => Ok(()),
     }
 }
@@ -1781,7 +1767,7 @@ fn check_dataset(root: &Path, repo: &str, task_ids: &[String]) -> Result<(), Cli
 fn work_item_ids(tasks: Vec<String>) -> Result<Vec<String>, CliError> {
     let mut ids: Vec<String> = Vec::with_capacity(tasks.len());
     for task in tasks {
-        parse_work_item(&task).map_err(CliError::Validation)?;
+        parse_work_item(&task).map_err(|e| CliError::Validation(e).coded("invalid_work_item"))?;
         if !ids.contains(&task) {
             ids.push(task);
         }
@@ -1929,37 +1915,29 @@ fn interrupted_start_text(lang: Lang, found: &InterruptedStart) -> String {
 /// Add an interrupted start to the JSON of a failure. The lock file that
 /// named it is gone when the command ends, so this is its last report.
 fn with_interrupted_start(err: CliError, found: &InterruptedStart) -> CliError {
-    let found = json!({ "interrupted_start": found });
-    match err {
-        CliError::Runtime(text) => CliError::Detailed(WriteError::Runtime(text), found),
-        CliError::Validation(text) => CliError::Detailed(WriteError::Validation(text), found),
-        err => err,
-    }
+    err.details(json!({ "interrupted_start": found }))
 }
 
 /// The error of a command that needs the active Run of an idle worktree.
 fn no_current_run(cli: &GlobalOpts, tree: &ActiveRunLock, expected: Option<&str>) -> CliError {
-    let interrupted = tree.interrupted_start();
-    if expected.is_some() && cli.json {
-        let mut fields = json!({ "code": "no_active_run" });
-        if let Some(found) = interrupted {
-            fields["interrupted_start"] = json!(found);
-        }
-        return CliError::Detailed(WriteError::Runtime("no_active_run".into()), fields);
-    }
-    let error = cli.error_text(
-        "no-current-run",
-        "当前工作树没有活动 Run，请用 art run status 核对",
-    );
-    match interrupted {
+    let error = if expected.is_some() && cli.json {
+        "no_active_run".into()
+    } else {
+        cli.error_text(
+            "no-current-run",
+            "当前工作树没有活动 Run，请用 art run status 核对",
+        )
+    };
+    match tree.interrupted_start() {
         Some(found) if cli.json => with_interrupted_start(error.into(), &found),
         Some(found) => format!("{error} {}", interrupted_start_text(cli.lang, &found)).into(),
-        None => error.into(),
+        None => CliError::Runtime(error),
     }
+    .coded("no_active_run")
 }
 
 fn active_error(code: &'static str) -> CliError {
-    CliError::Detailed(WriteError::Runtime(code.into()), json!({ "code": code }))
+    CliError::Runtime(code.into()).coded(code)
 }
 
 /// Keep the lock from the identity check through the last side effect.
@@ -1970,7 +1948,9 @@ fn lock_active_run(
     expected: Option<&str>,
 ) -> Result<(ActiveRunLock, ActiveRun), CliError> {
     if let Some(id) = expected {
-        validate_run_id(id).map_err(|_| CliError::Validation("invalid_expected_run".into()))?;
+        validate_run_id(id).map_err(|_| {
+            CliError::Validation("invalid_expected_run".into()).coded("invalid_expected_run")
+        })?;
     }
     let tree = ActiveRunLock::acquire(cwd)?;
     let missing = || no_current_run(cli, &tree, expected);
@@ -2012,7 +1992,9 @@ fn persist_run_start(
     match worktree.activate(active) {
         Ok(pointer) => Ok((record.path.clone(), pointer)),
         Err(err) => {
-            let recovery = match fs::remove_file(&record.path) {
+            let rollback = fs::remove_file(&record.path);
+            let rolled_back = rollback.is_ok();
+            let recovery = match rollback {
                 Ok(()) => cli.error_text(
                     "rolled-back",
                     "已撤回本次新记录。修复指针写入问题并确认工作树空闲后再启动",
@@ -2032,23 +2014,27 @@ fn persist_run_start(
                     },
                 ),
             };
-            Err(cli
-                .error_message(
-                    format!(
-                        "未激活 {}: {err}。请用 `art run status` 核对归属。{recovery}",
-                        active.run_id
-                    ),
-                    |lang| {
-                        msg!(
-                            lang,
-                            "failed-activate",
-                            id = active.run_id,
-                            reason = lang.diagnostic(&err),
-                            recovery = recovery
-                        )
-                    },
-                )
-                .into())
+            Err(CliError::Runtime(cli.error_message(
+                format!(
+                    "未激活 {}: {err}。请用 `art run status` 核对归属。{recovery}",
+                    active.run_id
+                ),
+                |lang| {
+                    msg!(
+                        lang,
+                        "failed-activate",
+                        id = active.run_id,
+                        reason = lang.diagnostic(&err),
+                        recovery = recovery
+                    )
+                },
+            ))
+            .details(json!({
+                "code":"activation_failed", "run_id":active.run_id,
+                "outcome":if rolled_back {"failed"} else {"partial"},
+                "steps":{"run_start":"completed","activation":"failed",
+                    "rollback":if rolled_back {"completed"} else {"failed"}}
+            })))
         }
     }
 }
@@ -2113,7 +2099,7 @@ fn handle_run(
                     });
                 return Err(CliError::Detailed(
                     WriteError::Runtime(err),
-                    json!({"pointer_state":state}),
+                    json!({"pointer_state":state, "code":"active_run_exists"}),
                 ));
             }
             // Read before this start announces its own Run in the lock file, and
@@ -2283,7 +2269,13 @@ fn handle_run(
                 .map(|task| task_linked(&target.id, task))
                 .collect();
             let report = target.append(&events, || Ok(()))?;
-            let linked = linked_tasks(&report.path)?;
+            let linked = linked_tasks(&report.path).map_err(|e| {
+                e.partial(
+                    "link_readback_failed",
+                    json!({"link_task":"completed","readback":"failed"}),
+                )
+                .details(json!({"written":report.written,"run_id":target.id}))
+            })?;
             if cli.json {
                 println!(
                     "{}",
@@ -2706,7 +2698,7 @@ fn oid_error(input: &str, run: &str, err: OidError) -> CliError {
         OidError::Git(reason) => CliError::Runtime(format!(
             "无法运行 git 解析 --oid `{input}`：`{reason}` ({code})"
         )),
-    }
+    }.coded(code)
 }
 
 /// Explicit targets never adopt or release a worktree pointer.
@@ -2717,9 +2709,9 @@ fn resolve_run_target(
     run_id: String,
     explicit_ym: Option<String>,
 ) -> Result<RunTarget, CliError> {
-    validate_run_id(&run_id).map_err(CliError::Validation)?;
+    validate_run_id(&run_id).map_err(CliError::invalid_run_id)?;
     let ym = explicit_ym.unwrap_or_else(|| utc_year_month(now_ms()));
-    validate_year_month(&ym).map_err(CliError::Validation)?;
+    validate_year_month(&ym).map_err(CliError::invalid_month)?;
     let data_repo = run_data_root(cwd, &resolve_data_repo(cli.data_repo.as_deref(), cfg)?)?;
     let repo = repo_key(
         &repos_dir(&data_repo),
@@ -2761,6 +2753,7 @@ impl RunSelection {
                     "missing-run",
                     "当前 worktree 没有活动 Run：请先运行 `art run start` 或显式传入 --run <RUN_ID>",
                 ))
+                .coded("no_active_run")
             })?;
             (None, active)
         };
@@ -2845,7 +2838,11 @@ enum ActiveWrite {
 fn check_active_month(active: &ActiveRun, month: Option<&str>) -> Result<(), CliError> {
     validate_year_month(month.unwrap_or(&active.year_month)).map_err(CliError::Validation)?;
     if month.is_some_and(|m| m != active.year_month) {
-        return Err(format!("--year-month 与 {} 的活动指针不匹配", active.run_id).into());
+        return Err(CliError::Runtime(format!(
+            "--year-month 与 {} 的活动指针不匹配",
+            active.run_id
+        ))
+        .coded("active_run_mismatch"));
     }
     Ok(())
 }
@@ -2876,12 +2873,18 @@ fn active_data_root(
     if let Some(selected) = &cli.repo
         && repo_key(&repos, selected)? != active_key
     {
-        return Err(format!("--repo 与 {id} 的活动指针不匹配").into());
+        return Err(
+            CliError::Runtime(format!("--repo 与 {id} 的活动指针不匹配"))
+                .coded("active_run_mismatch"),
+        );
     }
     if let Some(selected) = &cli.data_repo {
         let selected = run_data_root(cwd, selected)?;
         if selected != root && canonical_root(&selected)? != root {
-            return Err(format!("--data-repo 与 {id} 的活动指针不匹配").into());
+            return Err(
+                CliError::Runtime(format!("--data-repo 与 {id} 的活动指针不匹配"))
+                    .coded("active_run_mismatch"),
+            );
         }
     }
     Ok(root)
@@ -3807,12 +3810,15 @@ fn ingest_log_inner(
                     ),
                 )
             {
-                eprintln!("{}", msg!(cli.lang, "pending-unrecorded", error = err));
+                cli.warning(
+                    "pending_unrecorded",
+                    msg!(cli.lang, "pending-unrecorded", error = err),
+                );
             }
         },
     )?;
     if moved.get() {
-        eprintln!("{}", cli.lang.text("pending-moved"));
+        cli.warning("pending_moved", cli.lang.text("pending-moved"));
     }
     if cli.json {
         let mut fields = json!({
@@ -3968,20 +3974,32 @@ fn handle_copilot(
             interval_ms,
             once,
             hook,
-        } => watch_copilot_otel(
-            &file,
-            CopilotWatchOptions {
-                run,
-                producer_id,
-                year_month,
-                interval_ms,
-                once,
-                hook,
-            },
-            cwd,
-            cfg,
-            cli,
-        ),
+        } => {
+            let mut imports = 0;
+            watch_copilot_otel(
+                &file,
+                CopilotWatchOptions {
+                    run,
+                    producer_id,
+                    year_month,
+                    interval_ms,
+                    once,
+                    hook,
+                },
+                cwd,
+                cfg,
+                cli,
+                &mut imports,
+            )
+            .map_err(|err| {
+                if imports == 0 {
+                    err
+                } else {
+                    err.details(json!({"outcome":"partial", "imports_completed":imports,
+                    "steps":{"imports":"completed","watch":"failed"},"stdout":"prior_receipts"}))
+                }
+            })
+        }
         CopilotCommand::InstallHooks {
             otel_file,
             run,
@@ -4174,7 +4192,8 @@ fn install_copilot_hooks(
                 return Err(CliError::Validation(format!(
                     "{} 已存在；拒绝覆盖（需要时加 --force）",
                     path.display()
-                )));
+                ))
+                .coded("overwrite_authorization_required"));
             }
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent).map_err(|err| {
@@ -4239,6 +4258,7 @@ fn watch_copilot_otel(
     cwd: &Path,
     cfg: &UserConfig,
     cli: &GlobalOpts,
+    imports: &mut usize,
 ) -> Result<(), CliError> {
     let CopilotWatchOptions {
         run,
@@ -4457,7 +4477,7 @@ fn watch_copilot_otel(
             older.push((entry, None));
         }
         let before = reported.insert(anchor.clone(), waiting.clone());
-        report_waiting(cli.lang, waiting.difference(&before.unwrap_or_default()));
+        report_waiting(cli, waiting.difference(&before.unwrap_or_default()));
         let current_start = merged.len() as u64;
         merged.push_str(&raw);
         // The verified immutable snapshot is what the session check, the
@@ -4486,7 +4506,7 @@ fn watch_copilot_otel(
                     return Err(CliError::Runtime(
                         "OTel 文件尚无 chat span，hook 无法校验 session，稍后重试 (copilot_hook_no_calls)"
                             .to_string(),
-                    ));
+                    ).coded("copilot_hook_no_calls"));
                 }
             }
         }
@@ -4539,6 +4559,7 @@ fn watch_copilot_otel(
                 cfg,
                 cli,
             )?;
+            *imports += 1;
         }
 
         // Map what a later round still needs back to the generations that hold
@@ -4553,9 +4574,11 @@ fn watch_copilot_otel(
             |place, time_ms| parsed.has_span_started_by(place, time_ms),
         );
         if kept.given_up > 0 {
-            eprintln!(
-                "{}",
-                msg!(cli.lang, "copilot-recovery-given-up", count = kept.given_up)
+            let lang = if cli.json { Lang::En } else { cli.lang };
+            cli.watch_warning(
+                "pending_recovery_given_up",
+                kept.given_up,
+                msg!(lang, "copilot-recovery-given-up", count = kept.given_up),
             );
         }
         if kept.entries.is_empty() {
@@ -4584,7 +4607,8 @@ fn watch_copilot_otel(
         }
         // The lock covers this whole round, so the state read at the top is
         // still current and no merge is needed.
-        watch::save(&state_path, &state).map_err(CliError::Runtime)?;
+        watch::save(&state_path, &state)
+            .map_err(|e| CliError::Runtime(e).coded("watch_state_failed"))?;
 
         if !others.is_empty() {
             continue;
@@ -4634,7 +4658,8 @@ enum Wait {
 }
 
 /// Warn of the replaced files that the watcher begins to wait for.
-fn report_waiting<'a>(lang: Lang, files: impl Iterator<Item = &'a (String, Wait)>) {
+fn report_waiting<'a>(cli: &GlobalOpts, files: impl Iterator<Item = &'a (String, Wait)>) {
+    let lang = if cli.json { Lang::En } else { cli.lang };
     let mut counts = BTreeMap::new();
     for (_, wait) in files {
         *counts.entry(wait).or_insert(0) += 1;
@@ -4650,7 +4675,12 @@ fn report_waiting<'a>(lang: Lang, files: impl Iterator<Item = &'a (String, Wait)
                 reason = reason
             ),
         };
-        eprintln!("{warning}");
+        let code = match wait {
+            Wait::Missing => "pending_recovery_unavailable",
+            Wait::Ambiguous => "rotated_file_ambiguous",
+            Wait::Refused(_) => "rotated_file_refused",
+        };
+        cli.watch_warning(code, count, warning);
     }
 }
 
@@ -5708,9 +5738,10 @@ fn handle_ingest(
             if violations.is_empty() {
                 Ok(())
             } else {
-                Err(CliError::Validation(
-                    cli.error_text("redaction-violation", "预检发现脱敏违规"),
-                ))
+                Err(
+                    CliError::Validation(cli.error_text("redaction-violation", "预检发现脱敏违规"))
+                        .details(json!({"code":"redaction","stdout":"receipt"})),
+                )
             }
         }
     }
@@ -5814,9 +5845,12 @@ fn handle_sync(
                     let outcome = verify_rebased_replay(&repo_dir, &original.oid, &landed.oid);
                     if let Some(detail) = &outcome.diagnostic {
                         // Git 原始错误文本可能含本机路径，只写本地诊断，不进入记录。
-                        eprintln!(
-                            "art: replay of {} could not be completed: {detail}",
-                            &original.oid[..original.oid.len().min(12)]
+                        cli.warning(
+                            "replay_unavailable",
+                            format!(
+                                "art: replay of {} could not be completed: {detail}",
+                                &original.oid[..original.oid.len().min(12)]
+                            ),
                         );
                     }
                     match outcome.verdict {
@@ -5840,7 +5874,14 @@ fn handle_sync(
             };
             let (path, links) =
                 sync_pr_with_rewrites(&data_repo, &repo, &record, &drop_rewrite, |verified| {
-                    verify_rewrites(&repo_dir, &pr_commits, &rewrite, &keep_base, verified)
+                    verify_rewrites_with_diagnostics(
+                        &repo_dir,
+                        &pr_commits,
+                        &rewrite,
+                        &keep_base,
+                        verified,
+                        |message| cli.warning("rewrite_replay_unavailable", message),
+                    )
                 })?;
             if cli.json {
                 println!(

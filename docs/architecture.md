@@ -90,6 +90,8 @@ Command line, compiled into the `art` binary only:
 | Module | Responsibility |
 | --- | --- |
 | `main.rs` | Entry point, clap definitions, command handlers and exit codes |
+| `describe.rs` | Offline description of the built clap tree, with result and effect metadata on command variants |
+| `diagnostic.rs` | Versioned JSON diagnostics, retry guidance and preservation of command-specific receipts |
 | `report.rs`, `report/` | Text rendering of reports |
 | `task_fields.rs` | [JSON field selection and pagination](cli-design.md#select-task-fields) on a single task snapshot |
 | `run_end.rs`, `run_restore.rs`, `run_defer.rs` | Ending a Run; restoring an ended Run; deferring and finalizing an end |

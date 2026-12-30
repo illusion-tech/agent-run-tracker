@@ -15,6 +15,7 @@ unclear, pause tracking and continue the underlying task.
 | Install this Skill | [Install the Agent Skill](references/installation.md) |
 | Look up or check a harness, runtime or model ID | [Check identity offline](#check-identity-offline), then stop |
 | See the active Run | `art --json run status` |
+| Inspect a command offline | `art --json describe run end` or supply another command path |
 | Read a report | [Read a report](#read-a-report); no Run is needed |
 | Track a Run | [Discover a source](#discover-a-source-before-recording) and [start or resume](#start-or-resume) |
 | Track a T3 task | [Check the host and engine](#check-identity-offline), then [select the timeline](references/ingestion.md#collect-a-t3-task-across-engines) |
@@ -26,6 +27,13 @@ For a person who asks for a language, add `--lang zh-CN` or `--lang en`.
 automation, rely on option names, diagnostic codes and JSON fields: the
 display language changes neither Compact nor JSON output, including strings
 such as `preview`, `guidance`, `refine` and error messages.
+
+Use `art --json describe` to discover commands without opening a repository,
+logs or credentials. For `schema_version: 1`, follow `subcommands` and check
+the leaf's arguments, groups, constraints, result, streams and effects.
+Read both streams and the exit status. On failure, use the final stderr
+diagnostic and [check the retry guidance](references/reconciliation.md#handle-errors-locally)
+before doing more work. A description never authorizes a write.
 
 ## Read a report
 

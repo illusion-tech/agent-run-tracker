@@ -23,7 +23,7 @@ fn child_path(path: &str, name: &str) -> String {
     }
 }
 
-fn localize(cmd: Command, path: &str, lang: Lang) -> Command {
+pub(super) fn localize(cmd: Command, path: &str, lang: Lang) -> Command {
     let about = if cmd.get_name() == "help" {
         lang.text("help-help")
     } else {
