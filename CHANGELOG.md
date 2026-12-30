@@ -25,6 +25,9 @@ are described on their GitHub Release pages.
   appending. Every changed publication now checks its reviewed files,
   baseline, destination and merge options before pushing.
 
+- **Open a new projection cache faster** (#222). ART creates the layout in
+  one transaction. Repeated reports on the same connection reuse query
+  plans and read fresh evidence, including proofs added by other Runs.
 - **Read selected task fields as JSON** (#209). Use
   `art --json report task "$task" --fields total_runs,total_tokens,metric_coverage.total_tokens`
   to check Run count, token bounds and gaps. Page through Run rows,

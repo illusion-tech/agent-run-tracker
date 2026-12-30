@@ -159,6 +159,10 @@ fields can still contain zero when no timing was measured.
 
 ## When to return to the source
 
+The [projection changes](architecture.md#64-write-and-projection-transactions)
+in #222 keep layout 55 and the existing event formats. They require no
+migration or re-import. Prepared statements live only on the open connection.
+
 | Situation | Action |
 | --- | --- |
 | Only the cache layout changed | Rebuild from the public JSONL. No raw logs or private receipts are required. |

@@ -55,8 +55,9 @@ one sample holds. A path that the sample never took needs a rule too.
    it is encoded and decoded.
 3. `src/rules.rs`: the record rules of the new key, such as `native_binding` and
    `record_kind`.
-4. `src/store.rs`: the list of sources in the `run_gaps` view, when the source
-   has a coverage gap of its own.
+4. `src/store.rs`: add source-specific gaps to `common_run_gaps`. Sources
+   whose requests alone prove only a lower bound belong in the `run_gaps`
+   query in `prepare_coverage`.
 5. `src/usage.rs`: the arm of `Semantics::of` for the source, when its input
    categories add up to the input total (`Input::Partition`) instead of
    overlapping (`Input::Subsets`).

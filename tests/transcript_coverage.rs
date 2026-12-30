@@ -2327,6 +2327,92 @@ fn a_run_that_misses_the_second_call_of_a_segment_keeps_the_lower_bound() {
 }
 
 #[test]
+fn a_pending_proof_without_any_request_still_names_its_check() {
+    let mut db = store_with(Some(vec![]));
+    // An existing gap makes doctor show the Run even without requests.
+    let mut end = ended(&run(3));
+    let EventPayload::RunEnded { provenance, .. } = &mut end.payload else {
+        unreachable!()
+    };
+    provenance.completeness = Completeness::Partial;
+    provenance.gap_reason = Some("missing_usage".to_owned());
+    db.ingest(vec![started(&run(3)), end]);
+    assert_eq!(verdict(&db, 3), checks(&[]));
+    let pending = [
+        prompt("P", None, 1),
+        api("P-req", None, 2, "2.1.353"),
+        reply("P1", "P-req", 3, None),
+    ];
+    import_with(&mut db, 3, &pending, WHOLE, false);
+    assert_eq!(db.global_summary().unwrap().total_requests, 0);
+    assert_eq!(verdict(&db, 3), checks(&["selection_pending"]));
+}
+
+#[test]
+fn cached_reports_follow_committed_cross_run_proofs_and_reverse_replay() {
+    let dir = temp("coverage-reader");
+    let path = dir.join("projection.sqlite");
+    let mut writer = TelemetryDb::open(&path).unwrap();
+    for n in [1, 2] {
+        let id = run(n);
+        writer
+            .ingest_events(&[started(&id), linked(&id, &task(u32::from(n))), ended(&id)])
+            .unwrap();
+    }
+    let reader = TelemetryDb::open(&path).unwrap();
+    let reports = |db: &TelemetryDb| {
+        (
+            db.list_runs(None, None).unwrap(),
+            db.global_summary().unwrap(),
+            db.doctor_report().unwrap(),
+            db.task_summary(&task(2)).unwrap(),
+        )
+    };
+    let mut source = store();
+    // Warm the empty plan before the other connection adds any transcript.
+    assert_eq!(reports(&reader), reports(&source));
+    let early = (None, Some(8));
+    let late = (Some(9), None);
+    import(&mut source, 1, &clean_session(), early);
+    import(&mut source, 1, &subagent_file(), early);
+    import(&mut source, 2, &clean_session(), late);
+    import(&mut source, 2, &compaction_log("R"), late);
+    writer.ingest_events(&source.events).unwrap();
+    let before = reports(&reader);
+    assert_eq!(before.1.complete_runs, 0);
+    assert_eq!(verdict(&reader, 1), checks(&["compaction_unproven"]));
+    assert_eq!(verdict(&reader, 2), checks(&["compaction_unmatched"]));
+
+    // A reader, including one reopening this layout, must not see a reset
+    // that has not committed or take the writer's slot to read the cache.
+    let other = rusqlite::Connection::open(&path).unwrap();
+    other
+        .execute_batch("BEGIN IMMEDIATE; DELETE FROM transcript_coverage; DELETE FROM requests;")
+        .unwrap();
+    assert_eq!(reports(&reader), before);
+    assert_eq!(reports(&TelemetryDb::open(&path).unwrap()), before);
+    other.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(reports(&reader), before);
+    drop(other);
+
+    // The proof in Run 1 changes the answer for the other work item.
+    let next = source.events.len();
+    import(&mut source, 1, &compaction_log("R"), early);
+    writer.ingest_events(&source.events[next..]).unwrap();
+    let after = reports(&reader);
+    assert_eq!(after.1.complete_runs, 2);
+    assert_eq!(after.3.complete_runs, 1);
+    assert_eq!(verdict(&reader, 2), None);
+    let mut reverse = store();
+    for event in source.events.into_iter().rev() {
+        reverse.ingest(vec![event]);
+    }
+    assert_eq!(after, reports(&reverse));
+    drop((writer, reader));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn a_boundary_written_after_its_call_pairs_across_runs() {
     // Run 1 holds A, its subagent, C and the call sent at 8; Run 2 holds the
     // boundary at 9 and D.
