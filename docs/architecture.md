@@ -1045,6 +1045,16 @@ other links on that chain into the original within that Run alone. Published
 Run files retain every link. Rebuilding uses the persisted PR evidence and
 requires no Git checkout.
 
+After applying all successful chains, the cache attaches candidate
+diagnostics only to remaining unresolved links with the same Run ID and
+an exact full OID before the final name. The final commit keeps its own
+landing result. A candidate never sets the link's PR or main OID, removes a
+link or displaces an existing reason. Each candidate identifies the PR,
+the first and final names and the stored verdict for the whole chain.
+Verification stops at the first failure and stores no step number. The
+cache also reports a separate obstacle to applying the chain when one
+exists. See the [doctor example](cli-design.md#diagnose-a-rewrite-chain).
+
 On resync, the stored Git verdict determines which paths must survive.
 A null `unresolved_reason` protects a path even if the current checkout
 cannot resolve that link. A new chain may cover several older paths only
@@ -1055,7 +1065,7 @@ within the PR being replaced.
 
 | Diagnostic | Action |
 | --- | --- |
-| `unmapped_commit` | A PR exists for a task on this Run. Verify the final ranges and check whether the branch was rebased. |
+| `unmapped_commit` | A PR exists for a task on this Run and no chain explains this link. Check the final ranges and whether the commit survived the rebase. |
 | `rewrite_object_missing` | Restore the missing commit or its parent. A depth-one fetch of an earlier tip may omit its parent. |
 | `rewrite_invalid_commit` | Check for a merge, root, empty change or unchanged parent. |
 | `rewrite_metadata_mismatch` | Check the author, timestamp and complete commit message. |

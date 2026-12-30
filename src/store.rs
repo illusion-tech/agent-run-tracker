@@ -49,7 +49,7 @@ pub use details::{
     ModelEvidence, RunDetail, RunDetails, RunFilter, RunUsageDetail, TokenCounts, TokenEvidence,
 };
 pub use measurements::RecordKind;
-pub use rewrites::RewriteSummary;
+pub use rewrites::{RewriteCandidate, RewriteSummary};
 pub use tool_gaps::EndDeclaration;
 
 /// The one admission of a record into the projection, for records of this
@@ -394,6 +394,9 @@ pub struct UnresolvedCommit {
     pub original_oid: String,
     pub pr_number: Option<u64>,
     pub unresolved_reason: Option<String>,
+    /// Unsuccessful paths containing this Run's link, separate from its PR attribution.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rewrite_candidates: Vec<RewriteCandidate>,
 }
 
 /// 本地派生的 SQLite 索引库（不入 Git，随时可由 JSONL 重建；同时持久化累计计数流基线）。
@@ -427,7 +430,8 @@ pub struct TelemetryDb {
 // Layout 53 binds registration times and cross-Run handoffs to the original Run starts.
 // Layout 54 tracks verified import receipts and samples canonical requests.
 // Layout 55 refreshes request timing after Codex meter projection.
-const CACHE_SCHEMA_VERSION: u32 = 55;
+// Layout 56 keeps failed rewrite candidates on unresolved commit links.
+const CACHE_SCHEMA_VERSION: u32 = 56;
 
 /// The fewest hexadecimal digits by which the cache resolves an abbreviated
 /// commit link: Git's shortest default abbreviation.
@@ -1097,6 +1101,7 @@ impl TelemetryDb {
                     pr_number INTEGER,
                     link_role TEXT NOT NULL,
                     unresolved_reason TEXT,
+                    rewrite_candidates TEXT,
                     PRIMARY KEY (run_id, original_oid)
                 );
                 CREATE TEMP VIEW IF NOT EXISTS projected_requests AS
@@ -4245,7 +4250,7 @@ impl TelemetryDb {
                       AND EXISTS(SELECT 1 FROM run_tasks t JOIN pr_reviews p USING(task_id)
                                  WHERE t.run_id=c.run_id)
                       THEN 'unmapped_commit: check final PR range or supply --rewrite for a rebased link'
-                    END)
+                    END), rewrite_candidates
                  FROM commit_links c
                  WHERE main_oid IS NULL
                  ORDER BY run_id ASC, original_oid ASC",
@@ -4258,6 +4263,18 @@ impl TelemetryDb {
                     original_oid: row.get(1)?,
                     pr_number: row.get::<_, Option<i64>>(2)?.map(|v| v as u64),
                     unresolved_reason: row.get(3)?,
+                    rewrite_candidates: row
+                        .get::<_, Option<String>>(4)?
+                        .map(|s| serde_json::from_str(&s))
+                        .transpose()
+                        .map_err(|err| {
+                            rusqlite::Error::FromSqlConversionFailure(
+                                4,
+                                rusqlite::types::Type::Text,
+                                Box::new(err),
+                            )
+                        })?
+                        .unwrap_or_default(),
                 })
             })
             .map_err(|err| format!("读取未解析提交失败: {err}"))?

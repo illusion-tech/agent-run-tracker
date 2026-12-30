@@ -1,6 +1,7 @@
 use super::{Text, field};
 use agent_run_tracker::store::{
-    CompletenessGap, DoctorReport, PrReworkGap, RunListRow, TelemetryDb, UnresolvedCommit,
+    CompletenessGap, DoctorReport, PrReworkGap, RewriteCandidate, RunListRow, TelemetryDb,
+    UnresolvedCommit,
 };
 
 fn empty_doctor() -> DoctorReport {
@@ -213,6 +214,7 @@ fn doctor_limits_are_per_category_and_untrusted_values_stay_in_one_row() {
             original_oid: "0".repeat(40),
             pr_number: None,
             unresolved_reason: None,
+            rewrite_candidates: Vec::new(),
         });
         d.missing_rework_rounds.push(PrReworkGap {
             repo: "demo".into(),
@@ -234,6 +236,77 @@ fn doctor_limits_are_per_category_and_untrusted_values_stay_in_one_row() {
         assert_eq!(output.matches("--json").count(), 1);
     }
     assert_eq!(field("a b"), r#""a b""#);
+}
+
+#[test]
+fn doctor_separates_rewrite_candidates_from_the_link_and_its_own_reason() {
+    let mut d = empty_doctor();
+    let failed = RewriteCandidate {
+        pr_number: 175,
+        first_oid: "a".repeat(40),
+        final_oid: "c".repeat(40),
+        chain_reason: Some("rewrite_conflict".into()),
+        projection_reason: None,
+    };
+    let verified = RewriteCandidate {
+        pr_number: 176,
+        chain_reason: None,
+        projection_reason: Some("rewrite_ambiguous".into()),
+        ..failed.clone()
+    };
+    let hidden = RewriteCandidate {
+        pr_number: 177,
+        ..failed.clone()
+    };
+    d.unresolved_commits.push(UnresolvedCommit {
+        run_id: "run_1".into(),
+        original_oid: "b".repeat(40),
+        pr_number: Some(7),
+        unresolved_reason: Some("replay_conflict".into()),
+        rewrite_candidates: vec![failed, verified, hidden],
+    });
+    let compact = text(false).doctor(&d);
+    assert!(compact.contains("pr=7 reason=replay_conflict"), "{compact}");
+    assert!(
+        compact.contains(
+            "candidate_pr=175 first_oid=aaaaaaaaaaaa final_oid=cccccccccccc chain=rewrite_conflict"
+        ),
+        "{compact}"
+    );
+    assert!(
+        compact.contains("chain=verified projection=rewrite_ambiguous"),
+        "{compact}"
+    );
+    for (lang, candidate, verdict, verified) in [
+        (
+            crate::Lang::En,
+            "Candidate PR 175",
+            "whole chain rewrite_conflict",
+            "verified",
+        ),
+        (
+            crate::Lang::Zh,
+            "候选 PR 175",
+            "整条链的验证结果 rewrite_conflict",
+            "通过",
+        ),
+    ] {
+        let mut renderer = text(true);
+        renderer.lang = lang;
+        let pretty = renderer.doctor(&d);
+        for token in [
+            candidate,
+            verdict,
+            verified,
+            "PR 7",
+            "replay_conflict",
+            "rewrite_ambiguous",
+            "--json",
+        ] {
+            assert!(pretty.contains(token), "{pretty}");
+        }
+        assert!(!pretty.contains("177"), "{pretty}");
+    }
 }
 
 #[test]

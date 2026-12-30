@@ -3308,8 +3308,10 @@ record has no chains. Otherwise it counts the currently resolved and total links
 including retained evidence, and lists failure codes. For example,
 `"resolved":2,"total_commits":2` can accompany
 `"run_links":{"resolved":1,"total":2,"unresolved":["rewrite_conflict"]}`.
-Look up the original OID in `report doctor`. The [replay rules](architecture.md#run-links-across-branch-rebases)
-explain which evidence is required.
+Look up each unresolved OID in [`report doctor`](#diagnose-a-rewrite-chain).
+If a candidate already lists the chain, inspect its verdict before retrying.
+Do not append a second chain for a suffix such as B → C.
+The [replay rules](architecture.md#run-links-across-branch-rebases) explain which evidence is required.
 
 When all conflicted files were deliberately kept exactly as on the new
 parent, review that decision and pass `--keep-base "$old"` for that step.
@@ -3851,6 +3853,50 @@ the `Doctor` row holds `items` and the counts in the third column:
   ([architecture section 5](architecture.md#5-deterministic-rebase-sha-backfill-git_syncrs)).
   Otherwise its reason is `abbreviated_oid: no single PR commit attributed to
   this Run or to the linked PR starts with it`.
+
+#### Diagnose a rewrite chain
+
+Suppose one Run linked A, B and C. The final PR commit C landed, but the
+supplied chain A → B → C failed verification. `art --json report doctor`
+lists A and B separately in `unresolved_commits`. Both show the same
+candidate. The entry for B can look like this.
+
+```json
+{
+  "run_id": "run_01m909mq86pspgg5e6rbqfn55g",
+  "original_oid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "pr_number": null,
+  "unresolved_reason": "rewrite_conflict",
+  "rewrite_candidates": [
+    {
+      "pr_number": 175,
+      "first_oid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "final_oid": "cccccccccccccccccccccccccccccccccccccccc",
+      "chain_reason": "rewrite_conflict"
+    }
+  ]
+}
+```
+
+- **No candidate.** ART omits `rewrite_candidates`. For `unmapped_commit`,
+  check whether the commit survived the rebase before supplying evidence.
+- **Failed chain.** The inner `pr_number` identifies the PR containing
+  the evidence. The outer `pr_number` still belongs to the link.
+  `chain_reason` covers the whole path. It cannot tell whether A → B or
+  B → C conflicted. Inspect the original history and the recorded
+  `commit_rewrites` before correcting the chain.
+- **Verified chain.** A successful mapping leaves no unresolved entry for
+  these links and counts once in the Run. If Git verified the chain but the
+  current dataset blocks it, `chain_reason` is `null` and
+  `projection_reason` explains the obstacle. This optional field can also
+  accompany a stored failure when the current diagnosis differs.
+
+An independent link reason takes precedence. Otherwise, a single candidate
+supplies the current reason and multiple distinct explanations yield
+`rewrite_ambiguous`. JSON lists all distinct candidates in PR and endpoint
+order. Text and Compact show up to two per displayed link, with 12-digit
+OIDs. Candidates add no doctor items. Rebuilding from the same records
+requires neither Git objects nor changes to published Runs.
 
 #### Effective coverage
 
