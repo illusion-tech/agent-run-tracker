@@ -1450,7 +1450,7 @@ impl TelemetryDb {
                     WHERE NOT EXISTS (
                         SELECT 1 FROM hosted_members m WHERE m.response=t.compaction AND m.owner=t.owner
                     ) GROUP BY t.owner;
-                CREATE TEMP VIEW IF NOT EXISTS run_gaps AS
+                CREATE TEMP VIEW IF NOT EXISTS common_run_gaps AS
                         SELECT run_id, 'ambiguous_usage_overlap' AS reason, request_id
                         FROM unpaired_codex
                         UNION ALL
@@ -1523,22 +1523,6 @@ impl TelemetryDb {
                         SELECT DISTINCT run_id, 'codex_compaction_unverified', NULL
                         FROM projected_requests WHERE source = 'codex_cli_jsonl' AND metric_mode = 'cumulative_snapshot'
                         UNION ALL
-                        -- A MiniMax Code session log, a ZCode or OpenCode
-                        -- session store, and the events of a Claude Code cloud
-                        -- session do not prove that they hold every request,
-                        -- nor does a Claude Code transcript whose
-                        -- coverage proofs miss a check: their requests are
-                        -- exact, the usage of the Run is only a lower bound.
-                        SELECT DISTINCT run_id, 'transcript_unrecorded_calls', NULL
-                        FROM projected_requests
-                        WHERE source IN (
-                            'minimax_code_session_jsonl',
-                            'zcode_session_store',
-                            'opencode_session_store',
-                            'claude_code_session_events'
-                        ) OR (source = 'claude_code_transcript'
-                            AND run_id IN (SELECT run_id FROM transcript_checks))
-                        UNION ALL
                         -- Nothing in an OTel log proves that every exported
                         -- event arrived: its requests are exact, the usage of
                         -- the Run is only a lower bound.
@@ -1548,22 +1532,66 @@ impl TelemetryDb {
                         -- Records of a retired source are usage that ART no
                         -- longer reads.
                         SELECT DISTINCT run_id, 'retired_source', NULL FROM retired_records;
-                CREATE TEMP VIEW IF NOT EXISTS run_coverage AS
-                    WITH grouped AS (
-                        SELECT run_id, group_concat(DISTINCT reason ORDER BY reason) AS reasons
-                        FROM run_gaps GROUP BY run_id
-                    )
-                    SELECT r.*,
-                        CASE WHEN g.run_id IS NOT NULL THEN 'partial'
-                             WHEN r.end_tool_gaps IS NOT NULL AND r.current_reason IS NULL THEN 'complete'
-                             ELSE r.completeness END AS coverage,
-                        COALESCE(r.current_reason || ',' || g.reasons, r.current_reason, g.reasons)
-                            AS coverage_reason
-                    FROM runs r LEFT JOIN grouped g ON r.run_id = g.run_id;
                 ",
             )?;
         tx.commit()?;
         Ok(true)
+    }
+
+    /// Prepare one of two plans, never a cached verdict. A proof can be
+    /// pending without a request, and a request can lack a proof. Either
+    /// input anywhere in this snapshot can affect another Run's checks.
+    fn prepare_coverage(&self, query: &str) -> rusqlite::Result<rusqlite::CachedStatement<'_>> {
+        // Outside a transaction a writer could change the inputs between
+        // the probe and the query. In that case always use the full plan.
+        let checks = if self.conn.is_autocommit()
+            || self
+                .conn
+                .prepare_cached(
+                    "SELECT 1 FROM transcript_coverage
+                     UNION ALL SELECT 1 FROM requests WHERE source = 'claude_code_transcript'
+                     LIMIT 1",
+                )?
+                .exists([])?
+        {
+            "SELECT run_id, check_name FROM transcript_checks"
+        } else {
+            "SELECT NULL, NULL WHERE 0"
+        };
+
+        // Both the gap and its named diagnostics use the same checks.
+        self.conn.prepare_cached(&format!(
+            "WITH checks(run_id, check_name) AS MATERIALIZED ({checks}),
+             run_gaps AS (
+                 SELECT run_id, reason, request_id FROM common_run_gaps
+                 UNION ALL
+                 -- These sources cannot prove that they hold every request.
+                 -- A Claude Code transcript can, if its coverage checks pass.
+                 SELECT DISTINCT run_id, 'transcript_unrecorded_calls', NULL
+                 FROM projected_requests
+                 WHERE source IN (
+                     'minimax_code_session_jsonl',
+                     'zcode_session_store',
+                     'opencode_session_store',
+                     'claude_code_session_events'
+                 ) OR (source = 'claude_code_transcript'
+                     AND run_id IN (SELECT run_id FROM checks))
+             ),
+             grouped AS (
+                 SELECT run_id, group_concat(DISTINCT reason ORDER BY reason) AS reasons
+                 FROM run_gaps GROUP BY run_id
+             ),
+             run_coverage AS (
+                 SELECT r.*,
+                     CASE WHEN g.run_id IS NOT NULL THEN 'partial'
+                          WHEN r.end_tool_gaps IS NOT NULL AND r.current_reason IS NULL THEN 'complete'
+                          ELSE r.completeness END AS coverage,
+                     COALESCE(r.current_reason || ',' || g.reasons, r.current_reason, g.reasons)
+                         AS coverage_reason
+                 FROM runs r LEFT JOIN grouped g ON r.run_id = g.run_id
+             )
+             {query}"
+        ))
     }
 
     fn state(&self, key: &str) -> Result<Option<String>, String> {
@@ -3999,6 +4027,10 @@ impl TelemetryDb {
 
     /// 全局汇总（`art report summary`）。
     pub fn global_summary(&self) -> Result<GlobalSummary, String> {
+        self.read_snapshot(|| self.read_global_summary())
+    }
+
+    fn read_global_summary(&self) -> Result<GlobalSummary, String> {
         let total_tasks: i64 = self
             .conn
             .query_row(
@@ -4013,19 +4045,10 @@ impl TelemetryDb {
             .conn
             .query_row("SELECT COUNT(1) FROM runs", [], |r| r.get(0))
             .map_err(|err| format!("查询运行数失败: {err}"))?;
-        let complete_runs: i64 = self
-            .conn
-            .query_row(
-                "SELECT COUNT(1) FROM run_coverage WHERE coverage = 'complete'",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(|err| format!("查询完整运行数失败: {err}"))?;
-        let lower_bound_runs = self
-            .coverage_rows()?
-            .iter()
-            .filter(|row| row.lower_bound_only())
-            .count();
+        // Exactly one row per non-complete Run, including unknown coverage.
+        let gaps = self.coverage_rows()?;
+        let complete_runs = total_runs - gaps.len() as i64;
+        let lower_bound_runs = gaps.iter().filter(|row| row.lower_bound_only()).count();
         let failed_or_cancelled_runs: i64 = self
             .conn
             .query_row(
@@ -4163,14 +4186,13 @@ impl TelemetryDb {
     /// coverage, in Run ID order.
     fn coverage_rows(&self) -> Result<Vec<CoverageRow>, String> {
         let mut stmt = self
-            .conn
-            .prepare_cached(
+            .prepare_coverage(
                 "SELECT r.run_id, (SELECT group_concat(t.task_id, ',' ORDER BY t.task_id)
                                    FROM run_tasks t WHERE t.run_id = r.run_id),
                         COALESCE(r.coverage, 'unknown'), r.coverage_reason,
                         COALESCE(r.completeness, 'unknown'), r.gap_reason,
                         (SELECT group_concat(c.check_name, ',' ORDER BY c.check_name)
-                         FROM transcript_checks c WHERE c.run_id = r.run_id)
+                         FROM checks c WHERE c.run_id = r.run_id)
                  FROM run_coverage r
                  WHERE r.coverage IS NULL OR r.coverage != 'complete'
                  ORDER BY r.run_id ASC",

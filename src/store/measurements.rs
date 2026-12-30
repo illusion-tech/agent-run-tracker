@@ -480,8 +480,7 @@ impl TelemetryDb {
         }
         let read_error = |e| format!("读取累计流覆盖诊断失败: {e}");
         let mut stmt = self
-            .conn
-            .prepare_cached("SELECT request_id, reason FROM run_gaps WHERE run_id = ?1")
+            .prepare_coverage("SELECT request_id, reason FROM run_gaps WHERE run_id = ?1")
             .map_err(read_error)?;
         let gaps = stmt
             .query_map([run_id], |r| {

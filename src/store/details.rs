@@ -387,9 +387,17 @@ impl TelemetryDb {
         status_filter: Option<&str>,
         filter: RunFilter<'_>,
     ) -> Result<Vec<RunInfo>, String> {
+        self.read_snapshot(|| self.read_run_rows(task_filter, status_filter, filter))
+    }
+
+    fn read_run_rows(
+        &self,
+        task_filter: Option<&str>,
+        status_filter: Option<&str>,
+        filter: RunFilter<'_>,
+    ) -> Result<Vec<RunInfo>, String> {
         let mut stmt = self
-            .conn
-            .prepare_cached(
+            .prepare_coverage(
                 "SELECT r.run_id, (SELECT group_concat(t.task_id, ',' ORDER BY t.task_id)
                                    FROM run_tasks t WHERE t.run_id = r.run_id),
                         r.role, r.status, r.coverage, r.coverage_reason,
