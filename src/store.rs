@@ -655,8 +655,8 @@ impl CounterObservation {
 }
 
 impl TelemetryDb {
-    /// Open a projection cache. A damaged or foreign SQLite file is removed
-    /// and rebuilt: the projection is derived from the Run files.
+    /// Open a projection cache. Only ART's own damaged caches may be
+    /// removed and rebuilt from the Run files. Foreign files are left alone.
     pub fn open(path: &Path) -> Result<Self, String> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -664,7 +664,7 @@ impl TelemetryDb {
             fs::create_dir_all(parent).map_err(|err| format!("创建数据库目录失败: {err}"))?;
         }
         let attempt = || -> Result<Option<Self>, rusqlite::Error> {
-            let db = Self {
+            let mut db = Self {
                 conn: Connection::open(path)?,
                 dirty_streams: HashSet::new(),
                 defer_recompute: false,
@@ -702,7 +702,7 @@ impl TelemetryDb {
 
     pub fn open_in_memory() -> Result<Self, String> {
         let conn = Connection::open_in_memory().map_err(|err| format!("创建内存库失败: {err}"))?;
-        let db = Self {
+        let mut db = Self {
             conn,
             dirty_streams: HashSet::new(),
             defer_recompute: false,
@@ -715,18 +715,28 @@ impl TelemetryDb {
 
     /// Create or reset the cache layout. Returns `false`, changing nothing,
     /// when the database is not a projection cache that ART may reset.
-    fn init_schema(&self) -> Result<bool, rusqlite::Error> {
-        // The cache is derived from event schema v2. Drop a cache built from
-        // an earlier contract instead of mixing identities.
-        let version: u32 = self
-            .conn
-            .query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        let id: i32 = self
-            .conn
-            .query_row("PRAGMA application_id", [], |row| row.get(0))?;
-        if version != CACHE_SCHEMA_VERSION || id != cache_file::PROJECTION {
+    fn init_schema(&mut self) -> rusqlite::Result<bool> {
+        fn current(conn: &Connection) -> rusqlite::Result<bool> {
+            let version: u32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+            let id: i32 = conn.query_row("PRAGMA application_id", [], |row| row.get(0))?;
+            Ok(version == CACHE_SCHEMA_VERSION && id == cache_file::PROJECTION)
+        }
+
+        // Reopening a current cache only needs a reader. For a reset, take
+        // the writer slot before deciding what we own. Another opener may
+        // have finished rebuilding and ingested events while we waited.
+        let mut tx = self.conn.transaction()?;
+        let mut reset = !current(&tx)?;
+        if reset {
+            tx.rollback()?;
+            tx = self
+                .conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            reset = !current(&tx)?;
+        }
+        if reset {
             if !cache_file::ownership(
-                &self.conn,
+                &tx,
                 cache_file::PROJECTION,
                 &crate::cache_layouts::PROJECTION,
             )?
@@ -736,13 +746,11 @@ impl TelemetryDb {
             }
             // The cache is derived: an earlier layout leaves nothing behind,
             // whatever tables, indexes, views or triggers it had.
-            drop_schema(&self.conn)?;
-            cache_file::mark(&self.conn, cache_file::PROJECTION)?;
-            self.conn
-                .pragma_update(None, "user_version", CACHE_SCHEMA_VERSION)?;
+            drop_schema(&tx)?;
+            cache_file::mark(&tx, cache_file::PROJECTION)?;
+            tx.pragma_update(None, "user_version", CACHE_SCHEMA_VERSION)?;
         }
-        self.conn
-            .execute_batch(
+        tx.execute_batch(
                 "
                 CREATE TABLE IF NOT EXISTS ingested_events (
                     ingest_event_id TEXT PRIMARY KEY,
@@ -1559,6 +1567,7 @@ impl TelemetryDb {
                     FROM runs r LEFT JOIN grouped g ON r.run_id = g.run_id;
                 ",
             )?;
+        tx.commit()?;
         Ok(true)
     }
 
