@@ -41,6 +41,16 @@ successful local command. `report doctor`, `run start` and `publish` can
 warn and continue when the pin differs. CI validates with the pinned
 release. An absent pin, an unverified origin and a mismatch are distinct.
 
+### Hosted backfills after 0.13.0
+
+Historical Runs remain readable with their original gaps. Upgrade every
+reader and validator before sharing a [hosted receipt](cli/runs.md#verify-a-t3-backfill).
+ART 0.13.0 cannot parse the new schema v3 fact. Rust consumers must handle
+`ExecutionFact::HostedBackfillImport` and `BackfillCoverage.hosted_sources`.
+The latter defaults to an empty map and is omitted when empty. A guarded
+import on a backfill can append receipts even on replay. Renew old
+selection tokens and check the preview before writing.
+
 ### Moving from 0.12.1
 
 | Area | What to change |
@@ -288,7 +298,7 @@ and exhaustive matches as applicable.
 | `UnresolvedCommit` | Supply `rewrite_candidates: Vec<RewriteCandidate>`. Doctor JSON omits the field when empty. Older reports may suggest `--rewrite` even for intermediate links already covered by a failed chain. |
 | `RunFilter`, `RunDetail` | Supply `unmeasured` and `measurement`. Prefer `..RunFilter::default()`. |
 | `RunListRow`, `Timing` | Supply `timing` and distinguish verified and unverified records in `backfill_coverage`. |
-| `ExecutionFact` | Handle `RunRegistration` and `BackfillImport`. |
+| `ExecutionFact` | Handle `RunRegistration`, `BackfillImport` and `HostedBackfillImport`. |
 | `EventPayload::RunEnded` | Supply `tool_gaps`. Use `Vec::new()` for an unscoped historical end. |
 | `EventPayload::DesktopUsage` | Supply sorted, distinct `missing_compaction_responses: Vec<PublicAnchor>`. Use an empty vector for no known IDs. |
 | `Fact::CodexToolPosition` | Account for `desktop_call: Option<PublicAnchor>`. |

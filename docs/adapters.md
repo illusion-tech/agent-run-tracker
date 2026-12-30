@@ -11,6 +11,8 @@ or [hosted collection](#hosting-a-native-engine) for a T3 task.
 
 Each adapter produces redacted schema v3 records with its own version.
 For new readers, follow the [contributor checklist](sources/adding-a-source.md).
+For hosted Codex and Antigravity, [backfill receipts](cli/runs.md#verify-a-t3-backfill)
+bind native positions to physical lines in the reviewed source.
 
 ## Sources
 

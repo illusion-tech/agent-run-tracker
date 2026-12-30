@@ -75,14 +75,16 @@ file replacements. The pointer and release input stay local.
 A [retrospective receipt](../cli/runs.md#register-missed-work) binds a
 fresh ID to an inclusive range on a named source. A repeated anchor
 with different proof or overlapping ranges on one stream cannot create
-another Run. For a retrospective JSONL import the adapter reads only the
+another Run. For an ordinary retrospective JSONL import the adapter reads only the
 digest-checked slice. Under the writer lock a `backfill_import` fact binds the
 original registration digest to the sorted, distinct producer-independent
 digests of new measurement records. Each must already exist in this Run and
 can be covered once. Replay checks the public record bindings without needing
 the private file. It relies on the writer to attest the verified input.
-An unrelated or earlier unbound measurement stays unverified. This rule
-does not constrain the outgoing source of a handoff.
+An unrelated or earlier unbound measurement stays unverified until its own
+source is checked. [Hosted receipts](execution.md#hosted-backfill-receipts)
+can bind existing requests after a guarded replay. Neither rule constrains
+the outgoing source of a handoff.
 
 The administrative clock stays separate from the request
 sample, attested boundaries, tool intervals and acceptance clock.

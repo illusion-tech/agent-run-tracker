@@ -19,6 +19,7 @@ work. Keep raw logs, prompts, paths and local selections private.
 | Answer a question about recorded work | [Read a report](#read-a-report) |
 | Track a task | [Bind the destination](#bind-the-worktree-and-destination) → [preflight](#check-the-workflow) → [register once](#start-or-resume) |
 | Import approved evidence | [Direct reader](references/ingestion.md#choose-a-reader) · [T3 timeline](references/t3.md#collect-a-t3-task-across-engines) |
+| Verify stored T3 requests | [Backfill receipts](references/t3.md#verify-an-ended-backfill) when advertised by the installed reader |
 | Resume collection | [Checkpoints](references/t3.md#resume-a-long-collection) · [Saved Run](references/recovery.md#recover-a-saved-run) |
 | Recover a failed operation | [Diagnostics and receipts](references/reconciliation.md#handle-errors-locally) |
 | Switch executors | [Handoff or backfill](references/ingestion.md#transfer-control-or-register-missed-work) |

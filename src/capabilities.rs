@@ -451,6 +451,14 @@ pub(super) fn execute(
                     "pages":{"schema_version":1, "stdin":true, "plan":"ingest t3 --pages --plan",
                              "source":"--source NAME PATH"}
                 });
+                if matches!(s.source, CODEX_DESKTOP | ANTIGRAVITY) {
+                    value["guarded_import"]["backfill"] = json!({
+                        "receipt": "hosted_backfill_import",
+                        "unit": "request_completed",
+                        "physical_lines": "one_based_inclusive",
+                        "ended_run": "--receipts-only"
+                    });
+                }
                 if s.source == ANTIGRAVITY {
                     value["timeline"]["acp_log_index"] = json!("stream_response_ids");
                 }

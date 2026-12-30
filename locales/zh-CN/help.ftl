@@ -75,6 +75,7 @@ arg-runtime = 已登记的执行引擎 ID，例如 openai/codex。
 arg-agent-ref = 独立启动证据中的主体。根主体为 root，子主体为 child-N，N 为正整数。
 arg-evidence-file = 与指定 Run 匹配的本地 T3 证据。inspect 中 codex 配合 openai/codex，antigravity 配合 google/antigravity。Antigravity 结果和用量补证用 v2，已核实的 Codex 回退后缀用 v3，有序号的 Codex 根轮次用 v4。任务区间或 Claude Code 使用 ingest t3 和 v5。v4 可用 - 从标准输入读取 T3 活动条目的必要字段，省略序号区间。禁止发布这些证据。
 arg-expect-selection = 确认 ingest inspect 对同一数据仓、数据集、Run、来源、区间和证据返回的选区。选区变化时请重新预览。
+arg-receipts-only = 用原始来源与启动证据核对已结束的 T3 补登记 Run。确认时只为匹配的既有请求追加回执。预览和确认都要带此选项。
 arg-run-start-runtime = 仅为根主体声明已登记的引擎。未知时省略。
 arg-runtime-version = 引擎版本，使用三段数字，例如 0.151.2。未知时省略。
 arg-ingest-inspect-located-stdin = 读取 locate --json --local 结果，按独立提供的授权范围重新定位。

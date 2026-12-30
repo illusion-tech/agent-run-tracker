@@ -32,6 +32,7 @@ host-plan-gaps = Planning gaps
 host-preview = Specify an authorized native file. To import bounded requests, preview with --harness t3tools/t3code/desktop, --run, --runtime and --evidence-file, then supply --expect-selection.
 selection = selection
 host-written = records written
+host-backfill = backfill receipts
 host-live-polls = nonterminal polls
 host-unknown-tools = unknown results
 desktop-attempts = tools initiated

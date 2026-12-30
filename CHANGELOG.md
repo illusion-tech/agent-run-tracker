@@ -6,6 +6,8 @@ for data formats, cache changes and the order in which to upgrade.
 
 ## Unreleased
 
+### Highlights
+
 - **Recover a completed T3 Codex turn** (#241). A command completion
   written after `task_complete` can update its original attempt while
   the turn keeps the same requests and usage. Preview the original
@@ -13,6 +15,15 @@ for data formats, cache changes and the order in which to upgrade.
   keep the matching local command in the T3 pages. The preview flags
   commands that cannot be tied to an outer script. Ambiguous matches still fail.
   Existing records and end declarations need no migration.
+- Verify which T3 backfill requests came from each reviewed Codex or
+  Antigravity source (#239). Preview and confirm `--receipts-only` on an
+  ended Run to add evidence without changing usage, outcomes or ownership.
+
+### Upgrading
+
+- Older Runs remain readable. Upgrade readers and validators before
+  sharing `hosted_backfill_import` facts. ART 0.13.0 rejects them. A
+  cache rebuild alone cannot supply missing source evidence.
 
 ## 0.13.0
 

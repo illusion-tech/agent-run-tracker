@@ -898,6 +898,8 @@ enum IngestCommand {
         primary_source: Option<String>,
         #[arg(long, needs = &["runtime"], conflicts_with_all = ["located_stdin", "turns"])]
         evidence_file: Option<PathBuf>,
+        #[arg(long, needs = &["evidence_file"], conflicts_with = "primary_source")]
+        receipts_only: bool,
         #[arg(long, needs = &["run"])]
         year_month: Option<String>,
         #[arg(long)]
@@ -1171,6 +1173,7 @@ fn private_ingest_args() -> bool {
                     "--located-stdin"
                         | "--sessions-root"
                         | "--evidence-file"
+                        | "--receipts-only"
                         | "--pages"
                         | "--plan"
                         | "--source"
@@ -5417,6 +5420,7 @@ fn handle_ingest(
             primary_source,
             agent_ref,
             evidence_file,
+            receipts_only,
             year_month,
             run,
             execution_id,
@@ -5720,8 +5724,8 @@ fn handle_ingest(
                     &target,
                     &target.contents()?,
                     &log,
-                    &mut events,
-                    diagnostics.as_ref(),
+                    (&mut events, diagnostics.as_ref()),
+                    receipts_only,
                     cli,
                 )?;
                 batch.preview(
@@ -5813,6 +5817,9 @@ fn handle_ingest(
             } else {
                 println!("{}", msg!(cli.lang, "parsed", n = parsed));
                 if let Some(batch) = &authorization {
+                    if let Some(review) = batch.backfill_summary() {
+                        cli.lang.field("host-backfill", 18, review);
+                    }
                     cli.lang.field("selection", 18, &batch.selection);
                 } else if let Some(selection) = direct_selection {
                     cli.lang.field("selection", 18, selection);

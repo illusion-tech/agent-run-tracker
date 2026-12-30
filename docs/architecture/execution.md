@@ -59,6 +59,30 @@ Rebuild reads published events only. Missing declarations stay absent.
 No request, child, model, price or work item is assigned by this
 declaration. The v1 binding inputs of existing Runs remain unchanged.
 
+#### Hosted backfill receipts
+
+The schema v3 `execution_evidence` fact `hosted_backfill_import` references
+the original registration event digest. Its `interval.source` is the native
+request anchor. For a Codex native child this is the child's thread even
+though the parent session is shared. The root uses the registered physical
+line bounds and content commitment. Each delegated source has a separate
+commitment over its own inclusive lines, using the same digest domain.
+
+Each entry in `records` binds the physical `line`, native `position`,
+producer-independent request digest and digest of the complete
+`hosted_member`. The reader determines whether the position is a Codex
+ordinal or an Antigravity step. Both line and position increase strictly.
+The T3 launch ordinal belongs to the launch evidence. It never indexes
+the source file.
+
+The guarded reader matches original bytes and private identities. Public
+validation checks registration, earlier membership, native key, record
+digests and single coverage. It cannot authenticate the operator's private
+input. The selection commits to eligible rows before removing overlaps.
+Under the writer lock, subtract previously covered records and append only
+the remainder. The projection reconstructs coverage from these facts
+without changing the measurement, member or Run status.
+
 #### Hosted request evidence
 
 For a T3 Run, admit a native request and its `execution_evidence` fact

@@ -39,7 +39,7 @@ fn parent() -> Vec<Value> {
     ]
 }
 
-fn child(run: &str, alias: &str) -> (Vec<Value>, Value) {
+pub(super) fn child(run: &str, alias: &str) -> (Vec<Value>, Value) {
     let thread = format!("private-{alias}");
     let mut log = vec![json!({"type":"session_meta","payload":{
         "id":thread,"session_id":SESSION,"parent_thread_id":SESSION,"forked_from_id":SESSION,
@@ -66,7 +66,7 @@ fn child(run: &str, alias: &str) -> (Vec<Value>, Value) {
     (log, proof)
 }
 
-fn put(w: &Workspace, rows: &[Value], proof: &Value) {
+pub(super) fn put(w: &Workspace, rows: &[Value], proof: &Value) {
     let mut body = String::new();
     for (n, mut row) in rows.iter().cloned().enumerate() {
         if row.get("ordinal").is_none() {

@@ -71,6 +71,7 @@ Declare a dataset, validate a candidate against its baseline and verify the inst
 ### [Start, hand over and link work](cli/runs.md)
 
 Register work once. Transfer ownership, record missed intervals, set aside unlinked work or attach a commit.
+For an ended T3 backfill, [verify the original requests by source](cli/runs.md#verify-a-t3-backfill).
 
 <a id="check-before-the-end"></a><a id="end-a-run"></a><a id="defer-the-end"></a><a id="finalize-a-deferred-run"></a><a id="list-deferred-runs"></a><a id="clear-the-pointer-of-an-ended-run"></a><a id="restore-a-run"></a><a id="list-runs"></a>
 

@@ -33,6 +33,8 @@ use std::{
 
 #[derive(clap::Args)]
 pub(crate) struct Input {
+    #[arg(long, conflicts_with_all = ["plan", "checkpoint"])]
+    receipts_only: bool,
     #[command(flatten)]
     progress: checkpoint::Options,
     #[arg(long, unless = "plan")]
@@ -477,6 +479,7 @@ impl Plan {
             activity: Some(activity),
             proof_digest: String::new(),
             snapshot: raw.to_owned(),
+            planner_original: None,
             planners: BTreeMap::new(),
             origins: BTreeMap::new(),
             planner_digest: None,
@@ -586,6 +589,7 @@ impl Plan {
             activity: None,
             proof_digest: String::new(),
             snapshot: String::new(),
+            planner_original: None,
             planners: BTreeMap::new(),
             origins: BTreeMap::new(),
             planner_digest: None,
@@ -597,6 +601,7 @@ impl Plan {
 #[derive(Default)]
 struct Checked {
     codex_commands: CodexCommands,
+    backfill: super::backfill::Review,
     sources: checkpoint::Sources,
     primary: BTreeSet<String>,
     auxiliary: BTreeMap<u64, String>,
@@ -612,6 +617,7 @@ struct Checked {
 }
 
 struct Reader<'a> {
+    receipts_only: bool,
     checkpoint: bool,
     cli: &'a GlobalOpts,
     held: &'a str,
@@ -684,7 +690,11 @@ impl Reader<'_> {
             self.target,
             self.held,
             &log,
-            (&mut output.events, output.codex.as_ref()),
+            (
+                &mut output.events,
+                output.codex.as_ref(),
+                self.receipts_only,
+            ),
             &mut checked.witnesses,
             self.cli,
         )?;
@@ -706,6 +716,7 @@ impl Reader<'_> {
             checked.codex.push((selection, d));
         }
         checked.bindings.push(batch.selection);
+        checked.backfill.extend(batch.backfill);
         checked.events.extend(output.events);
         checked.events.extend(batch.facts);
         Ok(details)
@@ -890,7 +901,13 @@ impl Reader<'_> {
             }
         }
         checked
-            .verify(self.target, self.held, proof, runs.is_empty())
+            .verify(
+                self.target,
+                self.held,
+                proof,
+                runs.is_empty(),
+                self.receipts_only,
+            )
             .map_err(|r| r.error(self.cli))?;
         if self.checkpoint {
             if crate::run_has_ended(self.held) {
@@ -968,6 +985,7 @@ impl Checked {
         held: &str,
         proof: &str,
         no_metadata: bool,
+        receipts_only: bool,
     ) -> Result<(), Reason> {
         let mut checker = RunChecker::new(&target.id);
         let mut known = HashMap::new();
@@ -1038,18 +1056,6 @@ impl Checked {
             crate::check_public_redaction(e).map_err(|_| Reason::Redaction)?;
         }
         check_run(checker)?;
-        let new = self
-            .events
-            .iter()
-            .filter(|e| !known.contains_key(&e.ingest_event_id));
-        agent_run_tracker::attribution::preflight_append(
-            &target.root,
-            &target.repo,
-            &target.id,
-            &history,
-            new,
-        )
-        .map_err(Reason::Rule)?;
         let payloads: Vec<_> = self.events.iter().map(|e| &e.payload).collect();
         let key = serde_json::to_vec(&(
             "art-t3-timeline-v1",
@@ -1064,7 +1070,25 @@ impl Checked {
         ))
         .map_err(|_| Reason::Projection)?;
         self.selection = format!("sel_{}", crate::bytes_digest(&key));
-        Ok(())
+        self.backfill.finish(
+            &history,
+            self.events.iter(),
+            &mut self.selection,
+            receipts_only,
+        )?;
+        let new = self
+            .events
+            .iter()
+            .filter(|e| !receipts_only && !known.contains_key(&e.ingest_event_id))
+            .chain(&self.backfill.receipts);
+        agent_run_tracker::attribution::preflight_append(
+            &target.root,
+            &target.repo,
+            &target.id,
+            &history,
+            new,
+        )
+        .map_err(Reason::Rule)
     }
 }
 
@@ -1160,6 +1184,7 @@ impl Input {
         }
         let collect = |i: usize, held: &str| {
             Reader {
+                receipts_only: self.receipts_only,
                 checkpoint: bounds.is_some(),
                 cli,
                 held,
@@ -1257,6 +1282,20 @@ impl Input {
         };
         let mut result = json!({"ok":true,"run_id":targets[0].id,"turns":turns,
             "dry_run":self.expect_selection.is_none(),"selection":selection});
+        let reviews: Vec<_> = planned
+            .iter()
+            .zip(&targets)
+            .filter_map(|(checked, target)| {
+                checked
+                    .backfill
+                    .summary
+                    .as_ref()
+                    .map(|summary| json!({"run_id":target.id, "review":summary}))
+            })
+            .collect();
+        if !reviews.is_empty() {
+            result["backfill"] = json!(reviews);
+        }
         if let Some(recovery) = checkpoint
             .as_ref()
             .and_then(checkpoint::Batch::recovery_summary)
@@ -1301,7 +1340,7 @@ impl Input {
                                 {
                                     return Err(stale(cli));
                                 }
-                                let locked = collect(i, txn.contents())?;
+                                let mut locked = collect(i, txn.contents())?;
                                 execution::check_other_claims(
                                     &target.root,
                                     &target.id,
@@ -1330,6 +1369,12 @@ impl Input {
                                         }
                                     }
                                 }
+                                // Preserve all native claims for the timeline and
+                                // cross-Run checks above, even in receipts-only mode.
+                                if self.receipts_only {
+                                    return Ok(Cow::Owned(locked.backfill.receipts));
+                                }
+                                locked.events.extend(locked.backfill.receipts);
                                 Ok(Cow::Owned(locked.events))
                             },
                             || Ok(()),
@@ -1360,6 +1405,9 @@ impl Input {
                 pages::print_summary(&result, cli);
             }
             cli.lang.field("host-observation", 18, &result["turns"]);
+            if let Some(review) = result.get("backfill") {
+                cli.lang.field("host-backfill", 18, review);
+            }
             if let Some(recovery) = result.get("checkpoint_recovery") {
                 cli.lang.field("checkpoint-recovery", 18, recovery);
             }

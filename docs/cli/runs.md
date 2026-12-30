@@ -154,6 +154,58 @@ even after closure. Conflicting evidence IDs and overlapping backfills of
 the same stream fail. Correct existing published evidence through the
 corresponding append-only evidence path.
 
+### Verify a T3 backfill
+
+Check for `guarded_import.backfill` in `ingest capabilities` for the
+selected runtime. A normal [T3 timeline](t3.md) or [guarded launch](launches.md)
+can now append `hosted_backfill_import` with the matching Codex or
+Antigravity requests. The normal import can also add usage and outcomes.
+For **evidence alone** on a closed backfill, include `--receipts-only`
+on both commands. Use the original Run, month and independently verified
+launch. The following example reviews one timeline segment.
+
+```sh
+art --json --repo "$repo" --data-repo "$data" ingest t3 --receipts-only \
+  --run "$run" --year-month "$month" --file "$log" --evidence-file "$timeline"
+# Check backfill[].review and the selected launches before confirming.
+art --json --repo "$repo" --data-repo "$data" ingest t3 --receipts-only \
+  --run "$run" --year-month "$month" --file "$log" --evidence-file "$timeline" \
+  --expect-selection "$selection"
+```
+
+For a child, repeat the [verified launch pair](launches.md#import-a-verified-launch)
+with `--receipts-only` on `ingest inspect` and `ingest codex` or
+`ingest antigravity`. Read `binding.backfill` in both results. Confirm
+one source at a time. A missing sibling need not delay a verified source.
+This option does not accept a live Run, a checkpoint or an unregistered
+source without native launch evidence.
+
+| Review field | Meaning |
+| --- | --- |
+| `sources` | Physical line intervals, reader, opaque source and content references, eligible and previously covered counts for this selection. |
+| `eligible_records` | Distinct measurements this confirmation can cover for the first time. |
+| `already_covered_records` | Previously verified measurements in the Run across all sources. |
+| `remaining_records`, `reasons` | Measurements still unverified after confirmation, grouped by cause. Other sources and ranges stay under `outside_reviewed_selection`. |
+| `new_measurements`, `excluded_new_records` | Proposed new measurements, and selected requests absent from storage that evidence-only mode skips. |
+| `independent_gaps` | When present on a launch, a missing compaction response remains separate from its verified requests. |
+
+Keep the original JSONL, including line endings. For the root, ART
+rechecks the registered session and the digest of the full registered
+physical interval. Only matched requests inside it qualify. For a native
+child or host delegate, review the separate source interval from its first
+selected request row to its last. Confirm its own digest, request set and
+delegation. Parsing a prefix, a copied parent request, a neighboring turn
+or a late tool result cannot extend the set. A changed selection requires
+a fresh preview. An invalid launch, owner conflict or unreadable file
+stops that source.
+
+Inspect `timing.backfill_coverage.hosted_sources` in `report runs` for
+counts by native source. Repeating a confirmation skips existing receipts.
+The evidence-only path leaves the original end declaration and assignments
+intact. Check compaction, tool result and interruption gaps separately.
+Claude Code, Codex revert suffixes, unassigned requests, provider receipts
+and later usage revisions have no automatic interval proof here.
+
 ### Start a Run
 
 ```text

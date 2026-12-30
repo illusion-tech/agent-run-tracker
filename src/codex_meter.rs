@@ -275,6 +275,7 @@ pub(crate) fn check_run(records: &HashMap<String, EventEnvelope>) -> Result<(), 
                     | ExecutionFact::MemberChange(_)
                     | ExecutionFact::WorkResult(_)
                     | ExecutionFact::BackfillImport(_)
+                    | ExecutionFact::HostedBackfillImport(_)
                     | ExecutionFact::RunRegistration(_),
             } => (),
             EventPayload::ExecutionEvidence {
