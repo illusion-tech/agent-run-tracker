@@ -1345,7 +1345,7 @@ impl Import {
     pub(super) fn ingest(
         self,
         mut log: SourceLog<'_>,
-        args: (Option<String>, Option<String>, Option<String>),
+        args: (crate::RunSelection, Option<String>),
         cwd: &Path,
         cfg: &UserConfig,
         cli: &GlobalOpts,
@@ -1357,13 +1357,14 @@ impl Import {
         {
             return crate::ingest_log(log, args, None, cwd, cfg, cli);
         }
-        let (Some(id), month, producer) = args else {
+        let (selection, producer) = args;
+        let Some(id) = selection.run else {
             return Err(Reason::Context.error(cli));
         };
         let (Some(proof), Some(expected)) = (&self.evidence_file, &self.expect_selection) else {
             return Err(Reason::Selection.error(cli));
         };
-        let target = resolve_run_target(cwd, cfg, cli, Some(id), month)?;
+        let target = resolve_run_target(cwd, cfg, cli, id, selection.year_month)?;
         let mut guard = Guard::read(
             &mut log,
             proof,

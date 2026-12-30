@@ -484,6 +484,30 @@ token.
 Parameter errors can produce plain text on stderr even with `--json`. Keep
 diagnostic text local. Never change an ID to get past a failed check.
 
+## Recover a lost receipt
+
+Use the original worktree, saved Run ID, month, dataset and data root.
+Read `art --json run status` and [verify the saved Run](#recover-a-saved-run).
+The next Run can have the same month, task and destination.
+
+1. Check whether the requested result is already in the original file.
+   Verify the work item, full commit OID, source and imported range, or
+   terminal status and timestamps. For a deferral check `art --json run deferred`.
+2. If an end is present, [clear only a matching pointer](#clear-a-pointer-after-end).
+   If the worktree is idle or another Run owns it, leave it alone.
+   On `handoff_pending`, resume with the original transfer evidence and
+   `resume_selection`. Keep late evidence with its original owner.
+3. If the operation is still needed and the same Run owns the pointer,
+   repeat the original command with `--expect-run "$run"`. Keep all
+   original options. Preview imports again. On `no_active_run`,
+   `active_run_mismatch` or `active_run_ended`, check the saved records
+   again. On `run_status_mismatch`, preserve the original end and report
+   the discrepancy. Never drop the check or substitute the successor's ID.
+
+On [older writers](../SKILL.md#record-and-verify), plan explicit targeting
+before the first write. After a timeout, never repeat a bare end or
+deferral merely because a status check found an active Run.
+
 ## Recover a saved run
 
 Find the original JSONL file under the approved data root, and verify `$repo`,
@@ -601,7 +625,8 @@ If `run_ended` already exists,
 [check for a remaining pointer](#clear-a-pointer-after-end). Otherwise run
 `art --json run status` in the original worktree. The repository, data root,
 month, Run ID, session and `started_at_ms` must all match before you
-[end the active Run](ingestion.md#finish-once), without `--run`.
+[end the active Run](ingestion.md#finish-once) with `--expect-run "$run"`
+where supported.
 
 **If the pointer is missing, unreadable or different, stop.** Preserve the record
 and report the Run as unclosed until its original start can be recovered. Never
@@ -636,15 +661,15 @@ Expect `already_ended: true` with the original status and times, then
 If a check fails, keep the record and the pointer. Never delete the pointer by
 hand. For a lock, act on the code of the error:
 
-- `lock_held`: another process is writing. Wait for it, and then repeat the
-  command.
+- `lock_held`: another process is writing. Wait for it, then
+  [check the target and result](#recover-a-lost-receipt) before retrying.
 - `lock_unverified`: ART cannot tell whether the holder has exited. The holder can
   be ART 0.10.0 or earlier, ART on another system such as WSL, or ART that writes
   the same records through another data repository directory. Ask the owner of the
   worktree to verify that no writer is running before the named file is removed.
 
-In all other cases ART takes over the lock of a killed process by itself. Repeat
-the command, and remove nothing.
+In all other cases ART takes over the lock of a killed process by itself.
+Keep the original target on retry and remove nothing.
 
 For an old Windows pointer such as `C:records`, return to the original directory
 on that drive, and verify that the saved path resolves to the approved absolute

@@ -47,5 +47,8 @@ requests of this source. If the range has no request at all, such as one of only
 compactions, declare the gap yourself:
 
 ```sh
-art run end --status succeeded --completeness partial --gap-reason transcript_unrecorded_calls
+art run end --expect-run "$run" --status succeeded --completeness partial --gap-reason transcript_unrecorded_calls
 ```
+
+If `run end --help` lacks `--expect-run`, follow the
+[older writer procedure](../../SKILL.md#record-and-verify).

@@ -557,7 +557,11 @@ Reproduce historical comparisons from the original data and decisions.
 5. For authorized collection, [start or resume](../SKILL.md#start-or-resume) and
    verify `art --json run status` before you write. If the source grew, preview
    the final selection again. Import with the same reader, file, session,
-   execution ID, bounds and finalization options.
+   execution ID, bounds and finalization options. For a direct import
+   that uses the active destination, add `--expect-run "$run"` to the
+   write command only. Use the [older writer procedure](../SKILL.md#record-and-verify)
+   if its help lacks the flag. Keep explicit `--run` for T3, Copilot,
+   verified process metering and saved Runs.
 
 After the import, verify the returned `run_id`, `events_written` and
 `events_skipped_duplicate`. Repeating the same import adds no events, even from a
@@ -627,13 +631,16 @@ separate worktrees. Reserve parent links for actual delegation.
 
 Check `art --json run status` in the original worktree again. The destination,
 month, Run ID and start time must match the saved values, and `task_ids` must
-hold every work item of the Run; link a missing one with `run link-task` first.
+hold every work item of the Run. Link a missing one with
+`run link-task --expect-run "$run" --task "$task"` first.
 If the pointer is missing, unreadable or different, **do not end the Run**.
+Use the [older writer procedure](../SKILL.md#record-and-verify) if a command
+lacks `--expect-run`. If a receipt is missing, [check the saved records](reconciliation.md#recover-a-lost-receipt).
 
 Set `$status` to the actual outcome: `succeeded`, `failed`, `cancelled`,
 `aborted` or `incomplete`. Then choose **one** row:
 
-| Situation | Arguments after `art --json run end --status "$status"` |
+| Situation | Arguments after `art --json run end --expect-run "$run" --status "$status"` |
 | --- | --- |
 | Coverage is confirmed | `--completeness complete` |
 | Only the request that ran a regular import, or the open turn of a cloud session, is still pending | `--completeness partial --gap-reason uncollected_tail` |
@@ -679,7 +686,7 @@ next session in the repository, defer the end instead of declaring a gap. The
 Run must hold only Claude Code transcript imports from this worktree:
 
 ```sh
-art --json run defer --status "$status"
+art --json run defer --expect-run "$run" --status "$status"
 ```
 
 This closes every imported range at that moment, records it and releases the
@@ -687,7 +694,7 @@ pointer. Once the session has stopped writing, finish from any worktree of the
 same repository:
 
 ```sh
-art --json run finalize --run "$run_id"
+art --json run finalize --run "$run"
 ```
 
 This imports each range again with `--finalize`, and ends the Run as `complete`

@@ -18,12 +18,12 @@ use agent_run_tracker::schema::{
     Completeness, EVENT_SCHEMA_VERSION, EventEnvelope, EventPayload, MetricMode, MetricScope,
     Provenance, RunStatus,
 };
-use agent_run_tracker::write::{DataRepo, RunOpen, RunRef, RunTxn};
+use agent_run_tracker::write::{DataRepo, RunOpen, RunRef, RunTxn, WriteError};
 use serde_json::json;
 
 use super::{
     ActiveWrite, CliError, GlobalOpts, active_data_root, check_active_month, format_ms,
-    no_current_run, now_ms, require_utf8_path, resolve_run_target,
+    lock_active_run, now_ms, require_utf8_path, resolve_run_target,
 };
 
 pub(super) struct Outcome {
@@ -191,7 +191,7 @@ pub(super) fn explicit(
     month: Option<String>,
     outcome: Outcome,
 ) -> Result<(), CliError> {
-    let target = resolve_run_target(cwd, cfg, cli, Some(id), month)?;
+    let target = resolve_run_target(cwd, cfg, cli, id, month)?;
     let active = load_active_run(cwd)
         .ok()
         .flatten()
@@ -206,10 +206,14 @@ pub(super) fn explicit(
     )
 }
 
-pub(super) fn active(cwd: &Path, cli: &GlobalOpts, action: Action) -> Result<(), CliError> {
+pub(super) fn active(
+    cwd: &Path,
+    cli: &GlobalOpts,
+    expected: Option<&str>,
+    action: Action,
+) -> Result<(), CliError> {
     // 与 start 同序加锁，直到核验、可能的追加和指针清理都完成。
-    let tree = ActiveRunLock::acquire(cwd)?;
-    let active = tree.load()?.ok_or_else(|| no_current_run(cli, &tree))?;
+    let (tree, active) = lock_active_run(cwd, cli, expected)?;
     let id = &active.run_id;
     validate_run_id(id).map_err(CliError::Validation)?;
     let (outcome, month) = match action {
@@ -303,10 +307,15 @@ fn finish(
                 ),|lang|msg!(lang,"exists-end",id=id))));
             }
             if outcome.is_some_and(|o| o.status != saved.status) {
-                return Err(cli.error_message(format!(
-                    "{id} 已有终态 {:?}，与 --status 不符。核对后用 art run clear-ended {id} 清理指针",
-                    saved.status
-                ),|lang|msg!(lang,"wrong-end",id=id,status=format!("{:?}",saved.status))).into());
+                let status = format!("{:?}", saved.status);
+                let message = cli.error_message(
+                    format!("{id} 已有终态 {status}，与 --status 不符。核对后用 art run clear-ended {id} 清理指针"),
+                    |lang| msg!(lang, "wrong-end", id = id, status = status),
+                );
+                return Err(CliError::Detailed(
+                    WriteError::Runtime(message),
+                    json!({ "code": "run_status_mismatch" }),
+                ));
             }
             txn.verify_unchanged()?;
             saved
@@ -394,9 +403,12 @@ fn finish(
 }
 
 /// 读日志期间目标可能已被换成同名文件。隐式追加前核对起点和活动指针。
-pub(super) fn check_active_record(txn: &RunTxn<'_>, active: &ActiveRun) -> Result<(), CliError> {
-    recorded_lifecycle(txn, &active.run_id, &Pointer::Keep(Some(active)))?;
-    Ok(())
+pub(super) fn check_active_record(
+    txn: &RunTxn<'_>,
+    active: &ActiveRun,
+) -> Result<Option<Terminal>, CliError> {
+    let (_, end, _) = recorded_lifecycle(txn, &active.run_id, &Pointer::Keep(Some(active)))?;
+    Ok(end)
 }
 
 /// 核对整份原始记录。归属不明、起点缺失或有多个终态时，保留指针和 JSONL。

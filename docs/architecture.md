@@ -2273,6 +2273,16 @@ operating-system file lock that ends with the process:
 | `.<RUN_ID>.jsonl.lock` beside the Run file | One Run file | `.art/ingest.lock` |
 | `.art-metadata.lock` in the directory of the dataset | PR records and work item links | `.art/metadata.lock` |
 
+With [`--expect-run`](cli-design.md#guard-a-write-to-the-active-run) the
+writer takes the worktree lock first, reads the pointer under that lock
+and checks that the requested Run owns it without a pending handoff.
+For links and imports the resolved target retains the lock across source
+processing, the write transaction and local pending updates. The Run
+transaction verifies the original start and rejects a terminal Run.
+End and defer retain the lock through pointer cleanup. Each linked
+worktree has its own lock. Explicit `--run` selects a destination
+independently of this check.
+
 - **Take.** ART takes the guard first and then creates the lock file with its
   mark in it: a version, the operating system, the identity of the guard file
   and the process ID. The mark is written to a file with a random name beside

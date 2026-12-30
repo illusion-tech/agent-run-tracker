@@ -71,6 +71,18 @@ fn handoff_keeps_unfinished_owners_for_late_import_and_cross_month_return() {
     assert_ne!(b["year_month"], a["year_month"]);
     assert_eq!(fs::read(file).unwrap(), before);
     assert_eq!(success(command(&w, "transfer", Some(&key)))["written"], 0);
+    // The predecessor is still open. Only an explicit target can finish it.
+    let transferred = fs::read(w.pointer()).unwrap();
+    let previous = a["run_id"].as_str().unwrap();
+    assert_eq!(
+        refused(w.run(
+            &w.tree,
+            &["end", "--status", "cancelled", "--expect-run", previous],
+        )),
+        "active_run_mismatch"
+    );
+    assert_eq!(fs::read(w.pointer()).unwrap(), transferred);
+    assert_eq!(fs::read(file).unwrap(), before);
     let p = evidence(&b, "private-B", "private-A");
     let key = preview(&w, "return", &p);
     let c = success(command(&w, "return", Some(&key)));

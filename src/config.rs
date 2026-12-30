@@ -276,6 +276,15 @@ impl ActiveRunLock {
         read_active_run(&self.path)
     }
 
+    /// Read the locked pointer, including any prepared handoff. A pending
+    /// handoff has no writable owner until the transfer completes.
+    ///
+    /// # Errors
+    /// Returns an error if the pointer cannot be read or decoded.
+    pub fn state(&self) -> Result<Option<ActiveState>, String> {
+        read_state(&self.path)
+    }
+
     /// 在生成任何新运行记录之前确认无人占用当前工作树。
     pub fn require_idle(&self) -> Result<(), String> {
         let active = self.load().map_err(|err| {

@@ -10,6 +10,11 @@ impl Lang {
                 Some("query-failed")
             }
             "invalid_arguments" => Some("parse-invalid"),
+            "invalid_expected_run" => Some("invalid-expected-run"),
+            "no_active_run" => Some("no-current-run"),
+            "active_run_mismatch" => Some("active-run-mismatch"),
+            "active_run_ended" => Some("active-run-ended"),
+            "handoff_pending" => Some("resume-pending-handoff"),
             "invalid_cohort" => Some("invalid-cohort"),
             "undeclared_dataset" | "invalid_dataset" => Some("undeclared-dataset"),
             "write_conflict" => Some("write-conflict"),

@@ -402,6 +402,18 @@ enum CliAdapterKind {
     Opencode,
 }
 
+/// An explicit destination and a precondition on the active pointer have
+/// different ownership and cleanup semantics.
+#[derive(clap::Args)]
+struct RunSelection {
+    #[arg(long)]
+    run: Option<String>,
+    #[arg(long, value_name = "RUN_ID", conflicts_with = "run")]
+    expect_run: Option<String>,
+    #[arg(long)]
+    year_month: Option<String>,
+}
+
 #[derive(Subcommand)]
 enum RunCommand {
     /// 在空闲 Git 工作树中写入 `run_started` 并激活新 Run，拒绝覆盖已有指针。
@@ -449,10 +461,8 @@ enum RunCommand {
     LinkTask {
         #[arg(long = "task", value_name = "TASK_ID", required = true)]
         task: Vec<String>,
-        #[arg(long)]
-        run: Option<String>,
-        #[arg(long)]
-        year_month: Option<String>,
+        #[command(flatten)]
+        target: RunSelection,
     },
 
     /// 将提交关联到当前（或指定）Run。
@@ -463,10 +473,8 @@ enum RunCommand {
         pr: Option<u64>,
         #[arg(long, value_enum, default_value_t = CliLinkRole::PrimaryAuthor)]
         role: CliLinkRole,
-        #[arg(long)]
-        run: Option<String>,
-        #[arg(long)]
-        year_month: Option<String>,
+        #[command(flatten)]
+        target: RunSelection,
     },
 
     /// 按原记录的起点结束 Run。隐式结束可复用已有终态并清理指针，显式 --run 保留指针。
@@ -480,14 +488,14 @@ enum RunCommand {
         gap_reason: Option<String>,
         #[arg(long)]
         known_wait_ms: Option<u64>,
-        #[arg(long)]
-        run: Option<String>,
-        #[arg(long)]
-        year_month: Option<String>,
+        #[command(flatten)]
+        target: RunSelection,
     },
 
     /// 推迟结束当前工作树的活动 Run：写下待收尾记录并释放指针，待会话停止写入后用 run finalize 收尾。
     Defer {
+        #[arg(long, value_name = "RUN_ID")]
+        expect_run: Option<String>,
         #[arg(long, value_enum)]
         status: CliRunStatus,
         #[arg(long)]
@@ -583,8 +591,8 @@ enum IngestCommand {
         host: hosted::Import,
         #[arg(long)]
         file: PathBuf,
-        #[arg(long)]
-        run: Option<String>,
+        #[command(flatten)]
+        target: RunSelection,
         #[arg(long)]
         execution_id: Option<String>,
         #[arg(long)]
@@ -599,16 +607,14 @@ enum IngestCommand {
         to_ordinal: Option<u64>,
         #[arg(long)]
         finalize: bool,
-        #[arg(long)]
-        year_month: Option<String>,
     },
 
     /// 导入 Claude Code 会话转录（Desktop 与交互式终端 CLI 写入的 `~/.claude/projects/<项目>/<会话>.jsonl`）并幂等追加到对应 Run 文件。
     ClaudeCode {
         #[arg(long)]
         file: PathBuf,
-        #[arg(long)]
-        run: Option<String>,
+        #[command(flatten)]
+        target: RunSelection,
         #[arg(long)]
         producer_id: Option<String>,
         #[arg(long)]
@@ -619,16 +625,14 @@ enum IngestCommand {
         until_ms: Option<i64>,
         #[arg(long)]
         finalize: bool,
-        #[arg(long)]
-        year_month: Option<String>,
     },
 
     /// 导入 Claude Code 经 OpenTelemetry 导出的日志事件（本机 OTLP 接收端写出的 OTLP/JSON 行文件）并幂等追加到对应 Run 文件。
     ClaudeCodeOtel {
         #[arg(long)]
         file: PathBuf,
-        #[arg(long)]
-        run: Option<String>,
+        #[command(flatten)]
+        target: RunSelection,
         #[arg(long)]
         producer_id: Option<String>,
         #[arg(long)]
@@ -639,16 +643,14 @@ enum IngestCommand {
         until_ms: Option<i64>,
         #[arg(long)]
         finalize: bool,
-        #[arg(long)]
-        year_month: Option<String>,
     },
 
     /// 导入 Claude Code 云端会话（Claude 项目线程）的会话事件页（`list_events` 的返回结果，一页或多页拼成的文件）并幂等追加到对应 Run 文件。
     ClaudeCodeEvents {
         #[arg(long)]
         file: PathBuf,
-        #[arg(long)]
-        run: Option<String>,
+        #[command(flatten)]
+        target: RunSelection,
         #[arg(long)]
         producer_id: Option<String>,
         #[arg(long)]
@@ -657,8 +659,6 @@ enum IngestCommand {
         since_ms: Option<i64>,
         #[arg(long)]
         until_ms: Option<i64>,
-        #[arg(long)]
-        year_month: Option<String>,
     },
 
     /// 显式导入 GitHub Copilot 本地 OTel file exporter 的一个完整 session 文件。
@@ -694,8 +694,8 @@ enum IngestCommand {
         host: hosted::Import,
         #[arg(long)]
         file: PathBuf,
-        #[arg(long)]
-        run: Option<String>,
+        #[command(flatten)]
+        target: RunSelection,
         #[arg(long)]
         producer_id: Option<String>,
         #[arg(long)]
@@ -710,16 +710,14 @@ enum IngestCommand {
         until_ms: Option<i64>,
         #[arg(long, default_value_t = false)]
         finalize: bool,
-        #[arg(long)]
-        year_month: Option<String>,
     },
 
     /// 导入 MiniMax Code 本地会话日志（会话目录下的 `messages.jsonl`）并幂等追加到对应 Run 文件。
     Mcode {
         #[arg(long)]
         file: PathBuf,
-        #[arg(long)]
-        run: Option<String>,
+        #[command(flatten)]
+        target: RunSelection,
         #[arg(long)]
         producer_id: Option<String>,
         #[arg(long)]
@@ -730,16 +728,14 @@ enum IngestCommand {
         until_ms: Option<i64>,
         #[arg(long, default_value_t = false)]
         finalize: bool,
-        #[arg(long)]
-        year_month: Option<String>,
     },
 
     /// 导入 ZCode 本地会话库的用量表（`<data-dir>/db/db.sqlite`，只读打开）并幂等追加到对应 Run 文件。
     Zcode {
         #[arg(long)]
         file: PathBuf,
-        #[arg(long)]
-        run: Option<String>,
+        #[command(flatten)]
+        target: RunSelection,
         #[arg(long)]
         producer_id: Option<String>,
         #[arg(long)]
@@ -750,16 +746,14 @@ enum IngestCommand {
         until_ms: Option<i64>,
         #[arg(long, default_value_t = false)]
         finalize: bool,
-        #[arg(long)]
-        year_month: Option<String>,
     },
 
     /// 导入 OpenCode 本地会话库（`<data-dir>/opencode.db`，只读打开）并幂等追加到对应 Run 文件。
     Opencode {
         #[arg(long)]
         file: PathBuf,
-        #[arg(long)]
-        run: Option<String>,
+        #[command(flatten)]
+        target: RunSelection,
         #[arg(long)]
         producer_id: Option<String>,
         #[arg(long)]
@@ -770,8 +764,6 @@ enum IngestCommand {
         to_seq: Option<u64>,
         #[arg(long, default_value_t = false)]
         finalize: bool,
-        #[arg(long)]
-        year_month: Option<String>,
     },
 
     /// 预览所选区间的请求、模型、引擎版本、实际边界与脱敏结果，不落盘（dry-run）。
@@ -1908,16 +1900,55 @@ fn with_interrupted_start(err: CliError, found: &InterruptedStart) -> CliError {
 }
 
 /// The error of a command that needs the active Run of an idle worktree.
-fn no_current_run(cli: &GlobalOpts, tree: &ActiveRunLock) -> CliError {
+fn no_current_run(cli: &GlobalOpts, tree: &ActiveRunLock, expected: Option<&str>) -> CliError {
+    let interrupted = tree.interrupted_start();
+    if expected.is_some() && cli.json {
+        let mut fields = json!({ "code": "no_active_run" });
+        if let Some(found) = interrupted {
+            fields["interrupted_start"] = json!(found);
+        }
+        return CliError::Detailed(WriteError::Runtime("no_active_run".into()), fields);
+    }
     let error = cli.error_text(
         "no-current-run",
         "当前工作树没有活动 Run，请用 art run status 核对",
     );
-    match tree.interrupted_start() {
+    match interrupted {
         Some(found) if cli.json => with_interrupted_start(error.into(), &found),
         Some(found) => format!("{error} {}", interrupted_start_text(cli.lang, &found)).into(),
         None => error.into(),
     }
+}
+
+fn active_error(code: &'static str) -> CliError {
+    CliError::Detailed(WriteError::Runtime(code.into()), json!({ "code": code }))
+}
+
+/// Keep the lock from the identity check through the last side effect.
+/// In particular, a prepared handoff still names the old Run in the pointer.
+fn lock_active_run(
+    cwd: &Path,
+    cli: &GlobalOpts,
+    expected: Option<&str>,
+) -> Result<(ActiveRunLock, ActiveRun), CliError> {
+    if let Some(id) = expected {
+        validate_run_id(id).map_err(|_| CliError::Validation("invalid_expected_run".into()))?;
+    }
+    let tree = ActiveRunLock::acquire(cwd)?;
+    let missing = || no_current_run(cli, &tree, expected);
+    let active = if let Some(id) = expected {
+        let state = tree.state()?.ok_or_else(missing)?;
+        if state.pending_handoff.is_some() {
+            return Err(active_error("handoff_pending"));
+        }
+        if state.active.run_id != id {
+            return Err(active_error("active_run_mismatch"));
+        }
+        state.active
+    } else {
+        tree.load()?.ok_or_else(missing)?
+    };
+    Ok((tree, active))
 }
 
 fn persist_run_start(
@@ -2030,7 +2061,8 @@ fn handle_run(
             }
             let worktree = ActiveRunLock::acquire(cwd)?;
             if let Err(err) = worktree.require_idle() {
-                let state = agent_run_tracker::config::active_state(cwd)
+                let state = worktree
+                    .state()
                     .ok()
                     .flatten()
                     .as_ref()
@@ -2201,13 +2233,9 @@ fn handle_run(
             Ok(())
         }
 
-        RunCommand::LinkTask {
-            task,
-            run,
-            year_month,
-        } => {
+        RunCommand::LinkTask { task, target } => {
             let tasks = work_item_ids(task)?;
-            let target = resolve_run_target(cwd, cfg, cli, run, year_month)?;
+            let target = target.resolve(cwd, cfg, cli)?;
             if cli.json {
                 require_utf8_path(&target.root, "数据仓")?;
             }
@@ -2249,10 +2277,9 @@ fn handle_run(
             oid,
             pr,
             role,
-            run,
-            year_month,
+            target,
         } => {
-            let target = resolve_run_target(cwd, cfg, cli, run, year_month)?;
+            let target = target.resolve(cwd, cfg, cli)?;
             if cli.json {
                 require_utf8_path(&target.root, "数据仓")?;
             }
@@ -2331,8 +2358,7 @@ fn handle_run(
             completeness,
             gap_reason,
             known_wait_ms,
-            run,
-            year_month,
+            target,
         } => {
             let outcome = run_end::Outcome {
                 status: status.into(),
@@ -2349,10 +2375,15 @@ fn handle_run(
                         .to_owned(),
                 ));
             }
-            if let Some(id) = run {
-                run_end::explicit(cwd, cfg, cli, id, year_month, outcome)
+            if let Some(id) = target.run {
+                run_end::explicit(cwd, cfg, cli, id, target.year_month, outcome)
             } else {
-                run_end::active(cwd, cli, run_end::Action::Finish(outcome, year_month))
+                run_end::active(
+                    cwd,
+                    cli,
+                    target.expect_run.as_deref(),
+                    run_end::Action::Finish(outcome, target.year_month),
+                )
             }
         }
 
@@ -2396,6 +2427,7 @@ fn handle_run(
         ),
 
         RunCommand::Defer {
+            expect_run,
             status,
             gap_reason,
             known_wait_ms,
@@ -2403,6 +2435,7 @@ fn handle_run(
         } => run_defer::defer(
             cwd,
             cli,
+            expect_run.as_deref(),
             run_defer::Plan {
                 status: status.into(),
                 gap_reason,
@@ -2418,7 +2451,7 @@ fn handle_run(
         RunCommand::Deferred => run_defer::list(cwd, cli),
 
         RunCommand::ClearEnded { run_id } => {
-            run_end::active(cwd, cli, run_end::Action::ClearEnded(run_id))
+            run_end::active(cwd, cli, None, run_end::Action::ClearEnded(run_id))
         }
 
         RunCommand::List { task, status, db } => {
@@ -2447,7 +2480,14 @@ struct RunTarget {
     month: String,
     root: PathBuf,
     repo: String,
-    active: Option<ActiveRun>,
+    active: Option<ActiveTarget>,
+}
+
+struct ActiveTarget {
+    run: ActiveRun,
+    // Only --expect-run serializes appends with pointer changes. Ordinary
+    // imports can still read different logs concurrently in one worktree.
+    guard: Option<ActiveRunLock>,
 }
 
 impl RunTarget {
@@ -2503,7 +2543,7 @@ impl RunTarget {
     /// complete file under its lock before accepting any measurement.
     fn is_hosted(&self) -> Result<bool, CliError> {
         if let Some(active) = &self.active {
-            return Ok(active.harness_id == capabilities::T3);
+            return Ok(active.run.harness_id == capabilities::T3);
         }
         let path = resolve_run_file(&self.root, &self.repo, &self.month, &self.id)?;
         let file = match fs::File::open(&path) {
@@ -2570,7 +2610,10 @@ impl RunTarget {
         };
         let mut txn = repo.begin(target, mode)?;
         if let Some(active) = &self.active {
-            run_end::check_active_record(&txn, active)?;
+            let end = run_end::check_active_record(&txn, &active.run)?;
+            if active.guard.is_some() && end.is_some() {
+                return Err(active_error("active_run_ended"));
+            }
         }
         let events = prepare(&txn)?;
         txn.stage(&events)?;
@@ -2607,54 +2650,80 @@ fn oid_error(input: &str, run: &str, err: OidError) -> CliError {
     }
 }
 
+/// Explicit targets never adopt or release a worktree pointer.
 fn resolve_run_target(
     cwd: &Path,
     cfg: &UserConfig,
     cli: &GlobalOpts,
-    explicit_run: Option<String>,
+    run_id: String,
     explicit_ym: Option<String>,
 ) -> Result<RunTarget, CliError> {
-    if let Some(run_id) = explicit_run {
-        validate_run_id(&run_id).map_err(CliError::Validation)?;
-        let ym = explicit_ym.unwrap_or_else(|| utc_year_month(now_ms()));
-        validate_year_month(&ym).map_err(CliError::Validation)?;
-        let data_repo = run_data_root(cwd, &resolve_data_repo(cli.data_repo.as_deref(), cfg)?)?;
-        let repo = repo_key(
-            &repos_dir(&data_repo),
-            &resolve_repo_name(cli.repo.as_deref(), cfg),
-        )?;
-        return Ok(RunTarget {
-            id: run_id,
-            month: ym,
-            root: data_repo,
-            repo,
-            active: None,
-        });
-    }
-    let active = load_active_run(cwd)?.ok_or_else(|| {
-        CliError::Runtime(cli.error_text(
-            "missing-run",
-            "当前 worktree 没有活动 Run：请先运行 `art run start` 或显式传入 --run <RUN_ID>",
-        ))
-    })?;
-    check_active_month(&active, explicit_ym.as_deref())?;
-    let root = active_data_root(cwd, cli, &active, ActiveWrite::Append)?;
-    let path = resolve_run_file(&root, &active.repo, &active.year_month, &active.run_id)?;
-    if !fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()) {
-        return Err(cli
-            .error_message(
-                format!("原始记录 {} 不可用，拒绝另建文件", path.display()),
-                |lang| msg!(lang, "missing-original", path = path.display()),
-            )
-            .into());
-    }
+    validate_run_id(&run_id).map_err(CliError::Validation)?;
+    let ym = explicit_ym.unwrap_or_else(|| utc_year_month(now_ms()));
+    validate_year_month(&ym).map_err(CliError::Validation)?;
+    let data_repo = run_data_root(cwd, &resolve_data_repo(cli.data_repo.as_deref(), cfg)?)?;
+    let repo = repo_key(
+        &repos_dir(&data_repo),
+        &resolve_repo_name(cli.repo.as_deref(), cfg),
+    )?;
     Ok(RunTarget {
-        id: active.run_id.clone(),
-        month: active.year_month.clone(),
-        root,
-        repo: active.repo.clone(),
-        active: Some(active),
+        id: run_id,
+        month: ym,
+        root: data_repo,
+        repo,
+        active: None,
     })
+}
+
+impl RunSelection {
+    fn explicit(run: String, year_month: Option<String>) -> Self {
+        Self {
+            run: Some(run),
+            expect_run: None,
+            year_month,
+        }
+    }
+
+    fn resolve(
+        self,
+        cwd: &Path,
+        cfg: &UserConfig,
+        cli: &GlobalOpts,
+    ) -> Result<RunTarget, CliError> {
+        if let Some(id) = self.run {
+            return resolve_run_target(cwd, cfg, cli, id, self.year_month);
+        }
+        let (guard, active) = if let Some(expected) = self.expect_run.as_deref() {
+            let (tree, active) = lock_active_run(cwd, cli, Some(expected))?;
+            (Some(tree), active)
+        } else {
+            let active = load_active_run(cwd)?.ok_or_else(|| {
+                CliError::Runtime(cli.error_text(
+                    "missing-run",
+                    "当前 worktree 没有活动 Run：请先运行 `art run start` 或显式传入 --run <RUN_ID>",
+                ))
+            })?;
+            (None, active)
+        };
+        check_active_month(&active, self.year_month.as_deref())?;
+        let root = active_data_root(cwd, cli, &active, ActiveWrite::Append)?;
+        let path = resolve_run_file(&root, &active.repo, &active.year_month, &active.run_id)?;
+        if !fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()) {
+            return Err(cli
+                .error_message(
+                    format!("原始记录 {} 不可用，拒绝另建文件", path.display()),
+                    |lang| msg!(lang, "missing-original", path = path.display()),
+                )
+                .into());
+        }
+        Ok(RunTarget {
+            id: active.run_id.clone(),
+            month: active.year_month.clone(),
+            root,
+            repo: active.repo.clone(),
+            active: Some(ActiveTarget { run: active, guard }),
+        })
+    }
 }
 
 /// Windows 的 C:records 即使与绝对 cwd 拼接也仍依赖当前目录。
@@ -3488,7 +3557,7 @@ fn read_source(
 /// log through its source, write the batch and report it.
 fn ingest_log(
     log: SourceLog<'_>,
-    target: (Option<String>, Option<String>, Option<String>),
+    target: (RunSelection, Option<String>),
     session: Option<&str>,
     cwd: &Path,
     cfg: &UserConfig,
@@ -3508,7 +3577,7 @@ fn ingest_log(
 /// the current file, so a late root closes evidence the old file held.
 fn ingest_log_inner(
     log: SourceLog<'_>,
-    (run, year_month, producer_id): (Option<String>, Option<String>, Option<String>),
+    (target, producer_id): (RunSelection, Option<String>),
     copilot: CopilotScope<'_>,
     snapshot: Option<&str>,
     cwd: &Path,
@@ -3516,7 +3585,7 @@ fn ingest_log_inner(
     cli: &GlobalOpts,
 ) -> Result<(), CliError> {
     let name = log.adapter.name();
-    let target = resolve_run_target(cwd, cfg, cli, run, year_month)?;
+    let target = target.resolve(cwd, cfg, cli)?;
     let run_id = &target.id;
     // Reject an unbound import before reading the native input or
     // creating producer state. RunChecker enforces this under the lock.
@@ -3821,7 +3890,7 @@ fn reconcile_copilot_session(
     let raw =
         fs::read_to_string(file).map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
     let parsed = copilot_session::parse(&raw).map_err(CliError::Validation)?;
-    let target = resolve_run_target(cwd, cfg, cli, Some(run), year_month)?;
+    let target = resolve_run_target(cwd, cfg, cli, run, year_month)?;
     let anchor = parsed.source_anchor().map_err(CliError::Validation)?;
     let repo = DataRepo::new(&target.root);
     let txn = repo.begin(
@@ -4194,7 +4263,7 @@ fn watch_copilot_otel(
         None
     };
     let once = once || hook;
-    let target = resolve_run_target(cwd, cfg, cli, Some(run), year_month)?;
+    let target = resolve_run_target(cwd, cfg, cli, run, year_month)?;
     let canonical = watched_path(file)
         .map_err(|err| CliError::Runtime(format!("无法解析源文件 {}: {err}", file.display())))?;
     let state_path = watch::state_path(&target.root, &canonical).map_err(CliError::Runtime)?;
@@ -4452,8 +4521,7 @@ fn watch_copilot_otel(
             ingest_log_inner(
                 log,
                 (
-                    Some(target.id.clone()),
-                    Some(target.month.clone()),
+                    RunSelection::explicit(target.id.clone(), Some(target.month.clone())),
                     producer_id.clone(),
                 ),
                 scope,
@@ -4858,7 +4926,7 @@ fn handle_ingest(
             primary_source,
             host,
             file,
-            run,
+            target,
             execution_id,
             producer_id,
             counter_start,
@@ -4866,7 +4934,6 @@ fn handle_ingest(
             from_ordinal,
             to_ordinal,
             finalize,
-            year_month,
         } => {
             let log = SourceLog {
                 adapter: CliAdapterKind::Codex,
@@ -4889,23 +4956,22 @@ fn handle_ingest(
                     cwd,
                     cfg,
                     cli,
-                    Some(run.ok_or_else(|| hosted::meter::invalid(cli))?),
-                    year_month,
+                    target.run.ok_or_else(|| hosted::meter::invalid(cli))?,
+                    target.year_month,
                 )?;
                 return host.meter(&log, &target, &source, cli);
             }
-            host.ingest(log, (run, year_month, producer_id), cwd, cfg, cli)
+            host.ingest(log, (target, producer_id), cwd, cfg, cli)
         }
 
         IngestCommand::ClaudeCode {
             file,
-            run,
+            target,
             producer_id,
             source_anchor,
             since_ms,
             until_ms,
             finalize,
-            year_month,
         } => {
             let log = SourceLog {
                 adapter: CliAdapterKind::ClaudeCode,
@@ -4920,18 +4986,17 @@ fn handle_ingest(
                     ..Selection::default()
                 },
             };
-            ingest_log(log, (run, year_month, producer_id), None, cwd, cfg, cli)
+            ingest_log(log, (target, producer_id), None, cwd, cfg, cli)
         }
 
         IngestCommand::ClaudeCodeOtel {
             file,
-            run,
+            target,
             producer_id,
             source_anchor,
             since_ms,
             until_ms,
             finalize,
-            year_month,
         } => {
             let log = SourceLog {
                 adapter: CliAdapterKind::ClaudeCodeOtel,
@@ -4946,17 +5011,16 @@ fn handle_ingest(
                     ..Selection::default()
                 },
             };
-            ingest_log(log, (run, year_month, producer_id), None, cwd, cfg, cli)
+            ingest_log(log, (target, producer_id), None, cwd, cfg, cli)
         }
 
         IngestCommand::ClaudeCodeEvents {
             file,
-            run,
+            target,
             producer_id,
             source_anchor,
             since_ms,
             until_ms,
-            year_month,
         } => {
             let log = SourceLog {
                 adapter: CliAdapterKind::ClaudeCodeEvents,
@@ -4970,7 +5034,7 @@ fn handle_ingest(
                     ..Selection::default()
                 },
             };
-            ingest_log(log, (run, year_month, producer_id), None, cwd, cfg, cli)
+            ingest_log(log, (target, producer_id), None, cwd, cfg, cli)
         }
 
         IngestCommand::CopilotOtel {
@@ -4990,7 +5054,7 @@ fn handle_ingest(
             };
             ingest_log(
                 log,
-                (Some(run), year_month, producer_id),
+                (RunSelection::explicit(run, year_month), producer_id),
                 session.as_deref(),
                 cwd,
                 cfg,
@@ -5007,7 +5071,7 @@ fn handle_ingest(
         IngestCommand::Antigravity {
             host,
             file,
-            run,
+            target,
             producer_id,
             source_anchor,
             from_step,
@@ -5015,7 +5079,6 @@ fn handle_ingest(
             since_ms,
             until_ms,
             finalize,
-            year_month,
         } => {
             let log = SourceLog {
                 adapter: CliAdapterKind::Antigravity,
@@ -5032,18 +5095,17 @@ fn handle_ingest(
                     ..Selection::default()
                 },
             };
-            host.ingest(log, (run, year_month, producer_id), cwd, cfg, cli)
+            host.ingest(log, (target, producer_id), cwd, cfg, cli)
         }
 
         IngestCommand::Mcode {
             file,
-            run,
+            target,
             producer_id,
             source_anchor,
             since_ms,
             until_ms,
             finalize,
-            year_month,
         } => {
             let log = SourceLog {
                 adapter: CliAdapterKind::Mcode,
@@ -5058,18 +5120,17 @@ fn handle_ingest(
                     ..Selection::default()
                 },
             };
-            ingest_log(log, (run, year_month, producer_id), None, cwd, cfg, cli)
+            ingest_log(log, (target, producer_id), None, cwd, cfg, cli)
         }
 
         IngestCommand::Zcode {
             file,
-            run,
+            target,
             producer_id,
             source_anchor,
             since_ms,
             until_ms,
             finalize,
-            year_month,
         } => {
             let log = SourceLog {
                 adapter: CliAdapterKind::Zcode,
@@ -5084,18 +5145,17 @@ fn handle_ingest(
                     ..Selection::default()
                 },
             };
-            ingest_log(log, (run, year_month, producer_id), None, cwd, cfg, cli)
+            ingest_log(log, (target, producer_id), None, cwd, cfg, cli)
         }
 
         IngestCommand::Opencode {
             file,
-            run,
+            target,
             producer_id,
             source_anchor,
             from_seq,
             to_seq,
             finalize,
-            year_month,
         } => {
             let log = SourceLog {
                 adapter: CliAdapterKind::Opencode,
@@ -5110,7 +5170,7 @@ fn handle_ingest(
                     ..Selection::default()
                 },
             };
-            ingest_log(log, (run, year_month, producer_id), None, cwd, cfg, cli)
+            ingest_log(log, (target, producer_id), None, cwd, cfg, cli)
         }
 
         IngestCommand::Inspect {
@@ -5284,7 +5344,7 @@ fn handle_ingest(
                 {
                     return Err(hosted::meter::invalid(cli));
                 }
-                let target = resolve_run_target(cwd, cfg, cli, Some(run), year_month)?;
+                let target = resolve_run_target(cwd, cfg, cli, run, year_month)?;
                 return hosted::meter::Input {
                     log: &log,
                     proof: evidence_file
@@ -5303,7 +5363,7 @@ fn handle_ingest(
                 {
                     return Err(hosted::Reason::Context.error(cli));
                 }
-                let target = resolve_run_target(cwd, cfg, cli, Some(run.clone()), year_month)?;
+                let target = resolve_run_target(cwd, cfg, cli, run.clone(), year_month)?;
                 let guard = hosted::Guard::read(
                     &mut log,
                     &proof,
