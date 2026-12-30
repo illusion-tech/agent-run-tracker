@@ -133,6 +133,7 @@ direct-session = 只有 copilot-otel 支持 --session。
 direct-invalid-run-record = 目标 Run 含有无效记录。请先校验数据仓，再复核导入。
 publish-review = 请用 --dry-run 复核文件和目标，获准后通过 --expect-scope 传入选区。
 publish-destination = 请核对所有推送地址是否都指向抓取地址对应的仓库。
+publish-tree-mismatch = 发布分支与已校验的候选树不同。请核对该分支与基线的完整差异，包括文件类型和模式，再重试。
 host-missing-hosted-member = 请核对该响应是否属于当前 Run 和提供方实例中已导入的请求。
 host-duplicate-hosted-subject = 原生响应已绑定，请核对执行主体和历史。
 host-invalid-execution-evidence = 请核对该项观测的字段与允许值后重试。

@@ -19,6 +19,7 @@ impl Lang {
             "member_destination_mismatch" | "missing_member_destination" => {
                 Some("publish-destination")
             }
+            "unit_branch_tree_mismatch" => Some("publish-tree-mismatch"),
             "links_failed" | "invalid_links" | "invalid_links_path" => Some("links-failed"),
             "run_query_failed" | "compare_query_failed" | "breakdown_query_failed" => {
                 Some("query-failed")
