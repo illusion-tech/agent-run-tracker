@@ -1,6 +1,6 @@
 {
   "source": "https://models.dev/models.json?type=all",
-  "retrieved_at": "2026-12-29T06:41:07Z",
+  "retrieved_at": "2026-12-30T14:14:51Z",
   "canonical_ids": [
     "abacusai/dracarys-llama-3.1-70b-instruct",
     "abacusai/smaug-flash",
@@ -12,6 +12,7 @@
     "aion-labs/aion-3.0-mini",
     "aion-labs/aion-rp-llama-3.1-8b",
     "aisingapore/gemma-sea-lion-v4-27b-it",
+    "aleph-alpha/bienenelfe-1",
     "aleph-alpha/kolibri-1",
     "alibaba/qwen-audio-3.1-understanding",
     "alibaba/qwen-flash",
