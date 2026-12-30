@@ -1,12 +1,12 @@
 # Compatibility and upgrades
 
 Use the [release notes](../CHANGELOG.md) for the changes in each version.
-This guide covers the changes since ART 0.12.1 and upgrades from 0.11.0
+This guide covers ART 0.13.0 and upgrades from ART 0.12.1, 0.11.0
 and early T3 builds. ART 0.12.1 lets you select
 [later Codex turns after a T3 disconnect](sources/codex_desktop_jsonl.md#earlier-disconnects).
 It keeps the same record formats and cache layouts.
 
-The next release supports [private checkpoints](cli-design.md#resume-a-checkpointed-collection)
+ART 0.13.0 supports [private checkpoints](cli-design.md#resume-a-checkpointed-collection)
 for reviewed Codex Desktop and T3 timeline imports. Check
 `sources[].checkpoint.schema_version = 1` before opting in. Use a supporting
 CLI and the same local data repository for every subsequent batch and end.
@@ -30,7 +30,7 @@ journals without deferred segments. After deferring a write, keep using
 a CLI that understands those segments. Keep the local journal and owner
 index together. They need no public schema change or cache rebuild.
 
-The next release supports [local drafts](cli-design.md#local-drafts)
+ART 0.13.0 supports [local drafts](cli-design.md#local-drafts)
 for existing open, unlinked CLI Runs and new ones. Drafts require no
 public record migration or additional change to layout 56. Upgrade **all** readers and
 writers sharing the checkout first. Older builds ignore private receipts,
@@ -56,7 +56,7 @@ On a [draft confirmation failure](cli-design.md#local-drafts), check
 `outcome`, `steps` and `retry` even when the process exits without a
 success receipt. A partial resume may already be bound to its first task.
 
-The next release can [plan from T3 pages](cli-design.md#plan-from-host-pages).
+ART 0.13.0 can [plan from T3 pages](cli-design.md#plan-from-host-pages).
 Check `sources[].timeline.pages.schema_version = 1`. ART 0.12.1
 understands existing v4 and v5 projections but cannot read this new
 private input. Retain an unverified gap if no checked projection is
@@ -65,7 +65,7 @@ page reader checks each launch against its own page before merging
 overlaps and checks native planner identities before registration.
 Planning changes no public records, validators or caches.
 
-The next release adds a schema v3 outcome for
+ART 0.13.0 adds a schema v3 outcome for
 [native Codex children with inherited history](sources/codex_desktop_jsonl.md#inherited-native-child-history).
 ART 0.12.1 cannot validate or rebuild a Run containing
 `codex_child_history`. Upgrade readers, validators and the data
@@ -98,7 +98,7 @@ and usage revisions. Omit the Run for a standalone source preview.
 Historical records, validation, reporting and caches need no changes for
 either confirmation feature.
 
-The next release also adds [`--expect-run`](cli-design.md#guard-a-write-to-the-active-run)
+ART 0.13.0 also adds [`--expect-run`](cli-design.md#guard-a-write-to-the-active-run)
 for writes to the active Run. It requires no record, pointer or cache
 migration. Existing commands keep their targeting rules. A conflicting
 status on an implicit end adds `code: "run_status_mismatch"` to the JSON
@@ -160,7 +160,7 @@ Its absence leaves copied Codex history unverified. Never substitute
    before. Run `art sync rebuild` for SQLite layout 56, which adds
    [rewrite diagnostics](cli-design.md#diagnose-a-rewrite-chain) from existing
    PR records. ART 0.12.1 uses layout 55. Writers refresh
-   the claim catalog to version 21 in 0.12.1. The next writer rebuilds it
+   the claim catalog to version 21 in 0.12.1. ART 0.13.0 rebuilds it
    at version 22 to reserve compaction request digests across direct and
    hosted imports. Replay needs only the published records.
    Keep any authorized originals you need to [recover missing evidence](#when-to-return-to-the-source).
