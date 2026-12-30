@@ -179,9 +179,24 @@ fn pending_evidence_is_told_apart_and_suggestions_are_accepted() {
         tool_reply("A", "A-req", "2026-12-08T10:00:00.000Z", "U"),
         progress("2026-12-08T10:00:01.000Z"),
     ];
-    for (lines, reason, exact) in [
-        (&tail, "missing_response_records,uncollected_tail", false),
-        (&tool, "pending_tool_result", true),
+    // The same open request, but a tool in the middle is pending as well.
+    let not_tail = {
+        let mut lines = tool.clone();
+        lines.push(api("C-req", "2026-12-08T10:00:04.000Z"));
+        lines.push(reply("C", "C-req", "2026-12-08T10:00:05.000Z"));
+        lines.push(progress("2026-12-08T10:00:06.000Z"));
+        lines.push(api("D-req", "2026-12-08T10:00:07.000Z"));
+        lines
+    };
+    for (lines, reason, requests, tools) in [
+        (&tail, "missing_response_records,uncollected_tail", 1, 0),
+        (&tool, "pending_tool_result", 0, 1),
+        (
+            &not_tail,
+            "missing_response_records,pending_tool_result",
+            1,
+            1,
+        ),
     ] {
         let cli = Cli::new();
         cli.start();
@@ -193,10 +208,14 @@ fn pending_evidence_is_told_apart_and_suggestions_are_accepted() {
             "{ready}"
         );
         assert_eq!(ready["suggested_declaration"]["gap_reason"], reason);
-        assert_eq!(ready["pending"]["requests"], json!(usize::from(!exact)));
-        assert_eq!(ready["pending"]["tools"], json!(usize::from(exact)));
+        assert_eq!(ready["pending"]["requests"], json!(requests));
+        assert_eq!(ready["pending"]["tools"], json!(tools));
         assert!(!ready.to_string().contains(SESSION));
-        let state = if exact { "exact" } else { "lower_bound" };
+        let state = if requests == 0 {
+            "exact"
+        } else {
+            "lower_bound"
+        };
         assert_eq!(ended["coverage"]["total_tokens"]["state"], state, "{ended}");
         assert_eq!(ended["declaration"]["gap_reason"], reason);
     }

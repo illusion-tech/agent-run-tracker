@@ -266,6 +266,16 @@ fn active_prefix_stays_fixed_while_growing_and_closed_turn_adds_the_tail_once() 
 }
 
 #[test]
+fn an_active_prefix_can_end_as_readiness_suggests() {
+    let (w, id) = started("turn-ready");
+    source(&w, &rows()[..7]);
+    let active = proof(&id, false);
+    let dry = success(read(&w, &id, &active, None, &[]));
+    success(read(&w, &id, &active, dry["selection"].as_str(), &[]));
+    end_an_active_prefix_as_suggested(&w, &id);
+}
+
+#[test]
 fn a_missing_compaction_is_a_gap_beside_the_turn_not_an_extra_request() {
     let (w, id) = started("turn-missing-compact");
     let mut log = rows();

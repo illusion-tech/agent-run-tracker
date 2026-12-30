@@ -721,6 +721,26 @@ fn a_restart_on_the_same_codex_instance_requires_a_distinct_run() {
 }
 
 #[test]
+fn an_active_timeline_prefix_can_end_as_readiness_suggests() {
+    let (w, id) = started("timeline-ready");
+    let log = codex_log(1);
+    let open: String = log.split_inclusive('\n').take(4).collect();
+    fs::write(w.tree.join(FILES[0]), open).unwrap();
+    let mut p = projection(&id);
+    p["thread"]["activeRunId"] = json!(host(1));
+    p["thread"]["runCount"] = json!(1);
+    p["toOrdinal"] = json!(1);
+    p["recentRuns"].as_array_mut().unwrap().truncate(1);
+    p["recentRuns"][0]["status"] = json!("running");
+    p["items"].as_array_mut().unwrap().truncate(1);
+    let runs = [id];
+    let dry = success(ingest(&w, &runs, &p, &FILES[..1], None));
+    let key = dry["selection"].as_str();
+    success(ingest(&w, &runs, &p, &FILES[..1], key));
+    evidence::end_an_active_prefix_as_suggested(&w, &runs[0]);
+}
+
+#[test]
 fn only_a_terminal_claude_tail_is_settled_by_a_closed_host() {
     let (w, runs, mut p) = fixture("timeline-tail");
     let path = w.tree.join(FILES[1]);

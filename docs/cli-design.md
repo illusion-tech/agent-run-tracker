@@ -1056,8 +1056,12 @@ cannot:
 
 An unresolved tool does not lower the precision of tokens that are proven on
 their own, so the suggestion names `missing_response_records` only for missing
-or unconfirmed model responses. When no reader supports the harness, declare
-`unsupported_harness_adapter` in place of the suggested `missing_usage`.
+or unconfirmed model responses. It adds `uncollected_tail` only if the imports
+of this worktree prove that tail. A tail known only from the records, such as
+the prefix of a T3 turn that was still running, stays in `coverage.gap_reason`,
+and the suggestion names `missing_response_records` for it. When no reader
+supports the harness, declare `unsupported_harness_adapter` in place of the
+suggested `missing_usage`.
 
 A Run whose file or local records change during the check is read again, and
 `run_changed_during_check` (exit code `1`) reports one that does not settle.

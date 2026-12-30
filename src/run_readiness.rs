@@ -263,9 +263,21 @@ impl Readiness {
         }
         // Reports derive these gaps from the records and drop them once a late
         // import closes them, while a declared reason stays. Name them only
-        // when the end has no other reason to give.
+        // when the end has no other reason to give. A tail that the records
+        // derive, as for a hosted turn still running, is not the local proof
+        // that an end needs to declare one (`check_pending`). With that proof
+        // there would be a reason above, so name the missing responses.
         if reasons.is_empty() {
-            reasons.extend(derived.iter().map(|&code| code.to_owned()));
+            for &code in &derived {
+                let code = if code == pending_state::UNCOLLECTED_TAIL {
+                    pending_state::MISSING_RESPONSE_RECORDS
+                } else {
+                    code
+                };
+                if !reasons.iter().any(|known| known == code) {
+                    reasons.push(code.to_owned());
+                }
+            }
         }
         if inexact && reasons.is_empty() {
             reasons.push(INCOMPLETE_USAGE.to_owned());

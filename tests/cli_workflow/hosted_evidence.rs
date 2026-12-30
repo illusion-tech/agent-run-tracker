@@ -111,6 +111,48 @@ fn ingest(w: &Workspace, run: &str, engine: &str) {
     let token = preview(w, run, engine);
     success(collect(w, run, engine, Some(&token)));
 }
+
+/// A guarded import records no pending units in the worktree, so the end
+/// cannot prove the tail that the report derives. The suggestion must still
+/// be one that the strict end accepts.
+pub(super) fn end_an_active_prefix_as_suggested(w: &Workspace, run: &str) {
+    let ready = success(w.run(&w.tree, &["readiness"]));
+    assert_eq!(ready["pending"]["recorded"], false);
+    let derived = ready["coverage"]["gap_reason"].as_str().unwrap();
+    assert!(derived.contains("uncollected_tail"), "{ready}");
+    let suggested = &ready["suggested_declaration"];
+    assert_eq!(suggested["completeness"], "partial");
+    let reason = suggested["gap_reason"].as_str().unwrap();
+    assert!(reason.contains("missing_response_records"), "{ready}");
+    assert!(!reason.contains("uncollected_tail"), "{ready}");
+    let strict = |reason: &str| {
+        w.run(
+            &w.tree,
+            &[
+                "end",
+                "--status",
+                "succeeded",
+                "--require-ready",
+                "--completeness",
+                "partial",
+                "--gap-reason",
+                reason,
+            ],
+        )
+    };
+    let unproven = strict("uncollected_tail");
+    assert_eq!(unproven.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&unproven.stderr).contains("uncollected_tail_unrecorded"));
+    let ended = success(strict(reason));
+    assert_eq!(ended["declaration"]["gap_reason"], reason);
+    assert_eq!(ended["coverage"]["total_tokens"]["state"], "lower_bound");
+    let report = success(command(
+        w,
+        &["report", "runs", &work_item("one"), "--run", run],
+    ));
+    assert!(report.to_string().contains("uncollected_tail"), "{report}");
+}
+
 fn close(w: &Workspace) {
     success(w.run(&w.tree, &["end", "--status", "succeeded"]));
 }
