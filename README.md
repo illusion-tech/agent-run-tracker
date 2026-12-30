@@ -18,6 +18,10 @@ requests, tokens, tool calls and costs the records can account for.
 
 ## Install
 
+ART officially supports Linux and Windows. You can try building from source
+on macOS. ART provides no prebuilt binaries, routine CI checks or
+compatibility guarantees for that platform.
+
 **Download a binary.** The [v0.12.1 release][release] has executables for
 Windows (`x86_64`) and Linux (`x86_64` and `aarch64`, glibc 2.35 or later).
 Extract one into a directory on your `PATH`. The release notes show how to
@@ -29,8 +33,7 @@ verify the download.
 cargo binstall --strategies crate-meta-data agent-run-tracker@0.12.1
 ```
 
-**Build from source, on macOS and other systems.** You need Rust 1.100.0 or
-later, a C compiler and a linker:
+**Build from source.** You need Rust 1.100.0 or later, a C compiler and a linker.
 
 ```sh
 cargo install agent-run-tracker --version 0.12.1 --locked

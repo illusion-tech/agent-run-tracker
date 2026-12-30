@@ -126,11 +126,12 @@ and the executable in it, which proves where a binary came from.
 cargo binstall --strategies crate-meta-data agent-run-tracker@0.12.1
 ```
 
-This installs only the attached executable. Releases attach one for Linux
-(`x86_64` and `aarch64`, glibc 2.35 or later) and Windows (`x86_64`). Where
-there is none, such as on macOS or before the release is public, the command
-fails. Without `--strategies`, it may build from source instead. It checks no
-attestation, so verify the installed file against the pinned commit `$commit`:
+ART officially supports Linux and Windows. Releases include binaries for
+Linux (`x86_64` and `aarch64`, glibc 2.35 or later) and Windows (`x86_64`).
+The command installs only the attached executable. It fails on other targets
+or before the release is public. Without `--strategies`, it may build from
+source instead. It checks no attestation, so verify the installed file
+against the pinned commit `$commit`.
 
 ```sh
 gh attestation verify "$(command -v art)" --repo illusion-tech/agent-run-tracker \
@@ -144,6 +145,10 @@ cannot run, the match is not confirmed. A verified executable reports `source`
 `git` and that commit, so it also matches by the rules above.
 
 ### Install from source
+
+On macOS, you can try a source build with the user's permission. ART
+provides no prebuilt binaries, routine CI checks or compatibility
+guarantees for that platform.
 
 From crates.io:
 

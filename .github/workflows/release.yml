@@ -82,9 +82,7 @@ jobs:
             release=true
           fi
           # 发布的目标与各自的原生 runner：构建矩阵、打包与发布前的核对都从这里取。
-          # Linux 在最旧的可用 runner 上构建，产物要求 glibc 2.35 及以上。macOS 从
-          # 源码安装：0.10.0 起不提供它的二进制，有人需要时再加回
-          # `aarch64-apple-darwin`（runner `macos-26`），并改发布说明与安装文档。
+          # 官方支持 Linux 和 Windows。Linux 在最旧的可用 runner 上构建，产物要求 glibc 2.35 及以上。
           targets="$(jq -c . <<'JSON'
           [
             {"target": "x86_64-unknown-linux-gnu", "runner": "ubuntu-22.04"},
@@ -324,7 +322,11 @@ jobs:
             --source-digest $GITHUB_SHA
           \`\`\`
 
-          \`cargo binstall --strategies crate-meta-data agent-run-tracker@$VERSION\` installs the executable from these archives and nothing else: on another target, or before this release is public, it fails. It checks no attestation, so verify the installed file as above. On macOS and other systems, or to build from source instead:
+          \`cargo binstall --strategies crate-meta-data agent-run-tracker@$VERSION\` installs only the attached executable. It fails on other targets or before this release is public. It checks no attestation, so verify the installed file as above.
+
+          ART officially supports Linux and Windows. On macOS, you can try building from source without official binaries, regular CI checks or a compatibility guarantee.
+
+          To build from source, run the following command.
 
           \`\`\`bash
           cargo install agent-run-tracker --version $VERSION --locked
