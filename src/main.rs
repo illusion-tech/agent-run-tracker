@@ -209,7 +209,7 @@ enum Commands {
     Init {
         #[arg(long)]
         data_repo: PathBuf,
-        #[arg(long, default_value = "laneflow")]
+        #[arg(long, global = true, default_value = "laneflow")]
         repo: String,
         #[arg(long)]
         db: Option<PathBuf>,
