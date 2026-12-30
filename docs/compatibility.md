@@ -6,6 +6,16 @@ and early T3 builds. ART 0.12.1 lets you select
 [later Codex turns after a T3 disconnect](sources/codex_desktop_jsonl.md#earlier-disconnects).
 It keeps the same record formats and cache layouts.
 
+The next release supports [private checkpoints](cli-design.md#resume-a-checkpointed-collection)
+for reviewed Codex Desktop and T3 timeline imports. Check
+`sources[].checkpoint.schema_version = 1` before opting in. Use a supporting
+CLI and the same local data repository for every subsequent batch and end.
+Older binaries and other clones cannot see this local guard. A checkpointed
+Run needs verified sources and readiness for a new complete end. The
+unavailable Desktop latency remains unknown, even when the collection
+itself is verified. Uncheckpointed Runs keep the existing end rules.
+The local journal needs no public schema change or cache rebuild.
+
 The next release supports [local drafts](cli-design.md#local-drafts)
 for existing open, unlinked CLI Runs and new ones. Drafts require no
 public record migration or additional change to layout 56. Upgrade **all** readers and

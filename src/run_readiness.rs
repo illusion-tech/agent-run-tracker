@@ -31,6 +31,7 @@ const INCOMPLETE_USAGE: &str = "incomplete_usage";
 
 /// What the Run file and the local records say about unfinished work.
 pub(super) struct Facts<'a> {
+    pub checkpoint: Option<&'a crate::checkpoint::Check>,
     pub tools: &'a [ToolGap],
     pub imports: &'a [ImportPending],
     /// Only `art run finalize` can end the Run as complete.
@@ -183,7 +184,11 @@ impl Readiness {
             .flat_map(|codes| codes.split(','))
             .map(str::trim)
             .filter(|code| {
-                !code.is_empty() && (facts.tools.is_empty() || !tool_codes.contains(code))
+                // Desktop never records latency. It remains unknown even
+                // when the verified interval covers every request.
+                !code.is_empty()
+                    && (facts.tools.is_empty() || !tool_codes.contains(code))
+                    && !(facts.checkpoint.is_some() && *code == "missing_request_latency")
             })
             .collect();
 
@@ -228,13 +233,24 @@ impl Readiness {
             Prevents::Complete,
             true,
         );
-        block(unmeasured, "unmeasured_run", Prevents::Complete, false);
-        block(inexact, INCOMPLETE_USAGE, Prevents::Complete, false);
+        let guarded = facts.checkpoint.is_some();
+        block(unmeasured, "unmeasured_run", Prevents::Complete, guarded);
+        let checkpoint_blocker = facts.checkpoint.and_then(|c| {
+            if c.tasks != run.task_ids.iter().cloned().collect() {
+                Some("checkpoint_scope_changed")
+            } else {
+                c.blocker
+            }
+        });
+        if let Some(code) = checkpoint_blocker {
+            block(true, code, Prevents::Complete, true);
+        }
+        block(inexact, INCOMPLETE_USAGE, Prevents::Complete, guarded);
         block(
             !derived.is_empty(),
             "coverage_gaps",
             Prevents::Complete,
-            false,
+            guarded,
         );
 
         let mut reasons: Vec<String> = Vec::new();
@@ -258,6 +274,9 @@ impl Readiness {
             !facts.tools.is_empty(),
             pending_state::UNRESOLVED_TOOL_RESULTS,
         );
+        if let Some(code) = checkpoint_blocker {
+            name(true, code);
+        }
         if unmeasured && !has_declared_usage_gap(Some(&reasons.join(","))) {
             reasons.push(MISSING_USAGE.to_owned());
         }
@@ -304,7 +323,10 @@ impl Readiness {
         let mut confirm = Vec::new();
         if !ended {
             confirm.extend(["outcome_status", "all_work_imported"]);
-            if state.measurement == Measurement::Measured && facts.imports.is_empty() {
+            if state.measurement == Measurement::Measured
+                && facts.imports.is_empty()
+                && facts.checkpoint.is_none()
+            {
                 confirm.push("pending_units_unrecorded");
             }
             if matches!(state.measurement, Measurement::CoveredByAncestor { .. }) {
@@ -318,7 +340,7 @@ impl Readiness {
                 json!({"completeness": Completeness::Partial, "gap_reason": reasons.join(",")})
             }
         });
-        let report = json!({
+        let mut report = json!({
             "ok": true,
             "run_id": id,
             "task_ids": run.task_ids,
@@ -348,6 +370,10 @@ impl Readiness {
             "coverage": coverage(state),
             "metric_coverage": state.metric_coverage,
         });
+        if let Some(check) = facts.checkpoint {
+            report["checkpoint"] = check.summary.clone();
+            report["checkpoint"]["verification"] = json!(checkpoint_blocker.unwrap_or("verified"));
+        }
         Self {
             blockers,
             reasons,
@@ -524,6 +550,7 @@ pub(super) fn show(
     cli: &GlobalOpts,
     run: Option<String>,
     month: Option<String>,
+    files: &[std::path::PathBuf],
 ) -> Result<(), CliError> {
     const ATTEMPTS: usize = 3;
     let target = RunSelection {
@@ -555,7 +582,8 @@ pub(super) fn show(
             Some(common) => deferred::exists(common, id)?,
             None => false,
         };
-        Ok((imports, deferred))
+        let checkpoint = crate::checkpoint::check(&target.root, &target.repo, id, files, cli)?;
+        Ok((imports, deferred, checkpoint))
     };
     // Without a lock, an answer counts only if nothing moved meanwhile.
     for _ in 0..ATTEMPTS {
@@ -567,6 +595,7 @@ pub(super) fn show(
         }
         let (started_at_ms, tools) = run_end::recorded_start(&path, &contents, id, active)?;
         let facts = Facts {
+            checkpoint: before.2.as_ref(),
             tools: &tools,
             imports: &before.0,
             deferred: before.1,

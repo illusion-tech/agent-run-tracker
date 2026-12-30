@@ -1333,6 +1333,13 @@ impl Batch {
 }
 
 impl Import {
+    pub(super) fn direct_confirmation(&self) -> bool {
+        self.runtime.is_none()
+            && self.agent_ref.is_none()
+            && self.evidence_file.is_none()
+            && self.expect_selection.is_some()
+    }
+
     pub(super) fn meter(
         &self,
         log: &SourceLog<'_>,
@@ -1416,6 +1423,7 @@ impl Import {
         let stats = target
             .append_with(
                 |txn| {
+                    crate::checkpoint::guard(&target, txn.contents(), cli)?;
                     if !crate::run_has_ended(txn.contents())
                         && let Some(dir) = &common
                         && crate::deferred::exists(dir, &target.id).map_err(CliError::Validation)?

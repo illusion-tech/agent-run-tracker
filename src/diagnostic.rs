@@ -24,6 +24,8 @@ fn retry(code: &str) -> &'static str {
         | "copilot_hook_no_calls"
         | "run_changed_during_check" => "wait",
         "stale_selection"
+        | "checkpoint_replay_required"
+        | "checkpoint_source_grew"
         | "preview_changed"
         | "registration_selection_changed"
         | "draft_selection_changed"
@@ -32,6 +34,13 @@ fn retry(code: &str) -> &'static str {
         | "write_conflict" => "preview",
         "merge_authorization_required" | "overwrite_authorization_required" => "authorize",
         "no_active_run"
+        | "checkpoint_scope_changed"
+        | "checkpoint_run_changed"
+        | "checkpoint_source_changed"
+        | "checkpoint_source_unreadable"
+        | "checkpoint_sources_required"
+        | "checkpoint_missing"
+        | "checkpoint_unavailable"
         | "active_run_exists"
         | "active_run_mismatch"
         | "active_run_ended"

@@ -111,7 +111,7 @@ first has the highest priority.
 | Command | Destination |
 | --- | --- |
 | [`preflight`](#workflow-preflight) | Both global flags are required. A conflicting worktree pointer stops the check. Neither the environment nor the config supplies a destination. |
-| `run start`, `run restore`, `run list`, `sync`, `report`, `publish`; `run end`, `run readiness`, `run link-task`, `run link-commit` and `ingest` imports with an explicit `--run`; `copilot watch` | Global flags → nonempty `ART_DATA_REPO` / `ART_REPO` → user defaults. An unset repository key falls back to `laneflow`. An unset data repository is an error. |
+| `run start`, `run restore`, `run list`, `run checkpoints`, `sync`, `report`, `publish`, explicit `--run` for `run end`, `run readiness`, `run link-task`, `run link-commit` and `ingest` imports, and `copilot watch` | Global flags → nonempty `ART_DATA_REPO` / `ART_REPO` → user defaults. An unset repository key falls back to `laneflow`. An unset data repository is an error. |
 | `run end`, `run readiness`, `run link-task`, `run link-commit` and imports without `--run`; `run defer`; `run clear-ended` | The active pointer of the worktree. The environment and user defaults do not override it, and conflicting destination or month flags are rejected. |
 | `run finalize` | The deferred record. `--data-repo` and `--repo` may only repeat what it holds. |
 | `validate` | Positional `DATA_REPO` → global `--data-repo` → nonempty `ART_DATA_REPO` → `default_data_repo` → current directory. |
@@ -1340,7 +1340,7 @@ A refused `--oid` writes nothing:
 
 #### Check before the end
 
-`art run readiness [--run <RUN_ID>] [--year-month <YYYY-MM>]` answers, without
+`art run readiness [--run <RUN_ID>] [--year-month <YYYY-MM>] [--checkpoint-source <FILE>]...` answers, without
 taking a lock or writing anything, what an end of the Run may declare. It
 projects the dataset in memory and leaves the configured cache alone. The exit
 code is `0` whatever the answer is, so read the fields of `--json`:
@@ -1407,6 +1407,7 @@ the selected dataset or month holds no such Run.
 art run end --status <STATUS> [--completeness <LEVEL>] [--gap-reason <TEXT>]
             [--known-wait-ms <MS>] [--expect-run <RUN_ID> | --run <RUN_ID>]
             [--year-month <YYYY-MM>] [--require-ready]
+            [--checkpoint-source <FILE>]...
 ```
 
 - The status is `succeeded`, `failed`, `cancelled`, `aborted` or `incomplete`.
@@ -1689,6 +1690,118 @@ carries the `task_ids` of the Run and `shared`, which is true when the Run
 links more than one work item. `--task` selects the Runs that link that work
 item.
 
+### Resume a checkpointed collection
+
+Use `--checkpoint FIRST LAST` on **both** the preview and confirmation
+of a direct Codex Desktop import or a T3 timeline (pages v1 or timeline
+v5). These are the original, authorized, inclusive boundaries. Each
+batch selects a subset. Direct imports count record ordinals from zero
+unless the log provides its own ordinal. T3 counts launches from one.
+Choose this mode when the boundaries are known. An open-ended log alone
+cannot prove the end of a task.
+
+For example, the owner has verified records 20 through 120 on one
+Desktop Run. After importing 20–80 the collector can exit. From a new
+process, supply the same dataset and read the local progress before
+opening any log.
+
+```sh
+art --json --repo demo --data-repo "$data" run checkpoints
+art --json --repo demo --data-repo "$data" run checkpoints --run "$id"
+```
+
+The filter includes the other Runs in the same collection. Querying
+takes no lock, reads no upstream log and requires no active pointer.
+The result describes progress at the time of the read. Each entry
+in `checkpoints` has these fields.
+
+| Field | Meaning |
+| --- | --- |
+| `scope` | Adapter, opaque source identity, work items and fixed bounds |
+| `confirmed` | Committed intervals with Run ID, storage month, source keys and outstanding gaps. `reassigned` lists former placeholders resolved by another Run |
+| `unconfirmed` | Holes and tail of the authorized interval, excluding committed ranges even when they still have gaps |
+| `in_flight` | Interrupted or ongoing batch. The first `committed` segments committed. The next may also have committed. Re-preview the whole batch |
+| `sources` | Local file identities and verified byte lengths and digests |
+| `next` | Replay a batch, collect a missing range, resolve pending evidence or verify the sources |
+
+After checking the original authorization, the next operator can select
+76–120, overlapping the previous range. If the first batch still has a
+pending tool, replay the entire affected selection to collect its late
+result. Check the preview before supplying its new selection. An
+unrelated append can leave the selection valid. A changed selected
+prefix or a newly matched tool result needs another preview. Each
+confirmation retains a fingerprint of the entire file it read for
+the next continuity check. For a checkpointed Desktop import, only the
+selection digest caps the log's last observed ordinal at the selected
+end. The saved revision keeps the actual file position. The digest
+still binds every admission, credit, pending outcome and usage revision.
+
+```sh
+art --json --repo demo --data-repo "$data" ingest inspect codex \
+  --file "$log" --run "$id" --year-month "$month" \
+  --from-ordinal 76 --to-ordinal 120 --checkpoint 20 120
+art --json --repo demo --data-repo "$data" ingest codex \
+  --file "$log" --run "$id" --year-month "$month" \
+  --from-ordinal 76 --to-ordinal 120 --checkpoint 20 120 \
+  --expect-selection "$selection"
+```
+
+For T3, keep the same `--checkpoint 1 60` on the previews and writes
+of launches 1–35 and 31–60. Supply the fresh, bounded projection and
+each segment's original Run and month. Keep separate Runs across
+executor changes. The task IDs, thread and original bounds identify
+the collection. Each measured launch keeps its owner. A missing header
+leaves a gap, even if another task measured that ordinal. An active
+Codex prefix requires a new preview once its own turn closes. A
+timeline with other engines can record progress, but matched messages
+alone cannot prove complete turn coverage. Other direct readers have
+no checkpoint mode. Use the existing Claude transcript
+[deferral](#defer-the-end) when applicable. Detect support via
+`sources[].checkpoint.schema_version` in `ingest capabilities`.
+
+A checkpoint only covers the named local data repository and dataset.
+Preserve its private `.art/` directory. An empty list in another copy
+gives no evidence of completion. Confirm the identity, access and task
+boundary independently. A lost checkpoint cannot be recovered from
+the shared records alone. Do not broaden the range to compensate.
+
+#### Verify sources and finish
+
+```sh
+art --json --repo demo --data-repo "$data" run readiness \
+  --run "$id" --year-month "$month" --checkpoint-source "$log"
+art --json --repo demo --data-repo "$data" run end \
+  --run "$id" --year-month "$month" --checkpoint-source "$log" \
+  --require-ready --status succeeded
+```
+
+Repeat `--checkpoint-source` once for each authorized native file in
+the collection. ART checks each Run's committed prefix in the dataset.
+It reads only the explicitly named native files and checks them again
+after computing coverage for a complete end.
+It rejects a missing checkpoint when files are supplied. Without
+the files, readiness still reports the progress but cannot confirm
+complete coverage. The active-pointer form accepts the same options.
+Explicit `--run` preserves the pointer.
+
+| Blocker | Recovery |
+| --- | --- |
+| `checkpoint_replay_required` | Check for a live writer. Re-preview the interrupted batch with every original Run and interval |
+| `checkpoint_range_missing`, `checkpoint_pending` | Inspect missing intervals and per-segment gaps. Re-import the affected positions with adequate evidence |
+| `checkpoint_sources_required`, `checkpoint_source_unreadable` | Check access and re-supply the original authorized files |
+| `checkpoint_source_grew` | Re-preview the affected range. Only append-only growth may advance a prior snapshot |
+| `checkpoint_source_changed`, `checkpoint_scope_changed` | Recover the verified source, owners and bounds. A replacement file or changed permission needs separate review |
+| `checkpoint_run_changed` | Check every owner's Run file for lost or replaced records. Restore the original committed data before retrying |
+| `checkpoint_unsupported`, `checkpoint_unavailable`, `checkpoint_missing` | Verify the adapter and private data root. Preserve committed evidence and report any unresolved gap |
+
+A new complete end on a checkpointed Run enforces readiness even
+without `--require-ready`. The Desktop reader always lacks request
+latency. This metric stays unknown and visible in coverage, while
+verified request and tool collection can finish. Other unresolved
+coverage gaps still block a complete end. Use a truthful partial
+declaration when evidence cannot be recovered. Neither the query nor
+replay ends a Run or publishes anything.
+
 ### Log ingestion (`art ingest`)
 
 ```sh
@@ -1794,6 +1907,7 @@ measurement and imposes no minimum.
 | `engine-switch` | Check [timeline v5](#collect-a-t3-task-across-engines) for every measured segment. Start another Run on an engine, instance or native session change, including a return. |
 | `compaction` | Inspect a [direct Claude compaction file](sources/claude_code_transcript.md#compaction-calls) separately. In T3, supply the authorized file with `compactionFileIndex` on timeline v5. A Codex marker alone supplies no usage. For [CLI metering](#verified-codex-process-metering) verify a matching rollout. |
 | `incremental-replay` | Reuse the original targets and verify overlapping records. Re-preview after changes. Revisit an active prefix after the turn ends. Manual replay provides no automatic checkpoint. |
+| `checkpoint` | Check [local progress](#resume-a-checkpointed-collection) support independently. Use explicit bounds on both commands. A `progress_only` route cannot verify a complete end. The timeline evidence version and `sources[].checkpoint.schema_version` describe different records. |
 | `defer` | The active Run must link at least one work item (`linked_work_item`) and contain only [bound direct Claude transcript imports](#defer-the-end). Another executor can finalize after the files stop growing. |
 
 For a [direct Claude fork or continuation](sources/claude_code_transcript.md#session-and-anchor),
@@ -3374,7 +3488,10 @@ Growth outside a range is harmless when the selection and its evidence
 stay the same. A new in-range request, a result for a selected tool even
 after the upper bound, a changed cumulative baseline, or a new usage
 revision requires review. A Desktop revision includes its source end
-ordinal. A different producer alone does not change the selection.
+ordinal. [Checkpointed imports](#resume-a-checkpointed-collection)
+bind that ordinal up to the requested end and separately verify the
+previously recorded prefix. A different producer alone does not change
+the selection.
 The JSON receipt echoes the confirmed `selection`. Exact replays write
 zero events.
 

@@ -417,6 +417,16 @@ pub(super) fn execute(
             value["version_target"] = json!(s.version_source.map(|_| {
                 if harness == T3 { "runtime_version" } else { "harness_version" }
             }));
+            if harness == T3 || s.source == CODEX_DESKTOP {
+                value["checkpoint"]=json!({
+                    "schema_version":crate::checkpoint::SCHEMA_VERSION,
+                    "command":if harness==T3 {"ingest t3"}else{"ingest codex"},
+                    "unit":if harness==T3 {"launch"}else{"record"},
+                    "requires":["--repo","--data-repo","--run","--checkpoint","--expect-selection"],
+                    "complete_with_verified_sources":s.source==CODEX_DESKTOP,
+                    "recovery":"run checkpoints"
+                });
+            }
             if harness != T3 && s.source == CODEX_DESKTOP {
                 value["direct_tools"] = json!(agent_run_tracker::adapters::codex::DESKTOP_TOOLS_VERSION);
             }

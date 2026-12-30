@@ -2,6 +2,9 @@
 //! Codex session. Both Codex files deliberately use the same ordinal window.
 use super::*;
 
+#[path = "checkpoint.rs"]
+mod checkpoint;
+
 #[path = "hosted_delegates.rs"]
 mod delegates;
 #[path = "hosted_pages.rs"]

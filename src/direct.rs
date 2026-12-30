@@ -19,7 +19,8 @@ pub(super) enum Input<'a> {
     Unbound(Option<&'a str>),
 }
 
-pub(super) struct Batch {
+pub(super) struct Batch<'a> {
+    pub checkpoint: Option<crate::checkpoint::Batch<'a>>,
     pub source: SourceOutput,
     pub bound: Option<backfill::Input>,
     pub selection: Option<String>,
@@ -32,19 +33,34 @@ pub(super) fn stale(cli: &GlobalOpts) -> CliError {
     )
 }
 
-pub(super) fn read(
+pub(super) fn read<'a>(
     target: &RunTarget,
     log: &SourceLog<'_>,
     producer: &str,
     copilot: CopilotScope<'_>,
     input: Input<'_>,
-    cli: &GlobalOpts,
-) -> Result<Batch, CliError> {
+    cli: &'a GlobalOpts,
+) -> Result<Batch<'a>, CliError> {
     let (review, snapshot) = match input {
         Input::Review(held) => (Some(held), None),
         Input::Unbound(snapshot) => (None, snapshot),
     };
     let bound = backfill::Input::read(target, log, copilot.session, snapshot, cli)?;
+    let checkpoint_input = if let Some(bounds) = log.selection.checkpoint {
+        let (Some(first), Some(last)) = (log.selection.from_ordinal, log.selection.to_ordinal)
+        else {
+            return Err(crate::checkpoint::unsupported(cli));
+        };
+        if bound.is_some() || review.is_none() {
+            return Err(crate::checkpoint::unsupported(cli));
+        }
+        if !bounds.contains(crate::checkpoint::Bounds { first, last }) {
+            return Err(crate::checkpoint::error(cli, "checkpoint_scope_changed"));
+        }
+        Some(crate::checkpoint::read(log.file, cli)?)
+    } else {
+        None
+    };
     // Read before the file. A closed Claude range must reflect the state
     // that run finalize held when it fixed the cutoff.
     let known = match log.adapter {
@@ -75,24 +91,42 @@ pub(super) fn read(
         &target.id,
         producer,
         CodexUsage::Defer,
-        bound.as_ref().map(|b| b.text.as_str()).or(snapshot),
+        bound
+            .as_ref()
+            .map(|b| b.text.as_str())
+            .or(checkpoint_input.as_deref())
+            .or(snapshot),
         Some(&known),
         copilot,
     )?;
     if let Some(input) = &bound {
         input.check_selection(&log.selection, &source, cli)?;
     }
+    let mut checkpoint = None;
     let selection = if let Some(held) = review {
         if let Some(diag) = &mut source.codex
             && diag.source == Some(codex::DESKTOP_SOURCE)
         {
             project_desktop(diag, log, &target.id, held, &mut source.events)?;
         }
-        Some(selection(target, held, log, copilot.session, &source)?)
+        let mut selected = selection(target, held, log, copilot.session, &source)?;
+        if let Some(raw) = checkpoint_input {
+            checkpoint = Some(crate::checkpoint::direct(
+                cli,
+                target,
+                held,
+                log,
+                &source,
+                &raw,
+                &mut selected,
+            )?);
+        }
+        Some(selected)
     } else {
         None
     };
     Ok(Batch {
+        checkpoint,
         source,
         bound,
         selection,
@@ -152,7 +186,24 @@ fn selection(
     // Stable under duplicate filtering, producer changes and reader ordering.
     // Include coverage proofs, tool outcomes and usage revisions, even those
     // inferred from records outside the requested bounds.
-    let mut records: Vec<_> = source.events.iter().map(record_digest).collect();
+    let mut records: Vec<_> = source.events.iter().map(|event| {
+        // Desktop records the end of the *whole* log as an anti-truncation
+        // watermark. In checkpoint mode the journal also verifies the entire
+        // previous prefix. Bind the watermark up to the reviewed range only,
+        // retaining all actual ranges, credits, gaps and revisions (including
+        // cross-boundary evidence). Never modify the record being written.
+        if log.selection.checkpoint.is_some()
+            && let Some(to) = log.selection.to_ordinal
+            && matches!(event.payload, EventPayload::DesktopUsage {source_last_ordinal, ..} if source_last_ordinal > to)
+        {
+            let mut selected = event.clone();
+            if let EventPayload::DesktopUsage { source_last_ordinal, .. } = &mut selected.payload {
+                *source_last_ordinal = to;
+            }
+            return record_digest(&selected);
+        }
+        record_digest(event)
+    }).collect();
     records.sort_unstable();
     let pending = source.pending.map(|p| (p, p.forced, p.forced_tools));
     let copilot_pending = source

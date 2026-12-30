@@ -10,6 +10,7 @@ mod i18n;
 mod help;
 use i18n::Lang;
 mod capabilities;
+mod checkpoint;
 #[macro_use]
 mod describe;
 use describe::Relations;
@@ -536,10 +537,12 @@ enum RunCommand {
         target: RunSelection,
         #[arg(long)]
         require_ready: bool,
+        #[arg(long, value_name = "FILE")]
+        checkpoint_source: Vec<PathBuf>,
     },
 
     /// 只读预检当前（或指定）Run 的收尾条件、可声明的完整度和实际测量覆盖。
-    #[command(add = receipt!(ReadRun; ok: boolean, run_id: string, task_ids: array, state: string,
+    #[command(add = receipt!(Readiness; ok: boolean, run_id: string, task_ids: array, state: string,
         can_end: boolean, can_declare_complete: boolean, blockers: array, suggested_declaration: nullable_object,
         needs_confirmation: array, pending: object, tool_gaps: object, end_declaration: nullable_object,
         coverage: object, metric_coverage: object))]
@@ -548,6 +551,15 @@ enum RunCommand {
         run: Option<String>,
         #[arg(long)]
         year_month: Option<String>,
+        #[arg(long, value_name = "FILE")]
+        checkpoint_source: Vec<PathBuf>,
+    },
+
+    /// 只读列出本地采集检查点，不打开来源文件。
+    #[command(add = receipt!(Checkpoints; ok: boolean, schema_version: integer, repo: string, checkpoints: array))]
+    Checkpoints {
+        #[arg(long)]
+        run: Option<String>,
     },
 
     /// 推迟结束当前工作树的活动 Run：写下待收尾记录并释放指针，待会话停止写入后用 run finalize 收尾。
@@ -662,6 +674,8 @@ enum IngestCommand {
         primary_source: Option<String>,
         #[command(flatten)]
         host: hosted::Import,
+        #[command(flatten)]
+        progress: checkpoint::Options,
         #[arg(long)]
         file: PathBuf,
         #[command(flatten)]
@@ -870,6 +884,8 @@ enum IngestCommand {
     Inspect {
         #[arg(value_enum)]
         adapter: CliAdapterKind,
+        #[command(flatten)]
+        progress: checkpoint::Options,
         #[arg(long, unless = "located_stdin", conflicts_with = "located_stdin")]
         file: Option<PathBuf>,
         #[command(flatten)]
@@ -2471,12 +2487,14 @@ fn handle_run(
             known_wait_ms,
             target,
             require_ready,
+            checkpoint_source,
         } => {
             let outcome = run_end::Outcome {
                 status: status.into(),
                 completeness: completeness.into(),
                 gap_reason,
                 known_wait_ms,
+                checkpoint_source,
             };
             // The arguments alone decide this, before any Run is resolved.
             if pending_state::names_uncollected_tail(outcome.gap_reason.as_deref())
@@ -2499,9 +2517,12 @@ fn handle_run(
             }
         }
 
-        RunCommand::Readiness { run, year_month } => {
-            run_readiness::show(cwd, cfg, cli, run, year_month)
-        }
+        RunCommand::Readiness {
+            run,
+            year_month,
+            checkpoint_source,
+        } => run_readiness::show(cwd, cfg, cli, run, year_month, &checkpoint_source),
+        RunCommand::Checkpoints { run } => checkpoint::list(cfg, cli, run.as_deref()),
 
         RunCommand::Restore {
             run,
@@ -2538,6 +2559,7 @@ fn handle_run(
                 completeness: completeness.into(),
                 gap_reason,
                 known_wait_ms,
+                checkpoint_source: Vec::new(),
             },
             ended_at_ms,
         ),
@@ -2716,7 +2738,13 @@ impl RunTarget {
         after_commit: impl FnOnce(),
     ) -> Result<CommitReport, CliError> {
         let repo = DataRepo::new(&self.root);
-        Self::commit_with(self.begin(&repo)?, prepare, before_commit, after_commit)
+        Self::commit_with(
+            self.begin(&repo)?,
+            None,
+            prepare,
+            before_commit,
+            after_commit,
+        )
     }
 
     fn begin<'r>(&self, repo: &'r DataRepo) -> Result<RunTxn<'r>, CliError> {
@@ -2743,6 +2771,7 @@ impl RunTarget {
 
     fn commit_with<'a>(
         mut txn: RunTxn<'_>,
+        checkpoint: Option<(&checkpoint::Batch, usize)>,
         prepare: impl FnOnce(&RunTxn<'_>) -> Result<Cow<'a, [EventEnvelope]>, CliError>,
         before_commit: impl FnOnce() -> Result<(), String>,
         after_commit: impl FnOnce(),
@@ -2750,7 +2779,13 @@ impl RunTarget {
         let events = prepare(&txn)?;
         txn.stage(&events)?;
         before_commit()?;
+        let pending = checkpoint
+            .map(|(batch, index)| batch.begin(index, txn.contents()))
+            .transpose()?;
         let committed = txn.commit()?;
+        if let Some(pending) = pending {
+            pending.confirm(&committed.report().path)?;
+        }
         after_commit();
         Ok(committed.into_report())
     }
@@ -3217,6 +3252,8 @@ fn print_codex_diagnostics(lang: Lang, diag: &codex::Diagnostics) {
 /// The range options of one log; each source reads the ones it supports.
 #[derive(Clone, Copy, Default, Serialize)]
 struct Selection {
+    #[serde(skip)]
+    checkpoint: Option<checkpoint::Bounds>,
     from_ordinal: Option<u64>,
     to_ordinal: Option<u64>,
     from_step: Option<u64>,
@@ -3692,6 +3729,7 @@ fn ingest_log_inner(
         source,
         bound,
         selection,
+        checkpoint,
     } = direct::read(
         &target,
         &log,
@@ -3749,8 +3787,12 @@ fn ingest_log_inner(
     };
     let stats = RunTarget::commit_with(
         txn,
+        checkpoint.as_ref().map(|batch| (batch, 0)),
         |txn| {
             ended.set(run_has_ended(txn.contents()));
+            if checkpoint.is_none() {
+                checkpoint::guard(&target, txn.contents(), cli)?;
+            }
             // An ended Run waits for no `finalize`, even if its record is
             // still here: it was ended elsewhere, or its record could not be
             // removed.
@@ -5027,6 +5069,7 @@ fn handle_ingest(
             workflows,
         } => capabilities::execute(&harness, runtime.as_deref(), &workflows, cli),
         IngestCommand::Codex {
+            progress,
             primary_source,
             host,
             file,
@@ -5039,6 +5082,16 @@ fn handle_ingest(
             to_ordinal,
             finalize,
         } => {
+            let checkpoint = progress.bounds(cli)?;
+            if checkpoint.is_some()
+                && (!host.direct_confirmation()
+                    || primary_source.is_some()
+                    || (target.run.is_none() && target.expect_run.is_none())
+                    || cli.repo.is_none()
+                    || cli.data_repo.is_none())
+            {
+                return Err(checkpoint::unsupported(cli));
+            }
             let log = SourceLog {
                 adapter: CliAdapterKind::Codex,
                 file: &file,
@@ -5046,6 +5099,7 @@ fn handle_ingest(
                 counter_start: &counter_start,
                 source_anchor: source_anchor.as_deref(),
                 selection: Selection {
+                    checkpoint,
                     from_ordinal,
                     to_ordinal,
                     finalize,
@@ -5335,6 +5389,7 @@ fn handle_ingest(
 
         IngestCommand::Inspect {
             adapter,
+            progress,
             session,
             file,
             located,
@@ -5361,6 +5416,19 @@ fn handle_ingest(
             previous_ended_ms,
         } => {
             let explicit_run = run.is_some();
+            let checkpoint = progress.bounds(cli)?;
+            if checkpoint.is_some()
+                && (!matches!(adapter, CliAdapterKind::Codex)
+                    || !explicit_run
+                    || cli.repo.is_none()
+                    || cli.data_repo.is_none()
+                    || located.located_stdin
+                    || evidence_file.is_some()
+                    || turns
+                    || located.harness.as_deref() == Some(capabilities::T3))
+            {
+                return Err(checkpoint::unsupported(cli));
+            }
             let run = run.unwrap_or_else(|| INSPECT_RUN.to_owned());
             if session.is_some() && !matches!(adapter, CliAdapterKind::CopilotOtel) {
                 return Err(CliError::Validation(
@@ -5493,6 +5561,7 @@ fn handle_ingest(
                 counter_start: &counter_start,
                 source_anchor: source_anchor.as_deref(),
                 selection: Selection {
+                    checkpoint,
                     from_ordinal,
                     to_ordinal,
                     from_step,
