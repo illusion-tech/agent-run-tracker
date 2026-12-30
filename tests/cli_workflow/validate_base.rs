@@ -257,6 +257,41 @@ fn root_declarations_are_atomic_and_immutable_across_a_git_baseline() {
 }
 
 #[test]
+fn only_validation_with_a_base_fetches_in_a_partial_clone() {
+    let source = repo("partial", "sha1");
+    let run = write_run(&source, "2026-11", RUN, "a");
+    let base = commit(&source, "seed");
+    let blob = run_git(&source, &["hash-object", run.to_str().unwrap()]);
+    write_run(&source, "2026-11", RUN, "ab");
+    commit(&source, "append");
+    let data = temp_dir("validate-base-partial-copy");
+    super::partial_clone(&source, &data);
+    // Populate the index and working files without fetching either version.
+    run_git(&data, &["read-tree", "HEAD"]);
+    write_run(&data, "2026-11", RUN, "ab");
+    let missing = super::missing_objects(&data);
+    assert!(missing.contains(&blob));
+
+    let out = super::run_art(
+        &data,
+        &data.join("config"),
+        &["--json", "describe", "validate"],
+    );
+    let desc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    super::diagnostics::assert_git_fetch(&desc);
+    assert_eq!(
+        desc["effects"]["without_base"],
+        json!({"reads":["config","records"], "writes":[], "network":"none"})
+    );
+    assert!(validate(&data, &[]).status.success());
+    assert_eq!(super::missing_objects(&data), missing);
+    passes(validate(&data, &["--base", &base]), &base);
+    assert!(!super::missing_objects(&data).contains(&blob));
+    fs::remove_dir_all(data).unwrap();
+    fs::remove_dir_all(source).unwrap();
+}
+
+#[test]
 fn appends_new_files_and_record_updates_pass() {
     for format in FORMATS {
         let root = repo("pass", format);

@@ -292,5 +292,6 @@ pin-absent-file = No pinned release: { $revision } of the data repository has no
 pin-absent-remote = No pinned release: the data repository has no origin.
 pin-no-remote-head = Cannot check the pinned release: the data repository has no { $remote }/HEAD. Set it with git remote set-head { $remote } --auto, then run the command again.
 pin-ambiguous-remote = Cannot check the pinned release: the data repository has several remotes and none is named origin.
+pin-unavailable = Cannot read art-version.json at { $revision }. Check that the required Git objects are available locally.
 member-tasks = Affected items
 member-dependencies = Required Runs

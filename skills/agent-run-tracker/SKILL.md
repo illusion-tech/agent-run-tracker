@@ -42,6 +42,14 @@ Read both streams and the exit status. On failure, use the final stderr
 diagnostic and [check the retry guidance](references/reconciliation.md#handle-errors-locally)
 before doing more work. A description never authorizes a write.
 
+Check `effects.network` and `effects.writes` before executing a command.
+In partial clones, `sync pr`, `validate --base`, `run start`,
+`run link-commit --oid` and `report doctor` may fetch and store missing Git
+objects. Plain `validate` (`without_base`) and the default HEAD lookup in
+`run link-commit` (`without_oid`) stay offline. Without a configured cache
+(`without_db`), `report doctor` can still fetch the release pin. If remote
+access is prohibited, do not assume a local ref guarantees an offline read.
+
 ## Read a report
 
 First [check the destination and the cache path](references/reconciliation.md#check-the-data-and-reports).

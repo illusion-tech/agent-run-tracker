@@ -348,6 +348,19 @@ fn minify_is_one_option_across_all_report_levels() {
     fs::remove_dir_all(root).unwrap();
 }
 
+#[track_caller]
+pub(crate) fn assert_git_fetch(desc: &Value) {
+    let effects = &desc["effects"];
+    assert_eq!(effects["network"], "read", "{}", desc["path"]);
+    assert!(effects["reads"].as_array().unwrap().contains(&json!("git")));
+    assert!(
+        effects["writes"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("git_objects"))
+    );
+}
+
 fn option<'a>(desc: &'a Value, id: &str) -> &'a Value {
     desc["arguments"]
         .as_array()
@@ -515,6 +528,7 @@ fn describe_ignores_broken_config_git_and_log_paths_and_keeps_private_errors_pri
         (["ingest", "t3"], "worktree"),
         (["run", "start"], "git"),
         (["run", "link-commit"], "git"),
+        (["run", "backfill"], "git"),
         (["run", "handoff"], "git"),
         (["run", "end"], "local_state"),
         (["run", "defer"], "local_state"),
@@ -532,6 +546,15 @@ fn describe_ignores_broken_config_git_and_log_paths_and_keeps_private_errors_pri
         describe(&["run", "restore"])["effects"]["reads"],
         json!(["config", "records"])
     );
+    for path in [
+        ["sync", "task"],
+        ["sync", "links"],
+        ["run", "handoff"],
+        ["run", "backfill"],
+        ["report", "summary"],
+    ] {
+        assert_eq!(describe(&path)["effects"]["network"], "none", "{path:?}");
+    }
     for action in ["pr", "links"] {
         let sync = describe(&["sync", action]);
         assert!(

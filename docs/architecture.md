@@ -1021,8 +1021,13 @@ By default a conflict fails. With an explicit keep-base decision, Git must
 identify the conflicted paths. None may differ from the later parent, no
 other path may differ from the replay tree, and a nonempty change must
 remain. Only the OID of that step enters `kept_base`. Paths and Git stderr
-stay local. Rewrite verification uses local objects only. Ordinary landing
-replay still follows Git's lazy-fetch policy for partial clones.
+stay local. Rewrite verification uses local objects only. Reading commit
+ranges, computing patch IDs and replaying an ordinary landing follow Git's
+lazy-fetch policy for partial clones. The same policy applies to baseline
+validation, explicit OID resolution by `run link-commit` and the release
+pin checks in `run start` and `report doctor`.
+The [command description](cli-design.md#offline-command-description)
+accounts for both remote reads and writes to the local object store.
 
 At a shallow boundary, Git can hide a commit's parents from history
 queries. When Git reports no parents, ART reads the raw commit headers.
@@ -2647,4 +2652,7 @@ branch, and the open pull request of that branch is reused.
   REST alone can publish through a pull request.
 - **A dry run** fetches nothing and writes nothing, locally or remotely. It
   compares with the remote-tracking branch and says whether the remote has
-  moved since.
+  moved since. Remote ref queries remain enabled. The Git subprocesses
+  that read the baseline commit, pin and file contents disable lazy fetch.
+  A missing pin object leaves the version unconfirmed. A missing object
+  needed for the file comparison stops the preview.

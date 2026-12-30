@@ -295,7 +295,40 @@ pub(crate) fn records(bytes: &[u8]) -> Vec<u8> {
 }
 
 pub(crate) fn git(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    let output = Command::new("git")
+    run_git(Command::new("git"), dir, args)
+}
+
+/// Object reads during a publication preview must not populate a partial
+/// clone. Keep this policy off commands that intentionally query remote refs.
+#[derive(Clone, Copy)]
+pub(crate) enum GitObjects {
+    Default,
+    LocalOnly,
+}
+
+impl GitObjects {
+    pub(crate) fn read(self, dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+        let mut cmd = Command::new("git");
+        if matches!(self, Self::LocalOnly) {
+            // Also deny transports on Git versions that ignore NO_LAZY_FETCH.
+            cmd.env("GIT_NO_LAZY_FETCH", "1")
+                .env("GIT_ALLOW_PROTOCOL", "");
+        }
+        run_git(cmd, dir, args)
+    }
+
+    pub(crate) fn commit(self, dir: &Path, rev: &str) -> Option<String> {
+        let rev = format!("{rev}^{{commit}}");
+        let bytes = self
+            .read(dir, &["rev-parse", "--verify", "--quiet", &rev])
+            .ok()?;
+        let oid = std::str::from_utf8(&bytes).ok()?.trim();
+        (!oid.is_empty()).then(|| oid.to_owned())
+    }
+}
+
+fn run_git(mut cmd: Command, dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    let output = cmd
         .current_dir(dir)
         .args(args)
         .output()

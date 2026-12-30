@@ -306,6 +306,16 @@ before assembling a command. For instance, the event names accepted by
 `copilot install-hooks` are now listed by the parser. An unknown event still
 exits with code 2 and is classified as `invalid_value` at parse time.
 
+Treat [command effects](cli-design.md#offline-command-description) as
+possible even when a previous run was offline. A partial clone can populate
+its Git object store during `sync pr`, `validate --base`, `run start`,
+`run link-commit --oid` or `report doctor`. Apply the `without_base`,
+`without_oid` and `without_db` overrides when appropriate. Publication
+previews now enforce local-only object reads.
+An unreadable pin can report `unconfirmed` with reason `pin_unavailable`.
+If the baseline comparison needs missing objects, obtain them before
+retrying the preview. No historical records need migration.
+
 Use `scope` to place inherited options. A script that supplies `--minify`
 before `report` must omit it from the report arguments. Older builds could
 accept both copies for some reports. Repeated copies now consistently fail

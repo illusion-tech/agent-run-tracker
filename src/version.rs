@@ -132,6 +132,7 @@ pub(super) fn pin_message(check: &PinCheck, lang: Lang) -> String {
                 remote = check.remote.as_deref().unwrap_or("origin")
             ),
             (_, "ambiguous_remote") => lang.text("pin-ambiguous-remote"),
+            (_, "pin_unavailable") => msg!(lang, "pin-unavailable", revision = revision),
             (_, "no_file") => msg!(lang, "pin-absent-file", revision = revision),
             _ => lang.text("pin-absent-remote"),
         };
@@ -300,12 +301,15 @@ mod tests {
         no_head.remote = Some("upstream".to_owned());
         let mut ambiguous = absent("ambiguous_remote");
         ambiguous.status = PinStatus::Unconfirmed;
+        let mut unavailable = absent("pin_unavailable");
+        unavailable.status = PinStatus::Unconfirmed;
         let others = [
             absent("no_file"),
             absent("no_remote"),
             no_head,
             invalid,
             ambiguous,
+            unavailable,
         ];
         for lang in [Lang::En, Lang::Zh] {
             let texts: Vec<String> = checks

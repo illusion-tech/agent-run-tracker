@@ -15,6 +15,11 @@ are described on their GitHub Release pages.
   stable code, retry guidance and known steps, including a push whose
   remote outcome still needs verification. A repeated `run finalize` cleanup
   failure identifies the existing end so callers can avoid a second write.
+  Descriptions flag possible Git object downloads by `sync pr`,
+  `validate --base`, `run start`, `run link-commit --oid` and `report doctor`.
+  In partial clones, `publish --dry-run` now leaves missing objects untouched.
+  It reports an unreadable pin as `pin_unavailable` and stops if it cannot
+  compare baseline records.
 - **Confirm what you reviewed** (#202). Preview an ordinary import with its
   destination and pass `--expect-selection` to reject changed evidence before
   appending. Every changed publication now checks its reviewed files,

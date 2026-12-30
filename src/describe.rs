@@ -43,7 +43,7 @@ pub(super) enum Access {
     Run,
     LinkCommit,
     Restore,
-    Pointer,
+    Start,
     End,
     Clear,
     List,
@@ -85,12 +85,12 @@ impl Access {
             ),
             LinkCommit => (
                 &["config", "worktree", "records", "git"],
-                &["records", "local_state"],
+                &["records", "local_state", "git_objects"],
             ),
             Restore => (&["config", "records"], &["records", "local_state"]),
-            Pointer => (
+            Start => (
                 &["config", "worktree", "records", "git"],
-                &["records", "pointer", "local_state"],
+                &["records", "pointer", "local_state", "git_objects"],
             ),
             End => (
                 &["config", "worktree", "records", "local_state"],
@@ -109,7 +109,7 @@ impl Access {
                 &["records", "local_state"],
             ),
             Register => (
-                &["config", "worktree", "records", "sources"],
+                &["config", "worktree", "records", "sources", "git"],
                 &["records", "local_state"],
             ),
             Handoff => (
@@ -144,28 +144,48 @@ impl Access {
             ),
             Cache | Report | TaskReport | List => (&["config", "records"], &["cache"]),
             Compare => (&["config", "records", "sources"], &["cache"]),
-            Doctor => (&["config", "records", "git"], &["cache"]),
-            Validate => (&["config", "records", "git"], &[]),
+            Doctor => (&["config", "records", "git"], &["cache", "git_objects"]),
+            Validate => (&["config", "records", "git"], &["git_objects"]),
             Publish => (
                 &["config", "records", "git"],
                 &["git", "remote_branch", "pull_request", "auto_merge"],
             ),
         };
-        let mut effects = json!({"reads":reads, "writes":writes, "network":"none"});
+        // Describe the maximum effects without inspecting the caller's clone.
+        // Git may contact a remote and store missing objects locally.
+        let network = match self {
+            SyncGit | Validate | Start | LinkCommit | Doctor => "read",
+            Publish => "read_write",
+            _ => "none",
+        };
+        let mut effects = json!({"reads":reads, "writes":writes, "network":network});
         match self {
             Register | Handoff | Evidence | Timeline => {
                 effects["writes_if"] = json!({"present":"expect_selection"})
             }
-            Links | Publish => effects["writes_if"] = json!({"absent":"dry_run"}),
+            Links => effects["writes_if"] = json!({"absent":"dry_run"}),
             Hooks => effects["writes_if"] = json!({"absent":"print"}),
-            Report | TaskReport | Compare | Doctor | List => {
+            Report | TaskReport | Compare | List => {
                 effects["writes_if"] = json!({"configured":"db"})
             }
+            Doctor => {
+                // The pin check is independent of the optional SQLite cache.
+                effects["without_db"] = json!({"writes":["git_objects"]});
+            }
+            LinkCommit => {
+                // The default reads HEAD. Only an explicit OID is peeled to a commit.
+                effects["without_oid"] =
+                    json!({"writes":["records","local_state"], "network":"none"});
+            }
+            Validate => {
+                effects["without_base"] =
+                    json!({"reads":["config","records"], "writes":[], "network":"none"});
+            }
+            Publish => {
+                effects["writes_if"] = json!({"absent":"dry_run"});
+                effects["dry_run"] = json!({"network":"read", "writes":[]});
+            }
             _ => {}
-        }
-        if matches!(self, Publish) {
-            effects["network"] = json!("read_write");
-            effects["dry_run"] = json!({"network":"read", "writes":[]});
         }
         if matches!(self, Timeline) {
             effects["plan"] = json!({"reads":["sources"], "writes":[], "network":"none"});

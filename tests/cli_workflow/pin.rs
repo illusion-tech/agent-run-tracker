@@ -7,7 +7,7 @@ use std::process::Output;
 
 use serde_json::{Value, json};
 
-use super::{run_art, run_git, temp_dir};
+use super::{missing_objects, partial_clone, run_art, run_git, temp_dir};
 
 const COMMIT: &str = "0fc14f4f08566b9cb2ec466fd1ae0a1020ec7a9541f0098b4c5b471e6783f98f";
 
@@ -65,6 +65,89 @@ fn data_repo(label: &str, declaration: Option<&str>) -> (PathBuf, String) {
 
 fn doctor_pin(data: &Path) -> Value {
     json(data, &["report", "doctor"])["art_pin"].clone()
+}
+
+#[test]
+fn pin_checks_describe_git_reads_even_without_a_db_in_a_partial_clone() {
+    let (source, head) = data_repo("pin-partial", Some(&pin("0.0.1", COMMIT)));
+    let root = source.parent().unwrap();
+    let blob = run_git(&source, &["rev-parse", "HEAD:art-version.json"]);
+    for path in [["run", "start"], ["report", "doctor"]] {
+        let data = root.join(path[1]);
+        partial_clone(&source, &data);
+        super::declare_datasets(&data);
+        let desc = json(&data, &["describe", path[0], path[1]]);
+        super::diagnostics::assert_git_fetch(&desc);
+        assert!(desc["effects"].get("writes_if").is_none());
+        assert!(missing_objects(&data).contains(&blob));
+        let check = if path[1] == "doctor" {
+            assert_eq!(
+                desc["effects"]["without_db"],
+                json!({"writes":["git_objects"]})
+            );
+            doctor_pin(&data)
+        } else {
+            let start = json(
+                &data,
+                &[
+                    "run",
+                    "start",
+                    "--harness",
+                    "openai/codex/cli",
+                    "--task",
+                    "gh:illusion-tech/demo#1",
+                ],
+            );
+            json(&data, &["run", "end", "--status", "succeeded"]);
+            start["art_pin"].clone()
+        };
+        assert_eq!(check["revision"], head);
+        assert_eq!(check["status"], "mismatched");
+        assert!(!missing_objects(&data).contains(&blob));
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn publication_preview_does_not_populate_a_partial_clone() {
+    let (source, _) = data_repo("preview-partial", Some(&pin("0.0.1", COMMIT)));
+    let root = source.parent().unwrap();
+    let task = "gh:illusion-tech/demo#1";
+    let record = ["sync", "task", "--task", task, "--issue", "1"];
+    let preview = ["publish", "--task", task, "--via", "push", "--dry-run"];
+    let data = root.join("preview");
+    partial_clone(&source, &data);
+    super::declare_datasets(&data);
+    json(&data, &record);
+    let missing = missing_objects(&data);
+    assert!(missing.contains(&run_git(&source, &["rev-parse", "HEAD:art-version.json"])));
+    let report = json(&data, &preview);
+    assert_eq!(report["art_pin"]["status"], "unconfirmed");
+    assert_eq!(report["art_pin"]["reason"], "pin_unavailable");
+    assert_eq!(missing_objects(&data), missing);
+
+    // A pin is advisory. A baseline record is required for comparison.
+    json(&source, &record);
+    super::validate_base::commit(&source, "published task");
+    let data = root.join("compare");
+    partial_clone(&source, &data);
+    super::declare_datasets(&data);
+    json(&data, &record);
+    let missing = missing_objects(&data);
+    let path = "HEAD:data/v1/repos/demo/tasks/0000-0999/task-1.json";
+    let task_blob = run_git(&source, &["rev-parse", path]);
+    assert!(missing.contains(&task_blob));
+    let out = art(&data, &preview);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(missing_objects(&data), missing);
+
+    // Once the caller supplies just that blob, the same preview can run.
+    run_git(&data, &["cat-file", "blob", path]);
+    let mut expected = missing;
+    expected.remove(&task_blob);
+    assert_eq!(json(&data, &preview)["dry_run"], true);
+    assert_eq!(missing_objects(&data), expected);
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

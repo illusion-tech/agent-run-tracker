@@ -296,15 +296,18 @@ which is not a pass. Local validation does not grant permission to share.
 ### Preview the publication
 
 Publish a task after its Runs ended and its PR or task record was synced. Take
-`$via` (`pr` or `push`) from project policy. The preview fetches and writes
-nothing:
+`$via` (`pr` or `push`) from project policy. The preview reads remote refs
+and compares local Git objects. It fetches no objects and writes nothing.
 
 ```sh
 art --repo "$repo" --data-repo "$data" --json publish --task "$task" --via "$via" --dry-run
 ```
 
-Do not publish yet. Save the top-level `selection` locally as `$selection`
-for every changed candidate. Older releases can lack this check. Verify
+In a partial clone, check for `art_pin.reason: pin_unavailable`. If Git
+lacks objects needed for comparison, obtain them with authorization and
+repeat the preview. Do not publish yet. Save the top-level `selection`
+locally as `$selection` for every changed candidate. Older releases can
+lack this check. Verify
 the pinned CLI before relying on it. Preview with the exact intended
 options, including any separately authorized auto-merge and merge method.
 Set `$remote` and `$branch` to the `remote` and `branch` of the result, and check:

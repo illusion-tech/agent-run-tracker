@@ -137,6 +137,31 @@ fn init_empty_repo(dir: &Path) {
     .unwrap();
 }
 
+/// Use a local upload-pack so missing objects can be fetched without a network.
+fn partial_clone(source: &Path, dest: &Path) {
+    run_git(source, &["config", "uploadpack.allowFilter", "true"]);
+    run_git(source, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+    run_git(
+        source,
+        &[
+            "clone",
+            "--no-local",
+            "--no-checkout",
+            "--filter=blob:none",
+            ".",
+            dest.to_str().unwrap(),
+        ],
+    );
+}
+
+/// Probing with cat-file could itself populate the clone.
+fn missing_objects(repo: &Path) -> std::collections::BTreeSet<String> {
+    run_git(repo, &["rev-list", "--objects", "--all", "--missing=print"])
+        .lines()
+        .filter_map(|line| line.strip_prefix('?').map(str::to_owned))
+        .collect()
+}
+
 fn run_git(repo: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
         .current_dir(repo)

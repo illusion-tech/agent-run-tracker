@@ -124,7 +124,7 @@ pub(super) fn review(
     if !changed {
         return Ok(None);
     }
-    let declaration = blob(&repo.top, base, &format!("{}{DATASETS_FILE}", repo.prefix))?
+    let declaration = blob(repo, base, &format!("{}{DATASETS_FILE}", repo.prefix))?
         .ok_or_else(|| invalid("missing_member_dataset"))?;
     let datasets = Datasets::parse(
         std::str::from_utf8(&declaration).map_err(|_| invalid("invalid_member_dataset"))?,
@@ -180,7 +180,7 @@ pub(super) fn review(
                 &super::real_path(&repo.top)?,
                 paths.get(&id).ok_or_else(missing)?,
             )?;
-            let bytes = blob(&repo.top, base, &path)?.ok_or_else(missing)?;
+            let bytes = blob(repo, base, &path)?.ok_or_else(missing)?;
             inspect(
                 req,
                 paths.get(&id).ok_or_else(missing)?,

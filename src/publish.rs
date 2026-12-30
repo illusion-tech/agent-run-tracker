@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::baseline::{check_against_base, extends, git, git_text, records};
+use crate::baseline::{GitObjects, check_against_base, extends, git, git_text, records};
 use crate::layout::{ReadLayout, is_pr_source, repo_sources, repos_dir};
 use crate::pin::{self, LocalBuild, PinCheck};
 use crate::run_id::validate_run_id;
@@ -317,6 +317,7 @@ struct Selected {
 /// The Git repository that holds the data root.
 struct Repo {
     top: PathBuf,
+    objects: GitObjects,
     /// The data root relative to `top`, ending in `/` unless empty.
     prefix: String,
 }
@@ -439,7 +440,7 @@ pub fn publish_with_progress(
             .map_err(|e| progress.failure("invalid_run_id", WriteError::Validation(e)))?,
     }
 
-    let repo = open_repo(request.root)?;
+    let repo = open_repo(request)?;
     let top = &repo.top;
     let destination = Destination::read(top, request, progress)?;
     let remote_url = &destination.fetch;
@@ -465,12 +466,15 @@ pub fn publish_with_progress(
     let tracking = |name: &str| format!("refs/remotes/{}/{name}", request.remote);
     let (base, base_current) = if request.dry_run {
         // A dry run writes nothing, not even a remote-tracking branch.
-        let local = rev_parse(top, &tracking(&base_branch)).ok_or_else(|| {
-            runtime(format!(
-                "本地没有 {}/{base_branch}：先 `git fetch {}`，或去掉 --dry-run",
-                request.remote, request.remote
-            ))
-        })?;
+        let local = repo
+            .objects
+            .commit(top, &tracking(&base_branch))
+            .ok_or_else(|| {
+                runtime(format!(
+                    "本地没有 {}/{base_branch}：先 `git fetch {}`，或去掉 --dry-run",
+                    request.remote, request.remote
+                ))
+            })?;
         let remote = remote_branch(top, request.remote, &base_branch)
             .map_err(|e| progress.failure("preview_remote_read_failed", e))?;
         let current = remote.as_deref() == Some(local.as_str());
@@ -513,7 +517,7 @@ pub fn publish_with_progress(
     // CI checks the files with the release pinned where they land.
     let art_pin = watch
         .map(|watch| {
-            let check = pin::check(request.root, &base, watch.local);
+            let check = pin::check_with(request.root, &base, watch.local, repo.objects);
             (watch.notify)(&check);
             check
         })
@@ -529,7 +533,7 @@ pub fn publish_with_progress(
     let mut files = Vec::with_capacity(selected.len());
     let mut violations = Vec::new();
     for file in &selected {
-        match compare(top, &base, file)? {
+        match compare(&repo, &base, file)? {
             Some(status) => files.push(PublishedFile {
                 path: file.rel.clone(),
                 git_path: file.git_path.clone(),
@@ -552,7 +556,7 @@ pub fn publish_with_progress(
         && violations.is_empty()
         && let Some(head) = &unit_head
     {
-        let (missing, current) = check_branch(top, &base, head, &branch, &selected)?;
+        let (missing, current) = check_branch(&repo, &base, head, &branch, &selected)?;
         if !missing.is_empty() {
             progress.code = Some("unit_branch_ahead");
         }
@@ -1113,7 +1117,8 @@ fn check_name(name: &str, what: &str) -> Result<(), WriteError> {
     Ok(())
 }
 
-fn open_repo(root: &Path) -> Result<Repo, WriteError> {
+fn open_repo(request: &Request<'_>) -> Result<Repo, WriteError> {
+    let root = request.root;
     let location =
         git_text(root, &["rev-parse", "--show-toplevel", "--show-prefix"]).map_err(|err| {
             WriteError::Runtime(format!(
@@ -1124,7 +1129,16 @@ fn open_repo(root: &Path) -> Result<Repo, WriteError> {
     let mut lines = location.lines();
     let top = PathBuf::from(lines.next().unwrap_or_default());
     let prefix = lines.next().unwrap_or_default().to_owned();
-    Ok(Repo { top, prefix })
+    let objects = if request.dry_run {
+        GitObjects::LocalOnly
+    } else {
+        GitObjects::Default
+    };
+    Ok(Repo {
+        top,
+        prefix,
+        objects,
+    })
 }
 
 /// The fixed branch of a unit: `art/<dataset>/task-<number>` or
@@ -1377,20 +1391,22 @@ fn tracked_path(top: &Path, path: &Path) -> Result<String, WriteError> {
 
 /// The content of `path` in commit `rev` as a checkout writes it, if the
 /// commit holds it.
-fn blob(top: &Path, rev: &str, path: &str) -> Result<Option<Vec<u8>>, WriteError> {
-    let entry = git(
-        top,
-        &[
-            "--literal-pathspecs",
-            "ls-tree",
-            "--full-tree",
-            "-z",
-            rev,
-            "--",
-            path,
-        ],
-    )
-    .map_err(WriteError::Runtime)?;
+fn blob(repo: &Repo, rev: &str, path: &str) -> Result<Option<Vec<u8>>, WriteError> {
+    let entry = repo
+        .objects
+        .read(
+            &repo.top,
+            &[
+                "--literal-pathspecs",
+                "ls-tree",
+                "--full-tree",
+                "-z",
+                rev,
+                "--",
+                path,
+            ],
+        )
+        .map_err(WriteError::Runtime)?;
     // `<mode> <type> <oid>\t<path>`
     let Some(meta) = entry
         .split(|byte| *byte == b'\t')
@@ -1405,15 +1421,19 @@ fn blob(top: &Path, rev: &str, path: &str) -> Result<Option<Vec<u8>>, WriteError
             "{rev} 中的 {path} 不是普通文件"
         )));
     }
-    git(top, &["cat-file", "--filters", &format!("{rev}:{path}")])
+    repo.objects
+        .read(
+            &repo.top,
+            &["cat-file", "--filters", &format!("{rev}:{path}")],
+        )
         .map(Some)
         .map_err(WriteError::Runtime)
 }
 
 /// How `file` differs from the baseline commit `base`; `None` when it
 /// rewrites records the baseline holds.
-fn compare(top: &Path, base: &str, file: &Selected) -> Result<Option<FileStatus>, WriteError> {
-    let Some(held) = blob(top, base, &file.git_path)? else {
+fn compare(repo: &Repo, base: &str, file: &Selected) -> Result<Option<FileStatus>, WriteError> {
+    let Some(held) = blob(repo, base, &file.git_path)? else {
         return Ok(Some(FileStatus::Added));
     };
     if records(&held) == records(&file.bytes) {
@@ -1439,12 +1459,13 @@ fn compare(top: &Path, base: &str, file: &Selected) -> Result<Option<FileStatus>
 /// This comparison ignores line endings, modes and changes to the baseline
 /// outside the branch diff. Only the validated Git tree can establish equality.
 fn check_branch(
-    top: &Path,
+    repo: &Repo,
     base: &str,
     head: &str,
     branch: &str,
     selected: &[Selected],
 ) -> Result<(Vec<String>, bool), WriteError> {
+    let top = &repo.top;
     let fork = git_text(top, &["merge-base", base, head])
         .map_err(|err| WriteError::Runtime(format!("{branch} 与基线没有共同的历史: {err}")))?;
     let changed = git(
@@ -1467,7 +1488,7 @@ fn check_branch(
     let mut current = true;
     for path in changed.split(|byte| *byte == 0).filter(|p| !p.is_empty()) {
         let path = String::from_utf8_lossy(path);
-        let pushed = blob(top, head, &path)?;
+        let pushed = blob(repo, head, &path)?;
         if let Some(file) = ours.get(path.as_ref()) {
             // Compared with every selected file below.
             if let Some(pushed) = &pushed
@@ -1481,7 +1502,7 @@ fn check_branch(
             }
             continue;
         }
-        let held = blob(top, base, &path)?;
+        let held = blob(repo, base, &path)?;
         let Some(pushed) = pushed else {
             // Removed on the branch: the commit keeps what the baseline holds.
             current &= held.is_none();
@@ -1507,7 +1528,7 @@ fn check_branch(
         if !current {
             break;
         }
-        current = blob(top, head, &file.git_path)?
+        current = blob(repo, head, &file.git_path)?
             .is_some_and(|pushed| records(&pushed) == records(&file.bytes));
     }
     Ok((violations, current))
@@ -1637,7 +1658,8 @@ fn fetch(
     )
     .map_err(WriteError::Runtime)?;
     *step = Step::Completed;
-    rev_parse(top, tracking)
+    GitObjects::Default
+        .commit(top, tracking)
         .ok_or_else(|| WriteError::Runtime(format!("无法解析 {remote}/{branch}")))
 }
 
@@ -1667,21 +1689,6 @@ fn remote_branch(top: &Path, remote: &str, branch: &str) -> Result<Option<String
         let (oid, name) = line.split_once('\t')?;
         (name == wanted).then(|| oid.to_owned())
     }))
-}
-
-fn rev_parse(top: &Path, name: &str) -> Option<String> {
-    git_text(
-        top,
-        &[
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            &format!("{name}^{{commit}}"),
-        ],
-    )
-    .ok()
-    .map(|oid| oid.trim().to_owned())
-    .filter(|oid| !oid.is_empty())
 }
 
 /// A detached worktree of the data repository in the system temporary

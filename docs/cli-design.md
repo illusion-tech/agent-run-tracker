@@ -638,8 +638,13 @@ installed binary, even if a different release wrote the data.
   specific destination. Passing it to a direct importer does not by itself
   select hosted mode. A successful confirmation echoes the selection.
   `diagnostic` and `streams` describe the [process contract](#5-exit-code-contract).
-- `effects.reads` and `effects.writes` list possible resources. Apply
-  `writes_if` and the matching `dry_run` or `plan` override when present.
+- `effects.reads` and `effects.writes` list possible resources.
+  `effects.network` is `none`, `read` or `read_write`. These are the maximum
+  effects of running the described command. Generating the description
+  never checks the repository. Apply `writes_if` and replace only the fields
+  supplied by a matching `dry_run`, `plan`, `without_base`, `without_oid` or `without_db`
+  override. For example, `without_db` applies when neither `--db` nor the
+  configuration selects a persistent cache.
   For `ingest t3 --pages --plan`, only source inputs are read. Planning
   requires no repository and returns no Run ID or selection. Preview with
   Run IDs omits `--expect-selection` and writes no records. A publication
@@ -650,8 +655,23 @@ installed binary, even if a different release wrote the data.
   can create local lock files even when the operation fails. `links` names
   the per-task link records written by `sync links`.
   `sources` includes input files such as the cohort of `report compare`.
-  `git` includes local queries such as pin checks by `run start` and
-  `report doctor`, and commit lookups by `run link-commit` and `run handoff`.
+  `git` includes reading refs such as the current HEAD for `run link-commit`
+  and `run handoff`.
+
+In a partial clone, Git can fetch a missing object from a promisor remote
+and store it locally. A command that permits this declares `network: read`
+and lists `git_objects` in `writes`, even if a complete clone needs no
+transfer. An offline caller must account for both effects.
+
+| Command | What can trigger a Git object read |
+| --- | --- |
+| `sync pr` | Reading commit ranges, computing patch IDs and replaying a landing. Rewrite verification itself uses local objects only. |
+| `validate --base <REV>` | Reading the baseline commit, trees and records. Plain `validate` uses `without_base` and stays offline. |
+| `run start`, `report doctor` | Reading the release pin at the last fetched remote HEAD. This does not move that ref. The doctor check can write Git objects even under `without_db`. |
+| `run link-commit --oid <OID>` | Resolving an explicit OID in the Run's checkout, even if the object turns out to be a non-commit. The default HEAD lookup uses `without_oid` and stays offline. |
+
+`publish --dry-run` queries the remote refs but uses only local objects
+for the comparison. Its network access is `read` and its write list is empty.
 
 #### Applying constraints
 
@@ -837,6 +857,7 @@ command compares this build with the file:
 | `registry_unverified`, `package_unverified` | A `registry` or `package` build of the pinned version |
 | `no_remote_head` | The remote has no `<REMOTE>/HEAD`; `git remote set-head <REMOTE> --auto` sets it |
 | `ambiguous_remote` | There are several remotes and none is `origin` |
+| `pin_unavailable` | Git cannot read the declaration or establish its absence. In a partial clone the required tree or blob may be missing locally. |
 
 The result, `art_pin`, also holds:
 
@@ -1082,6 +1103,9 @@ There, `git rev-parse --verify <OID>^{commit}` resolves a full or abbreviated
 OID in either object format. A SHA-256 repository reads 40 digits as an
 abbreviation. In Git, a ref spelled like the abbreviation takes precedence; a
 commit that does not start with the given digits counts as no commit.
+In a partial clone Git may fetch an object to determine its type. A refused
+link can therefore leave the object in the local store without adding a
+commit link to the Run.
 
 Anywhere else nothing can expand an abbreviation. ART then accepts only a full
 SHA-1 (40 digits) or SHA-256 (64 digits) hexadecimal OID and records it in
@@ -3229,8 +3253,9 @@ art sync pr --pr <N> --pr-range <A..B> --main-range <C..D> [--git-repo <PATH>]
 
 `sync pr` maps each commit of the pull request to the commit that landed on
 the main branch and writes the `original_oid -> main_oid` mappings to
-`data/v1/repos/<repo>/prs/<thousand-bucket>/pr-<N>.json`. It uses local Git
-history only.
+`data/v1/repos/<repo>/prs/<thousand-bucket>/pr-<N>.json`. ART resolves the
+supplied ranges in the local repository. Git may fetch missing objects for
+the comparison in a partial clone.
 
 **Mapping.** ART pairs commits by position and `git patch-id --stable`. When
 the patch IDs at one position differ, it replays the original commit onto the
@@ -3557,8 +3582,11 @@ submitted from a fork by hand.
 fetches nothing, creates no worktree or branch and pushes nothing. It compares
 with the local remote-tracking branch and reports in `base_current` whether
 that is still what the remote names. For a PR, it reads the unit branch
-head without fetching or comparing its contents. The real publication
-checks the contents and applies the push lease.
+head without fetching or comparing its contents. If the pin cannot be read,
+the preview reports `art_pin.status: unconfirmed` with `pin_unavailable`.
+If an object required to compare the selected records is missing, the
+preview fails. Obtain the required objects separately and preview again.
+The real publication checks the contents and applies the push lease.
 
 **JSON.** `--json` reports:
 

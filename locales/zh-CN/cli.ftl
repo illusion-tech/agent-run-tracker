@@ -292,5 +292,6 @@ pin-absent-file = 没有锁定版本：数据仓库的 { $revision } 中没有 a
 pin-absent-remote = 没有锁定版本：数据仓库没有 origin。
 pin-no-remote-head = 无法核对锁定版本：数据仓库没有 { $remote }/HEAD。请运行 git remote set-head { $remote } --auto 后重试。
 pin-ambiguous-remote = 无法核对锁定版本：数据仓库有多个远端，其中没有名为 origin 的远端。
+pin-unavailable = 无法读取 { $revision } 的 art-version.json。请确认本地已有所需的 Git 对象。
 member-tasks = 连带工作项
 member-dependencies = 依赖 Run
