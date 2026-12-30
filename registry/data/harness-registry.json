@@ -6,7 +6,7 @@
       "sources": [
         {
           "url": "https://opencode.ai/docs/",
-          "checked_at": "2026-10-28"
+          "checked_at": "2026-12-30"
         }
       ]
     },
@@ -16,7 +16,7 @@
       "sources": [
         {
           "url": "https://opencode.ai/docs/",
-          "checked_at": "2026-10-28"
+          "checked_at": "2026-12-30"
         }
       ]
     },
@@ -26,7 +26,7 @@
       "sources": [
         {
           "url": "https://opencode.ai/v1/docs/ide/",
-          "checked_at": "2026-12-23"
+          "checked_at": "2026-12-30"
         }
       ]
     },
@@ -36,7 +36,7 @@
       "sources": [
         {
           "url": "https://opencode.ai/docs/cli/web/",
-          "checked_at": "2026-12-23"
+          "checked_at": "2026-12-30"
         }
       ]
     },
@@ -46,7 +46,7 @@
       "sources": [
         {
           "url": "https://code.claude.com/docs/en/overview",
-          "checked_at": "2026-10-28"
+          "checked_at": "2026-12-30"
         }
       ]
     },
@@ -56,7 +56,7 @@
       "sources": [
         {
           "url": "https://code.claude.com/docs/en/overview",
-          "checked_at": "2026-10-28"
+          "checked_at": "2026-12-30"
         }
       ]
     },
@@ -66,7 +66,7 @@
       "sources": [
         {
           "url": "https://code.claude.com/docs/en/overview",
-          "checked_at": "2026-10-28"
+          "checked_at": "2026-12-30"
         }
       ]
     },
@@ -76,7 +76,7 @@
       "sources": [
         {
           "url": "https://code.claude.com/docs/en/overview",
-          "checked_at": "2026-10-28"
+          "checked_at": "2026-12-30"
         }
       ]
     },
@@ -86,7 +86,7 @@
       "sources": [
         {
           "url": "https://grok.com/news/cursor-is-now-grok-build",
-          "checked_at": "2026-12-23"
+          "checked_at": "2026-12-30"
         }
       ]
     },
@@ -96,11 +96,11 @@
       "sources": [
         {
           "url": "https://docs.grok.com/build/agents-window/agent/agents-window",
-          "checked_at": "2026-12-23"
+          "checked_at": "2026-12-30"
         },
         {
           "url": "https://grok.com/news/cursor-is-now-grok-build",
-          "checked_at": "2026-12-23"
+          "checked_at": "2026-12-30"
         }
       ]
     },
@@ -110,7 +110,7 @@
       "sources": [
         {
           "url": "https://deepseek.com/harness/",
-          "checked_at": "2026-10-28"
+          "checked_at": "2026-12-30"
         }
       ]
     },
@@ -120,7 +120,7 @@
       "sources": [
         {
           "url": "https://deepseek.com/harness/",
-          "checked_at": "2026-10-28"
+          "checked_at": "2026-12-30"
         }
       ]
     },
@@ -130,7 +130,7 @@
       "sources": [
         {
           "url": "https://docs.github.com/en/copilot/concepts/copilot-surfaces/copilot-cli",
-          "checked_at": "2026-12-23"
+          "checked_at": "2026-12-30"
         }
       ]
     },
@@ -140,7 +140,7 @@
       "sources": [
         {
           "url": "https://docs.github.com/en/copilot/concepts/copilot-surfaces/github-copilot-app",
-          "checked_at": "2026-12-23"
+          "checked_at": "2026-12-30"
         }
       ]
     },
@@ -150,7 +150,7 @@
       "sources": [
         {
           "url": "https://docs.github.com/en/copilot/concepts/copilot-surfaces/copilot-on-github",
-          "checked_at": "2026-11-29"
+          "checked_at": "2026-12-30"
         }
       ]
     },
@@ -160,7 +160,7 @@
       "sources": [
         {
           "url": "https://antigravity.google/docs/getting-started",
-          "checked_at": "2026-11-27"
+          "checked_at": "2026-12-30"
         }
       ]
     },
@@ -170,11 +170,11 @@
       "sources": [
         {
           "url": "https://code.minimax.io/docs/code/welcome",
-          "checked_at": "2026-12-11"
+          "checked_at": "2026-12-30"
         },
         {
           "url": "https://code.minimax.io/docs/code/get-started/download",
-          "checked_at": "2026-12-11"
+          "checked_at": "2026-12-30"
         }
       ]
     },
@@ -184,7 +184,7 @@
       "sources": [
         {
           "url": "https://www.kimi.com/code/docs/",
-          "checked_at": "2026-10-28"
+          "checked_at": "2026-12-30"
         }
       ]
     },
@@ -194,7 +194,7 @@
       "sources": [
         {
           "url": "https://www.kimi.com/code/docs/",
-          "checked_at": "2026-10-28"
+          "checked_at": "2026-12-30"
         }
       ]
     },
@@ -204,7 +204,7 @@
       "sources": [
         {
           "url": "https://www.kimi.com/code/docs/",
-          "checked_at": "2026-10-28"
+          "checked_at": "2026-12-30"
         }
       ]
     },
@@ -214,7 +214,7 @@
       "sources": [
         {
           "url": "https://www.kimi.com/code/docs/kimi-code-cli/guides/web.html",
-          "checked_at": "2026-10-28"
+          "checked_at": "2026-12-30"
         }
       ]
     },
@@ -224,7 +224,7 @@
       "sources": [
         {
           "url": "https://help.openai.com/en/articles/12677804-what-is-chatgpt-faq",
-          "checked_at": "2026-11-19"
+          "checked_at": "2026-12-30"
         }
       ]
     },
@@ -234,7 +234,7 @@
       "sources": [
         {
           "url": "https://learn.chatgpt.com/docs/codex/cli",
-          "checked_at": "2026-10-28"
+          "checked_at": "2026-12-30"
         }
       ]
     },
@@ -244,7 +244,7 @@
       "sources": [
         {
           "url": "https://learn.chatgpt.com/docs/quickstart",
-          "checked_at": "2026-10-28"
+          "checked_at": "2026-12-30"
         }
       ]
     },
@@ -254,7 +254,7 @@
       "sources": [
         {
           "url": "https://learn.chatgpt.com/docs/codex/ide",
-          "checked_at": "2026-10-28"
+          "checked_at": "2026-12-30"
         }
       ]
     },
@@ -264,7 +264,7 @@
       "sources": [
         {
           "url": "https://learn.chatgpt.com/docs/quickstart",
-          "checked_at": "2026-10-28"
+          "checked_at": "2026-12-30"
         }
       ]
     },
@@ -274,11 +274,11 @@
       "sources": [
         {
           "url": "https://t3.codes/download",
-          "checked_at": "2026-12-27"
+          "checked_at": "2026-12-30"
         },
         {
           "url": "https://github.com/pingdotgg/t3code/blob/d79492653acde68d23e3949cd38c5c22fe6ec84d/LICENSE",
-          "checked_at": "2026-12-27"
+          "checked_at": "2026-12-30"
         }
       ]
     },
@@ -288,7 +288,7 @@
       "sources": [
         {
           "url": "https://www.workbuddy.cn/docs/workbuddy/From-Beginner-to-Expert-Guide/Product-Guide",
-          "checked_at": "2026-10-28"
+          "checked_at": "2026-12-30"
         }
       ]
     },
@@ -298,7 +298,7 @@
       "sources": [
         {
           "url": "https://docs.grok.com/build/overview",
-          "checked_at": "2026-12-23"
+          "checked_at": "2026-12-30"
         }
       ]
     },
@@ -308,7 +308,7 @@
       "sources": [
         {
           "url": "https://zcode.z.ai/en",
-          "checked_at": "2026-10-28"
+          "checked_at": "2026-12-30"
         }
       ]
     }

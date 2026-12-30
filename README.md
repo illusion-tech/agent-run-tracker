@@ -95,8 +95,8 @@ ACTIVITY ──────── 1 run without commits
 Requests        429 observed  ·  unknown total  ·  per-request latency unknown
 Records         429 single-request  ·  0 snapshots  ·  0 turn records  ·  0 run-level
 Estimated cost  unknown USD total  ·  35.4727098 USD observed
-Cost basis      pricelist_recomputed  ·  2026-12-29
-Pricelist       anthropic/claude-opus-5-5 @ 2026-12-03 (standard_5m_cache)  ·  checked 2026-12-29  ·  registry 0.13.0
+Cost basis      pricelist_recomputed  ·  2026-12-30
+Pricelist       anthropic/claude-opus-5-5 @ 2026-12-03 (standard_5m_cache)  ·  checked 2026-12-30  ·  registry 0.13.0
 Pricing gaps    incomplete_usage
 Model           anthropic/claude-opus-5-5[xhigh]  ·  411 records
 Model           anthropic/claude-opus-5-5[high]  ·  18 records
