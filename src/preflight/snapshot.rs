@@ -163,6 +163,16 @@ fn inspect(
     if r.pointer.expected_match == Some(false) {
         return Err("active_run_mismatch");
     }
+    // Only inspect the explicit destination after binding the pointer.
+    // A pending resume may already have appended its first task link.
+    if let Some(a) = active
+        && let Err(reason) = check_draft_pointer(root, &a.run_id)
+    {
+        if reason == "draft_pending" {
+            r.pointer.state = reason;
+        }
+        return Err(reason);
+    }
 
     // Writers still load the config even with explicit destinations. Ignore
     // every value in it, including the configured cache and default paths.

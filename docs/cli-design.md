@@ -654,6 +654,9 @@ completed query with no matches.
   unreadable pointer, absent expected Run or different ID/month stops the
   check (`worktree_unavailable`, `pointer_unverified`, `no_active_run`,
   `active_run_mismatch`). The report omits private paths and foreign Run IDs.
+  A matching pointer with a local draft receipt gives `stop` and
+  `draft_pending` before the task check, even if a resume already wrote
+  its first link. Follow [draft recovery](#local-drafts).
 - `config` checks whether writers could load the config. Missing config is
   fine. `dataset` and `work_item` check the working copy of
   `data/v1/datasets.json`. `target` reports the selected key, task and

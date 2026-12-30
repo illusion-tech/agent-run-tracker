@@ -1895,11 +1895,21 @@ fn opening(
     events
 }
 
+fn check_draft_pointer(root: &Path, run_id: &str) -> Result<(), &'static str> {
+    match agent_run_tracker::write::drafts::ensure_writable(root, run_id) {
+        Ok(()) => Ok(()),
+        Err(err) if err.message() == "run_is_draft" => Err("draft_pending"),
+        Err(_) => Err("pointer_unverified"),
+    }
+}
+
 fn pointer_state(active: &ActiveRun) -> &'static str {
-    match agent_run_tracker::write::drafts::ensure_writable(&active.data_repo, &active.run_id) {
-        Ok(()) => {}
-        Err(err) if err.message() == "run_is_draft" => return "draft_pending",
-        Err(_) => return "unverified",
+    if let Err(reason) = check_draft_pointer(&active.data_repo, &active.run_id) {
+        return if reason == "draft_pending" {
+            reason
+        } else {
+            "unverified"
+        };
     }
     let Ok(contents) = resolve_run_file(
         &active.data_repo,

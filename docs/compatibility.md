@@ -7,8 +7,8 @@ and early T3 builds. ART 0.12.1 lets you select
 It keeps the same record formats and cache layouts.
 
 The next release supports [local drafts](cli-design.md#local-drafts)
-for existing open, unlinked CLI Runs and new ones. No public schema,
-record or cache migration is required. Upgrade **all** readers and
+for existing open, unlinked CLI Runs and new ones. Drafts require no
+public record migration or additional change to layout 56. Upgrade **all** readers and
 writers sharing the checkout first. Older builds ignore private receipts,
 can count drafts and can write to them. A draft keeps its original JSONL
 in the dataset. Preserve the ignored `.art/drafts/` receipts and the
