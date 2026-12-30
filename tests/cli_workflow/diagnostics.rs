@@ -108,6 +108,48 @@ fn both_languages_agree_on_parse_validation_locks_and_idle_worktrees() {
         assert_eq!(run("en"), run("zh-CN"));
     };
     let end = ["run", "end", "--status", "succeeded"];
+    for args in [
+        &["report", "breakdown", "bad-work-item"][..],
+        &[
+            "report",
+            "runs",
+            "gh:illusion-tech/demo#1",
+            "--run",
+            "bad-id",
+        ],
+    ] {
+        both(args, 2, "parse", "invalid_value", "never");
+    }
+    both(
+        &["report", "summary", "--pretty"],
+        2,
+        "parse",
+        "argument_conflict",
+        "never",
+    );
+    both(
+        &[&end[..], &["--run", "bad-id"]].concat(),
+        2,
+        "execute",
+        "invalid_run_id",
+        "never",
+    );
+    both(
+        &[
+            &end[..],
+            &[
+                "--run",
+                "run_00000000000000000000000000",
+                "--year-month",
+                "bad",
+            ],
+        ]
+        .concat(),
+        2,
+        "execute",
+        "invalid_year_month",
+        "never",
+    );
     both(&["run", "end"], 2, "parse", "missing_argument", "never");
     both(
         &["run", "end", "--status", "invalid"],
@@ -220,6 +262,75 @@ fn describe_ignores_broken_config_git_and_log_paths_and_keeps_private_errors_pri
             .contains(&json!("end"))
     );
     assert_eq!(describe(&["run", "list"])["result"]["format"], "array");
+    let end = describe(&["run", "end"]);
+    assert!(end["constraints"].as_array().unwrap().contains(&json!({
+        "if_contains":{"gap_reason":"uncollected_tail"},"requires_value":{"completeness":"partial"}
+    })));
+    let watch = describe(&["copilot", "watch"]);
+    assert!(watch["constraints"].as_array().unwrap().contains(&json!({
+        "if_value":{"interval_ms":0},"requires_any":["once","hook"]
+    })));
+    let hooks = describe(&["copilot", "install-hooks"]);
+    let hook_option = |id: &str| {
+        hooks["arguments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == id)
+            .unwrap()
+    };
+    assert_eq!(hook_option("repo")["global"], true);
+    assert_eq!(hook_option("data_repo")["global"], true);
+    assert!(
+        hook_option("events")["values"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("sessionEnd"))
+    );
+    for (path, resource) in [
+        (["report", "doctor"], "git"),
+        (["report", "compare"], "sources"),
+        (["ingest", "t3"], "worktree"),
+    ] {
+        assert!(
+            describe(&path)["effects"]["reads"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(resource))
+        );
+    }
+    for action in ["inspect", "codex", "antigravity"] {
+        let desc = describe(&["ingest", action]);
+        let guard = desc["constraints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|constraint| {
+                constraint["if_present"] == "evidence_file"
+                    && constraint["conflicts_with"].is_array()
+            })
+            .unwrap();
+        if action != "antigravity" {
+            assert_eq!(guard["if_absent"], "primary_source");
+            assert_eq!(guard["requires_value"]["counter_start"], "0");
+            assert!(
+                guard["conflicts_with"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("execution_id"))
+            );
+        }
+        if action != "codex" {
+            for flag in ["since_ms", "until_ms"] {
+                assert!(
+                    guard["conflicts_with"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&json!(flag))
+                );
+            }
+        }
+    }
     assert_eq!(
         describe(&["copilot", "watch"])["streams"]["failure"]["stdout"],
         "prior_receipts"

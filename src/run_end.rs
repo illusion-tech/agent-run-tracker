@@ -257,7 +257,7 @@ pub(super) fn active(
     // 与 start 同序加锁，直到核验、可能的追加和指针清理都完成。
     let (tree, active) = lock_active_run(cwd, cli, expected)?;
     let id = &active.run_id;
-    validate_run_id(id).map_err(CliError::Validation)?;
+    validate_run_id(id).map_err(CliError::invalid_run_id)?;
     let (outcome, month) = match action {
         Action::ClearEnded(expected) => {
             if expected != *id {
@@ -270,7 +270,7 @@ pub(super) fn active(
             }
             // 旧指针可能保留两层年月。仅在显式清理时定位移走的记录。
             let month = active.year_month.replace(['/', '\\'], "-");
-            validate_year_month(&month).map_err(CliError::Validation)?;
+            validate_year_month(&month).map_err(CliError::invalid_month)?;
             (None, month)
         }
         Action::Finish(outcome, month, require_ready) => {

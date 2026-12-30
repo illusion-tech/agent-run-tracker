@@ -500,6 +500,11 @@ On failure the last object with `diagnostic_version: 1` gives `phase`,
 - For `preview`, repeat the preview and review the selection. For
   `verify_target`, reconcile the intended target and all completed or unknown
   steps. Always do this for `partial` and `unknown` outcomes.
+  If `run finalize` reports `deferred_cleanup_failed`, check `run_end`.
+  Both `completed` and `already_done` mean the end is recorded. Repair the
+  cleanup condition and repeat `finalize` for that Run. During publication,
+  `other_base_merge_pending` requires checking the other pull request.
+  Consent for the requested base cannot authorize that other merge.
 - For `authorize`, obtain specific consent before proceeding. For `never`,
   stop automatic retries. Never change an ID to get past a failed check.
 - Older releases may return text or an unversioned object. Stop automatic

@@ -323,9 +323,14 @@ fn lock_unverified(path: &Path) -> String {
     )
 }
 
-/// The stable code of an error of [`SingleWriterLock`], if it is a conflict.
+/// The stable code of a writer, ingest or Run record lock conflict.
 pub fn lock_code(err: &str) -> Option<&'static str> {
-    if err.starts_with("等待数据仓导入锁超时（") {
+    // Preserve the public string errors. Only a busy ProcessLock uses
+    // the record-specific prefix supplied by the caller.
+    if err.starts_with("等待数据仓导入锁超时（")
+        || err.starts_with(crate::deferred::LOCK_BUSY)
+        || err.starts_with(crate::pending_state::LOCK_BUSY)
+    {
         return Some("lock_held");
     }
     if !err.starts_with("检测到并发写入冲突：") {

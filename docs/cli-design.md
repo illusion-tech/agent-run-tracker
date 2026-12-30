@@ -4542,6 +4542,19 @@ receipt and can also list recognized `violation_codes`.
 | `authorize` | Obtain the required authorization for that exact operation, or stop. | `merge_authorization_required` |
 | `never` | Stop automatic retries. Correct the inputs or investigate locally. | `run_without_work_item`, `validation_failed`, `runtime_error` |
 
+During publication, `run_not_ended` requires checking the selected Run and
+`stale_selection` requires reviewing a fresh selection. Both occur before
+the push. `merge_authorization_required` applies to the requested base.
+If another base has an open PR with auto-merge enabled or in a merge queue,
+`other_base_merge_pending` requires `verify_target`. Adding `--auto-merge`
+cannot resolve that condition.
+
+A busy deferred or pending record lock returns `lock_held` and `wait` before
+the end is written. After an end, a failed `run finalize` cleanup returns
+`deferred_cleanup_failed`, `partial` and `verify_target`. The `run_end` step
+is `completed` on the first write and `already_done` if the terminal record
+was already present. A cleanup retry writes zero events.
+
 `outcome` is `failed` for an ordinary failure, `partial` when a known step
 has taken effect before a later failure, or `unknown` when a write needs
 verification. Partial results can also contain unknown steps. Both partial

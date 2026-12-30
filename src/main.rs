@@ -257,7 +257,7 @@ enum Commands {
         #[arg(long, global = true, conflicts_with_all = ["pretty", "json"])]
         compact: bool,
         /// 配合 --json 将完整报告输出为单行。
-        #[arg(long, global = true)]
+        #[arg(long, global = true, conflicts_with_all = ["pretty", "compact"])]
         minify: bool,
         #[command(subcommand)]
         action: ReportCommand,
@@ -834,7 +834,7 @@ enum IngestCommand {
     #[command(
         after_help = "art --json ingest inspect mcode --file <PATH> --since-ms <START> --until-ms <END>"
     )]
-    #[command(add = receipt!(Inspect; ok: boolean, dry_run: boolean, identity: object, range: object, events: integer, requests: integer, tools: integer, redaction_violations: array))]
+    #[command(add = receipt!(Inspect; ok: boolean, dry_run: boolean))]
     Inspect {
         #[arg(value_enum)]
         adapter: CliAdapterKind,
@@ -930,14 +930,9 @@ enum CopilotCommand {
         /// 目标年月分桶（`YYYY-MM`）。
         #[arg(long)]
         year_month: Option<String>,
-        /// 数据仓路径（省略时由 art 配置解析）。
-        #[arg(long)]
-        data_repo: Option<PathBuf>,
-        /// 目标业务仓库名（省略时由 art 配置解析）。
-        #[arg(long)]
-        repo: Option<String>,
         /// 触发事件，可重复；默认 `sessionEnd`。
-        #[arg(long = "event", default_value = "sessionEnd")]
+        #[arg(long = "event", default_value = "sessionEnd",
+            value_parser = clap::builder::PossibleValuesParser::new(HOOK_EVENTS.iter().copied()))]
         events: Vec<String>,
         /// 写入仓库级 `.github/hooks/`（机器相关，默认写用户级）。
         #[arg(long, default_value_t = false)]
@@ -1026,7 +1021,7 @@ enum ReportCommand {
         db: Option<PathBuf>,
     },
     /// 输出单个 Task 的全景报告（质量 / 投入 / 耗时 / 覆盖率）。
-    #[command(add = receipt!(Report; task_id: string, total_runs: integer, metric_coverage: object, member_work: object))]
+    #[command(add = receipt!(TaskReport; task_id: string, total_runs: integer, metric_coverage: object, member_work: object))]
     Task {
         task_id: String,
         #[arg(long)]
@@ -1070,7 +1065,7 @@ enum ReportCommand {
     },
 
     /// 对照同类工作项的验收、投入与交付时间。仅使用声明的截止快照。
-    #[command(add = receipt!(Report; scope: object, groups: array, all: object))]
+    #[command(add = receipt!(Compare; scope: object, groups: array, all: object))]
     Compare {
         #[arg(long, value_name = "FILE")]
         cohort: PathBuf,
@@ -1086,7 +1081,7 @@ enum ReportCommand {
     },
 
     /// 诊断采集不完整的运行、未解析 main_oid 的提交及缺少评审返工轮次的 PR。
-    #[command(add = receipt!(Report; metric_coverage: object, member_gaps: object, art_pin: object))]
+    #[command(add = receipt!(Doctor; metric_coverage: object, member_gaps: object, art_pin: object))]
     Doctor {
         #[arg(long)]
         db: Option<PathBuf>,
@@ -1196,26 +1191,34 @@ fn repeated_long_option() -> bool {
 // on unrelated commands. Validate across clap levels through the same error
 // path as other argument errors, including private ingest diagnostics.
 fn check_report_flags(mut cli: Cli) -> Result<Cli, clap::Error> {
-    let conflict = |message: &str, key: &'static str| {
-        let mut err = clap::Error::raw(clap::error::ErrorKind::ArgumentConflict, message);
+    use clap::error::ErrorKind;
+    let usage = |kind, message: &str, key: &'static str| {
+        let mut err = clap::Error::raw(kind, message);
         err.insert(
             clap::error::ContextKind::Custom,
             clap::error::ContextValue::String(key.into()),
         );
         err
     };
+    let conflict = |message: &str, key| usage(ErrorKind::ArgumentConflict, message, key);
+    // Keep the private message constant even when the machine reason differs.
+    let private = |kind| usage(kind, "invalid_arguments", "parse-invalid");
     if matches!(
         &cli.command,
         Commands::Run {
             action: RunCommand::Handoff { .. } | RunCommand::Backfill { .. }
         }
-    ) && (repeated_long_option()
-        || cli
+    ) {
+        if repeated_long_option() {
+            return Err(private(ErrorKind::ArgumentConflict));
+        }
+        if cli
             .data_repo
             .as_ref()
-            .is_some_and(|p| p.as_os_str().is_empty()))
-    {
-        return Err(conflict("invalid_arguments", "parse-invalid"));
+            .is_some_and(|p| p.as_os_str().is_empty())
+        {
+            return Err(private(ErrorKind::InvalidValue));
+        }
     }
     if let Commands::Report {
         minify,
@@ -1232,11 +1235,10 @@ fn check_report_flags(mut cli: Cli) -> Result<Cli, clap::Error> {
                 projection,
                 members,
                 ..
-            } if projection.requested() => Some((
-                parse_work_item(task_id).is_err() || !projection.valid(cli.json, *members),
-                db,
-                None,
-            )),
+            } if projection.requested() => {
+                projection.check(cli.json, *members).map_err(private)?;
+                Some((parse_work_item(task_id).is_err(), db, None))
+            }
             ReportCommand::Runs {
                 task_id, run, db, ..
             }
@@ -1251,8 +1253,11 @@ fn check_report_flags(mut cli: Cli) -> Result<Cli, clap::Error> {
             }
             _ => None,
         };
-        if let Some((invalid, db, run)) = scoped
-            && (invalid
+        if let Some((invalid, db, run)) = scoped {
+            if repeated_long_option() {
+                return Err(private(ErrorKind::ArgumentConflict));
+            }
+            if invalid
                 || run.is_some_and(|id| validate_run_id(id).is_err())
                 || cli
                     .repo
@@ -1263,9 +1268,9 @@ fn check_report_flags(mut cli: Cli) -> Result<Cli, clap::Error> {
                     .as_ref()
                     .is_some_and(|p| p.as_os_str().is_empty())
                 || db.as_ref().is_some_and(|p| p.as_os_str().is_empty())
-                || repeated_long_option())
-        {
-            return Err(conflict("invalid_arguments", "parse-invalid"));
+            {
+                return Err(private(ErrorKind::InvalidValue));
+            }
         }
         *minify |= cli.minify_report;
         if *minify && !cli.json {
@@ -2078,10 +2083,10 @@ fn handle_run(
                 });
             let tasks = work_item_ids(task)?;
             if let Some(ref p) = parent {
-                validate_run_id(p).map_err(CliError::Validation)?;
+                validate_run_id(p).map_err(CliError::invalid_run_id)?;
             }
             if let Some(month) = &year_month {
-                validate_year_month(month).map_err(CliError::Validation)?;
+                validate_year_month(month).map_err(CliError::invalid_month)?;
             }
             let worktree = ActiveRunLock::acquire(cwd)?;
             if let Err(err) = worktree.require_idle() {
@@ -2836,7 +2841,7 @@ enum ActiveWrite {
 }
 
 fn check_active_month(active: &ActiveRun, month: Option<&str>) -> Result<(), CliError> {
-    validate_year_month(month.unwrap_or(&active.year_month)).map_err(CliError::Validation)?;
+    validate_year_month(month.unwrap_or(&active.year_month)).map_err(CliError::invalid_month)?;
     if month.is_some_and(|m| m != active.year_month) {
         return Err(CliError::Runtime(format!(
             "--year-month 与 {} 的活动指针不匹配",
@@ -4004,8 +4009,6 @@ fn handle_copilot(
             otel_file,
             run,
             year_month,
-            data_repo,
-            repo,
             events,
             repo_hook,
             output,
@@ -4016,8 +4019,6 @@ fn handle_copilot(
             InstallHooksOptions {
                 run,
                 year_month,
-                data_repo,
-                repo,
                 events,
                 repo_hook,
                 output,
@@ -4096,8 +4097,6 @@ fn hook_command(
 struct InstallHooksOptions {
     run: String,
     year_month: Option<String>,
-    data_repo: Option<PathBuf>,
-    repo: Option<String>,
     events: Vec<String>,
     repo_hook: bool,
     output: Option<PathBuf>,
@@ -4115,26 +4114,14 @@ fn install_copilot_hooks(
     let InstallHooksOptions {
         run,
         year_month,
-        data_repo,
-        repo,
         events,
         repo_hook,
         output,
         force,
         print,
     } = options;
-    for event in &events {
-        if !HOOK_EVENTS.contains(&event.as_str()) {
-            return Err(CliError::Validation(format!(
-                "未知 hook 事件 `{event}`；可用事件见 `copilot help hooks`"
-            )));
-        }
-    }
-    let events = if events.is_empty() {
-        vec!["sessionEnd".to_owned()]
-    } else {
-        events
-    };
+    let data_repo = cli.data_repo.as_deref();
+    let repo = cli.repo.as_deref();
     let path = if print {
         None
     } else if let Some(explicit) = output {
@@ -4178,8 +4165,8 @@ fn install_copilot_hooks(
             event.clone(),
             json!([{
                 "type": "command",
-                "bash": hook_command(otel_file, &run, year_month.as_deref(), data_repo.as_deref(), repo.as_deref(), quote_bash),
-                "powershell": hook_command(otel_file, &run, year_month.as_deref(), data_repo.as_deref(), repo.as_deref(), quote_powershell),
+                "bash": hook_command(otel_file, &run, year_month.as_deref(), data_repo, repo, quote_bash),
+                "powershell": hook_command(otel_file, &run, year_month.as_deref(), data_repo, repo, quote_powershell),
                 "timeoutSec": 60,
             }]),
         );
@@ -5308,7 +5295,7 @@ fn handle_ingest(
                 if located.located_stdin {
                     locate::Error::InvalidArguments.into()
                 } else {
-                    CliError::Validation(err)
+                    CliError::invalid_run_id(err)
                 }
             })?;
             if !matches!(adapter, CliAdapterKind::Codex)

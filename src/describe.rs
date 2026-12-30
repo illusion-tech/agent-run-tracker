@@ -62,6 +62,9 @@ pub(super) enum Access {
     SyncGit,
     Cache,
     Report,
+    TaskReport,
+    Compare,
+    Doctor,
     Validate,
     Publish,
 }
@@ -94,10 +97,13 @@ impl Access {
                 &["config", "worktree", "records", "sources"],
                 &["records", "local_state"],
             ),
-            Register => (&["config", "worktree", "records", "sources"], &["records"]),
+            Register => (
+                &["config", "worktree", "records", "sources"],
+                &["records", "local_state"],
+            ),
             Handoff => (
                 &["config", "worktree", "records", "sources"],
-                &["records", "pointer"],
+                &["records", "pointer", "local_state"],
             ),
             Source => (&["sources"], &[]),
             Inspect => (&["sources", "records", "worktree"], &[]),
@@ -106,12 +112,18 @@ impl Access {
                 &["config", "worktree", "records", "sources"],
                 &["records", "local_state"],
             ),
-            Evidence | Timeline => (&["records", "sources"], &["records"]),
+            Evidence => (&["records", "sources"], &["records", "local_state"]),
+            Timeline => (
+                &["records", "sources", "worktree"],
+                &["records", "local_state"],
+            ),
             Hooks => (&["config", "worktree"], &["hooks"]),
             Links => (&["config", "records", "sources"], &["links"]),
             Sync => (&["config", "records"], &["records"]),
             SyncGit => (&["config", "records", "git"], &["records", "git_objects"]),
-            Cache | Report | List => (&["config", "records"], &["cache"]),
+            Cache | Report | TaskReport | List => (&["config", "records"], &["cache"]),
+            Compare => (&["config", "records", "sources"], &["cache"]),
+            Doctor => (&["config", "records", "git"], &["cache"]),
             Validate => (&["config", "records", "git"], &[]),
             Publish => (
                 &["config", "records", "git"],
@@ -125,7 +137,9 @@ impl Access {
             }
             Links | Publish => effects["writes_if"] = json!({"absent":"dry_run"}),
             Hooks => effects["writes_if"] = json!({"absent":"print"}),
-            Report | List => effects["writes_if"] = json!({"configured":"db"}),
+            Report | TaskReport | Compare | Doctor | List => {
+                effects["writes_if"] = json!({"configured":"db"})
+            }
             _ => {}
         }
         if matches!(self, Publish) {
@@ -185,6 +199,8 @@ fn value_type(arg: &Arg) -> &'static str {
         "u64"
     } else if parser == TypeId::of::<u32>() {
         "u32"
+    } else if parser == TypeId::of::<usize>() || parser == TypeId::of::<std::num::NonZeroUsize>() {
+        "usize"
     } else if parser == TypeId::of::<i64>() {
         "i64"
     } else if parser == TypeId::of::<bool>() {
@@ -253,6 +269,12 @@ fn argument(command: &Command, arg: &Arg) -> Value {
         Some(Dependency::Requires(_)) => info["requires"] = json!(dependencies(command, arg)),
         Some(Dependency::Unless(id)) => info["required_unless_present"] = json!([id]),
         None => {}
+    }
+    if let Some(separator) = arg.get_value_delimiter() {
+        info["value_delimiter"] = json!(separator);
+    }
+    if arg.get_value_parser().type_id() == TypeId::of::<std::num::NonZeroUsize>() {
+        info["minimum"] = json!(1);
     }
     // Cross-level checks happen after parsing in check_report_flags.
     if matches!(id, "minify" | "minify_report") {
@@ -457,14 +479,32 @@ fn description(tree: &Command, command: &Command, path: &[String]) -> Value {
             Access::Inspect => {
                 result["optional_fields"] = json!({"selection":"string"});
                 result["variants"] = json!([
-                    {"if_present":"turns","fields":{"turns":"array","dry_run":"boolean"}},
-                    {"if_present":"primary_source","fields":{"metering":"object","selection":"string","dry_run":"boolean"}}
+                    {"if_none_present":["turns","primary_source"],
+                     "fields":{"identity":"object","range":"object","events":"integer",
+                         "requests":"integer","tools":"integer","redaction_violations":"array"}},
+                    {"if_present":"turns","fields":{"turns":"array"}},
+                    {"if_present":"primary_source","fields":{"metering":"object",
+                        "selection":"string","adapter":"string","run_id":"string"}}
                 ]);
                 value["constraints"] = inspect_constraints(tree, command);
             }
+            Access::TaskReport => {
+                value["constraints"] = crate::task_fields::constraints();
+                let full = result["fields"].take();
+                result["fields"] = json!({});
+                result["variants"] = json!([
+                    {"if_absent":"fields","fields":full},
+                    {"if_present":"fields","selected_by":"fields","fields":{}},
+                    {"if_present":"limit","fields":{"page":"object"}}
+                ]);
+            }
             Access::Hooks => {
-                result["variants"] =
-                    json!([{"if_present":"print","fields":{"hooks":"object","version":"integer"}}])
+                let installed = result["fields"].take();
+                result["fields"] = json!({});
+                result["variants"] = json!([
+                    {"if_absent":"print","fields":installed},
+                    {"if_present":"print","fields":{"hooks":"object","version":"integer"}}
+                ]);
             }
             _ => {}
         }
@@ -543,11 +583,17 @@ mod tests {
         // Dispatch-only conditions must never refer to an option that
         // disappeared from the parser, even when it was global or flattened.
         let exists = |id: &Value| args.iter().any(|a| a["id"] == *id);
-        for constraint in info["constraints"].as_array().into_iter().flatten() {
+        for constraint in info["constraints"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .chain(info["result"]["variants"].as_array().into_iter().flatten())
+        {
             for (key, value) in constraint.as_object().unwrap() {
                 let valid = match key.as_str() {
-                    "if_present" | "if_absent" => exists(value),
-                    "requires_explicit" | "if_any_present" | "conflicts_with" => {
+                    "if_present" | "if_absent" | "selected_by" | "unique_values" => exists(value),
+                    "requires_explicit" | "if_any_present" | "if_none_present"
+                    | "conflicts_with" | "requires_any" => {
                         value.as_array().unwrap().iter().all(exists)
                     }
                     "fields" => value.as_object().unwrap().values().all(Value::is_string),
@@ -779,12 +825,11 @@ mod tests {
                         a["requires"].as_array().unwrap().iter().all(|id| {
                             let dep = arguments.iter().find(|a| &a["id"] == id).unwrap();
                             present(id)
-                                || (a.get("only_for").is_none()
-                                    && dep["conflicts_with"]
-                                        .as_array()
-                                        .unwrap()
-                                        .iter()
-                                        .any(present))
+                                || dep["conflicts_with"]
+                                    .as_array()
+                                    .unwrap()
+                                    .iter()
+                                    .any(present)
                         }) && !a["conflicts_with"].as_array().unwrap().iter().any(present)
                     } else {
                         a["required"] == false && (unless.is_empty() || unless.iter().any(present))

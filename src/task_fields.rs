@@ -4,17 +4,20 @@
 use std::collections::HashSet;
 use std::num::NonZeroUsize;
 
+use crate::describe::Relations;
 use agent_run_tracker::store::TaskSummary;
+use clap::error::ErrorKind;
 use clap::{Args, ValueEnum};
 use serde_json::{Value, json};
 
 #[derive(Args)]
 pub(super) struct Projection {
-    #[arg(long, value_name = "FIELD,...", value_delimiter = ',', value_enum, action = clap::ArgAction::Set)]
+    #[arg(long, value_name = "FIELD,...", value_delimiter = ',', value_enum, action = clap::ArgAction::Set,
+        conflicts_with_all = ["pretty", "compact"])]
     fields: Vec<Field>,
-    #[arg(long)]
+    #[arg(long, needs = &["fields"])]
     limit: Option<NonZeroUsize>,
-    #[arg(long)]
+    #[arg(long, needs = &["limit"])]
     offset: Option<usize>,
 }
 
@@ -53,24 +56,44 @@ enum Field {
     CoverageWarnings,
 }
 
+const COLLECTIONS: [Field; 3] = [Field::Runs, Field::CoverageWarnings, Field::Members];
+const OVERLAP: [Field; 2] = [Field::MetricCoverage, Field::TokenCoverage];
+
+/// Use the same clap names and selection sets as the parser and projection.
+pub(super) fn constraints() -> Value {
+    let name = |field: Field| field.to_possible_value().unwrap().get_name().to_owned();
+    json!([
+        {"if_present":"fields","requires_explicit":["json"],
+         "unique_values":"fields","exclusive_values":{"fields":OVERLAP.map(name)}},
+        {"if_contains":{"fields":name(Field::Members)},"requires_explicit":["members"]},
+        {"if_present":"limit","requires_exactly_one":{"fields":COLLECTIONS.map(name)}}
+    ])
+}
+
 impl Projection {
     pub(super) fn requested(&self) -> bool {
         !self.fields.is_empty() || self.limit.is_some() || self.offset.is_some()
     }
 
-    pub(super) fn valid(&self, json: bool, members: bool) -> bool {
+    pub(super) fn check(&self, json: bool, members: bool) -> Result<(), ErrorKind> {
         use Field::*;
         let selected: HashSet<_> = self.fields.iter().copied().collect();
-        let collections = [Runs, CoverageWarnings, Members]
+        let collections = COLLECTIONS
             .iter()
             .filter(|field| selected.contains(field))
             .count();
-        json && !selected.is_empty()
-            && selected.len() == self.fields.len()
-            && !(selected.contains(&MetricCoverage) && selected.contains(&TokenCoverage))
-            && (members || !selected.contains(&Members))
-            && (self.limit.is_none() || collections == 1)
-            && (self.offset.is_none() || self.limit.is_some())
+        if !json || (!members && selected.contains(&Members)) {
+            return Err(ErrorKind::MissingRequiredArgument);
+        }
+        if selected.len() != self.fields.len() {
+            return Err(ErrorKind::InvalidValue);
+        }
+        if OVERLAP.iter().all(|field| selected.contains(field))
+            || (self.limit.is_some() && collections != 1)
+        {
+            return Err(ErrorKind::ArgumentConflict);
+        }
+        Ok(())
     }
 
     // Serialize only selected values, without a round trip through text or

@@ -365,6 +365,7 @@ fn a_run_of_a_long_session_is_imported_from_its_own_pages() {
         pages += 1;
     };
     assert_eq!(pages, 2, "{listed}");
+    crate::diagnostics::check_receipt(&["ingest", "inspect"], &["turns"], &listed);
     assert_eq!(
         listed,
         json!({

@@ -793,6 +793,8 @@ fn unconfirmed_records_are_no_evidence() {
     holder.lock().unwrap();
     let held = cli.art(&["ingest", "claude-code", "--file", &file]);
     assert!(!held.status.success(), "{held:?}");
+    assert_eq!(error_of(&held)["code"], "lock_held");
+    assert_eq!(error_of(&held)["retry"], "wait");
     assert_eq!(fs::read_to_string(&run_file).unwrap(), before);
     // A lock file that its holder left behind, as after a crash, holds
     // nothing.
@@ -2264,7 +2266,7 @@ fn defer_refuses_what_finalize_could_not_close() {
 #[test]
 fn an_ended_run_waits_for_no_finalize() {
     let cli = Cli::new();
-    let (run, _) = cli.start();
+    let (run, run_file) = cli.start();
     let file = cli.write(&[api("A-req", "2026-12-08T09:59:58.000Z")]);
     cli.ingest(&file, None);
     assert!(cli.defer(&[]).status.success());
@@ -2298,6 +2300,27 @@ fn an_ended_run_waits_for_no_finalize() {
     };
     assert!(end(&other).status.success());
     assert!(cli.deferred_record(&run).exists());
+    let before = fs::read(&run_file).unwrap();
+    // Block pending cleanup without touching the committed Run or its deferral.
+    let pending = cli.pending_record(&run);
+    fs::create_dir(&pending).unwrap();
+    for lang in ["en", "zh-CN"] {
+        let out = cli.art(&["--lang", lang, "run", "finalize", "--run", &run]);
+        assert_eq!(out.status.code(), Some(1));
+        let diag = error_of(&out);
+        assert_eq!(diag["code"], "deferred_cleanup_failed");
+        assert_eq!(diag["retry"], "verify_target");
+        assert_eq!(diag["outcome"], "partial");
+        assert_eq!(diag["run_id"], run);
+        assert_eq!(diag["events_written"], 0);
+        assert_eq!(
+            diag["steps"],
+            json!({"run_end":"already_done",
+            "pending_cleanup":"failed","deferred_cleanup":"not_started"})
+        );
+        assert_eq!(fs::read(&run_file).unwrap(), before);
+    }
+    fs::remove_dir(pending).unwrap();
     let closed = cli.json(&["run", "finalize", "--run", &run]);
     assert_eq!(closed["already_ended"], json!(true));
     assert!(!cli.deferred_record(&run).exists());
@@ -2434,6 +2457,44 @@ fn a_cutoff_cannot_take_back_written_usage() {
     assert!(!cli.deferred_record(&run).exists());
 }
 
+/// Windows lets another process read the record while preventing deletion.
+#[cfg(windows)]
+#[test]
+fn repeated_finalize_cleanup_reports_the_committed_end() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let cli = Cli::new();
+    let (run, run_file) = cli.start();
+    let file = cli.write(&unanswered());
+    cli.ingest(&file, None);
+    assert!(cli.defer(&[]).status.success());
+    let held = fs::File::options()
+        .read(true)
+        .share_mode(3)
+        .open(cli.deferred_record(&run))
+        .unwrap();
+    let finalize = ["run", "finalize", "--run", &run, "--allow-partial"];
+    let attempt = |step: &str| {
+        let out = cli.art(&finalize);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let diag = error_of(&out);
+        assert_eq!(diag["code"], "deferred_cleanup_failed");
+        assert_eq!(diag["retry"], "verify_target");
+        assert_eq!(diag["outcome"], "partial");
+        assert_eq!(diag["steps"]["run_end"], step);
+        assert_eq!(diag["steps"]["deferred_cleanup"], "failed");
+        assert_eq!(diag["run_id"], run);
+        diag
+    };
+    assert!(attempt("completed")["events_written"].as_u64().unwrap() > 0);
+    let before = fs::read(&run_file).unwrap();
+    let again = attempt("already_done");
+    assert_eq!(again["steps"]["pending_cleanup"], "completed");
+    assert_eq!(again["events_written"], 0);
+    drop(held);
+    assert_eq!(cli.json(&finalize)["already_ended"], true);
+    assert_eq!(fs::read(&run_file).unwrap(), before);
+}
+
 /// Only finalize ends a deferred Run as complete. Another end takes the
 /// lock of its record, fails while finalize holds it, and ends the Run only
 /// as partial or unknown.
@@ -2471,8 +2532,17 @@ fn run_end_yields_to_finalize() {
         .join(format!("{run}.lock"));
     let holder = fs::File::create(&lock).unwrap();
     holder.lock().unwrap();
-    let busy = end(&partial);
-    assert!(!busy.status.success(), "{busy:?}");
+    for busy in [
+        end(&partial),
+        cli.art(&["run", "finalize", "--run", &run]),
+        cli.art(&["--lang", "zh-CN", "run", "finalize", "--run", &run]),
+    ] {
+        assert_eq!(busy.status.code(), Some(1), "{busy:?}");
+        let diag = error_of(&busy);
+        assert_eq!(diag["code"], "lock_held");
+        assert_eq!(diag["retry"], "wait");
+        assert_eq!(diag["outcome"], "failed");
+    }
     assert!(!fs::read_to_string(&run_file).unwrap().contains("run_ended"));
     drop(holder);
     let ended = end(&partial);
