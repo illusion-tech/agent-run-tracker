@@ -133,6 +133,7 @@ impl TelemetryDb {
         &self,
         owner: &str,
         scope: &crate::attribution::Run,
+        changed_requests: &[&crate::execution::HostedMember],
     ) -> Result<(), String> {
         let facts = self.observations(owner, false)?;
         let meters = self.meter_facts(Some(owner))?;
@@ -141,6 +142,9 @@ impl TelemetryDb {
             _ => None,
         });
         let history = crate::outcomes::ChildHistories::read(outcomes.clone(), facts.iter())?;
+        if changed_requests.iter().any(|host| history.constrains(host)) {
+            return Err("conflicting_history".into());
+        }
         let runtime = scope.header.runtime.as_deref();
         if !meters.is_empty() {
             use rusqlite::OptionalExtension;

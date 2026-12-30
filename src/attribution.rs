@@ -434,6 +434,24 @@ impl Run {
         self.child_history || !self.native_attempts.is_empty()
     }
 
+    /// Compare against the first request, even if the host declaration
+    /// arrived after both versions. Only child history makes a mismatch
+    /// relevant, and its bindings determine which requests it covers.
+    pub(crate) fn changed_requests(&self, replays: &[&EventEnvelope]) -> Vec<&HostedMember> {
+        if !self.child_history {
+            return Vec::new();
+        }
+        replays
+            .iter()
+            .filter_map(|event| {
+                let id = &event.ingest_event_id;
+                let host = self.hosts.get(id)?;
+                let seed = self.seeds.get(id)?;
+                (seed.origin != record_digest(event)).then_some(host)
+            })
+            .collect()
+    }
+
     pub(crate) fn host(&self, id: &str) -> Option<&HostedMember> {
         let seed = self.seeds.get(id)?;
         if let Some((thread, _)) = seed.attempt.as_ref().and_then(|a| {

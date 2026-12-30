@@ -47,6 +47,10 @@ are described on their GitHub Release pages.
   remain readable without migration. Check for
   `guarded_import.native_child_history`, then preview the original log
   again using the [child's inclusive boundary](docs/sources/codex_desktop_jsonl.md#inherited-native-child-history).
+- In Rust, `TelemetryDb::ingest_events` now rejects a changed request
+  under an existing ID when the request belongs to an inherited child
+  or is a parent response the child copied. The entire batch rolls back.
+  Replaying the same evidence from a different producer remains valid.
 - Preview rejected threads again with the T3 identifiers unchanged.
   Existing references and replays of ordinary threads stay the same.
 - Single-turn and timeline imports reject `thread:delegated-task:` threads

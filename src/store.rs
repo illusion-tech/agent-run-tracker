@@ -1926,6 +1926,9 @@ impl TelemetryDb {
     /// A Desktop usage revision must match the original evidence except
     /// for the importing producer. A conflict on any revision, including one
     /// superseded by later evidence, aborts the batch with `conflicting_desktop_usage`.
+    /// For an inherited Codex child or a parent response it copied, a
+    /// repeated request ID must preserve the original evidence except for
+    /// the importing producer. A mismatch aborts the batch with `conflicting_history`.
     /// A direct and a hosted Claude compaction with the same request digest
     /// must have the same owning Run, including across committed batches.
     pub fn ingest_events(&mut self, events: &[EventEnvelope]) -> Result<usize, String> {
@@ -2060,6 +2063,7 @@ impl TelemetryDb {
     fn ingest_batch(&mut self, events: &[EventEnvelope]) -> Result<usize, String> {
         let mut inserted = 0usize;
         let mut scopes = BTreeMap::new();
+        let mut replays: BTreeMap<&str, Vec<&EventEnvelope>> = BTreeMap::new();
         let mut tools = tool_gaps::Batch::default();
         let mut hosted_tools = BTreeSet::new();
         // Only the calls this batch touched need refinement. Scanning every
@@ -2075,6 +2079,14 @@ impl TelemetryDb {
             .chain(events.iter().filter(|event| !starts(event)))
         {
             if !self.register_event(event)? {
+                // The binding or the child's history may arrive later in
+                // this batch. Retain every replay until the graph is complete.
+                if !self.defer_recompute
+                    && matches!(event.payload, EventPayload::RequestCompleted { .. })
+                    && event.source() == Some(DESKTOP_SOURCE)
+                {
+                    replays.entry(&event.run_id).or_default().push(event);
+                }
                 continue;
             }
             if starts(&event) {
@@ -2118,10 +2130,21 @@ impl TelemetryDb {
         }
         if !self.defer_recompute {
             for (id, scope) in &scopes {
+                let requests = replays.remove(id.as_str()).unwrap_or_default();
                 // A later declaration can also contradict an earlier attempt
                 // or a response previously witnessed in a child's history.
                 if hosted_tools.contains(id.as_str()) || scope.needs_native_checks() {
-                    self.check_native_bindings(id, scope)?;
+                    let changed = scope.changed_requests(&requests);
+                    self.check_native_bindings(id, scope, &changed)?;
+                }
+            }
+            // No newly inserted event loaded these Runs. Check their
+            // committed bindings without rewriting their projections.
+            for (id, requests) in replays {
+                let scope = self.member_scope(id)?;
+                let changed = scope.changed_requests(&requests);
+                if !changed.is_empty() {
+                    self.check_native_bindings(id, &scope, &changed)?;
                 }
             }
         }

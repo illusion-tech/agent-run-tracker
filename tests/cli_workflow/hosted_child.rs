@@ -1,5 +1,11 @@
 //! A03 with a copied, numbered parent history. All identities are synthetic.
 use super::*;
+use agent_run_tracker::{
+    observations::planner::PlannerUsage,
+    schema::{EventEnvelope, EventPayload, ExecutionFact},
+    store::TelemetryDb,
+    usage,
+};
 
 fn request(thread: &str, id: &str, input: u64, output: u64) -> Value {
     json!({"type":"token_usage_record","payload":{
@@ -368,15 +374,124 @@ fn a03_late_history_checks_all_native_readings_of_the_parent() {
     success(command(&w, &["validate"]));
 }
 
+fn events(w: &Workspace, id: &str) -> Vec<EventEnvelope> {
+    fs::read_to_string(w.runs().join(format!("{id}.jsonl")))
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect()
+}
+
+fn reject_replay(db: &mut TelemetryDb, batch: &[EventEnvelope]) {
+    let task = work_item("one");
+    let before = db.task_summary(&task).unwrap();
+    let error = db.ingest_events(batch).unwrap_err();
+    assert!(error.contains("conflicting_history"), "{error}");
+    assert_eq!(db.task_summary(&task).unwrap(), before);
+}
+
+#[test]
+fn a03_replayed_requests_must_match_the_inherited_history() {
+    let (w, id) = started("child-request-replay");
+    let mut rows = parent();
+    rows.push(request(SESSION, "private-uncopied", 23, 4));
+    let mut proof = cx(&id);
+    proof["to"] = json!(5);
+    proof["requests"].as_array_mut().unwrap().push(json!({
+        "position":5, "response_id":"private-uncopied"
+    }));
+    import(&w, &rows, &proof);
+    let root = events(&w, &id);
+    let (rows, proof) = child(&id, "child-1");
+    import(&w, &rows, &proof);
+    let all = events(&w, &id);
+    let request_with = |input| {
+        all.iter().find(|e| matches!(&e.payload,
+            EventPayload::RequestCompleted { usage, .. } if usage.input_tokens == Some(input)
+        )).unwrap().clone()
+    };
+
+    // A compatible cache disclosure is a separate reading, not a rewrite
+    // of the original request. Use it to check rollback and retry.
+    let mut more = parent();
+    more[1]["payload"]["usage"]["cached_input_tokens"] = json!(60);
+    import(&w, &more, &cx(&id));
+    let cache = events(&w, &id)
+        .into_iter()
+        .find(|e| {
+            matches!(
+                e.payload,
+                EventPayload::ExecutionEvidence {
+                    fact: ExecutionFact::PlannerUsage(_)
+                }
+            )
+        })
+        .unwrap();
+
+    let path = w.root.join("request-replay.db");
+    let mut db = TelemetryDb::open(&path).unwrap();
+    db.ingest_events(&all).unwrap();
+    drop(db);
+    let mut db = TelemetryDb::open(&path).unwrap();
+    let task = work_item("one");
+    let before = db.task_summary(&task).unwrap();
+    assert_eq!(db.ingest_events(&all).unwrap(), 0);
+    for input in [300, 30, 23] {
+        let mut replay = request_with(input);
+        let EventPayload::RequestCompleted { provenance, .. } = &mut replay.payload else {
+            unreachable!()
+        };
+        provenance.producer_instance_id = "another-producer".into();
+        assert_eq!(db.ingest_events(std::slice::from_ref(&replay)).unwrap(), 0);
+        let EventPayload::RequestCompleted { usage, .. } = &mut replay.payload else {
+            unreachable!()
+        };
+        usage.input_tokens = Some(500);
+        if input == 23 {
+            // Same Run and same parent, but this response was never copied.
+            assert_eq!(db.ingest_events(&[replay]).unwrap(), 0);
+            assert_eq!(db.task_summary(&task).unwrap(), before);
+            continue;
+        }
+
+        reject_replay(&mut db, std::slice::from_ref(&replay));
+        reject_replay(&mut db, &[cache.clone(), replay.clone()]);
+        reject_replay(
+            &mut db,
+            &[replay.clone(), request_with(input), cache.clone()],
+        );
+
+        // Exercise both orders with an empty database and with only the
+        // parent committed. The history itself can arrive after the replay.
+        for committed in [0, root.len()] {
+            for first in [false, true] {
+                let mut fresh = TelemetryDb::open_in_memory().unwrap();
+                fresh.ingest_events(&all[..committed]).unwrap();
+                let mut batch = all[committed..].to_vec();
+                batch.insert(if first { 0 } else { batch.len() }, replay.clone());
+                reject_replay(&mut fresh, &batch);
+                if committed > 0 && input == 300 {
+                    // The rejected batch must not leave a history behind.
+                    assert_eq!(
+                        fresh.ingest_events(std::slice::from_ref(&replay)).unwrap(),
+                        0
+                    );
+                }
+                assert_eq!(fresh.ingest_events(&all).unwrap(), all.len() - committed);
+            }
+        }
+    }
+    assert_eq!(db.ingest_events(std::slice::from_ref(&cache)).unwrap(), 1);
+    assert_eq!(db.ingest_events(&[cache]).unwrap(), 0);
+    assert_eq!(db.ingest_events(&all).unwrap(), 0);
+    assert_eq!(db.task_summary(&task).unwrap().total_tokens, Some(473));
+}
+
 #[test]
 fn a03_child_history_survives_incremental_projection_without_tools() {
     use agent_run_tracker::{
         identity::PublicAnchor,
-        observations::planner::PlannerUsage,
         outcomes::{Fact, fact},
-        schema::{EventEnvelope, EventPayload, ExecutionFact},
-        store::TelemetryDb,
-        usage,
     };
 
     let (w, id) = started("child-incremental");
@@ -384,14 +499,7 @@ fn a03_child_history_survives_incremental_projection_without_tools() {
     proof["to"] = json!(8);
     proof["requests"].as_array_mut().unwrap().truncate(1);
     import(&w, &rows, &proof);
-    let events = || {
-        fs::read_to_string(w.runs().join(format!("{id}.jsonl")))
-            .unwrap()
-            .lines()
-            .map(|s| serde_json::from_str::<EventEnvelope>(s).unwrap())
-            .collect::<Vec<_>>()
-    };
-    let first = events();
+    let first = events(&w, &id);
     let history = first
         .iter()
         .find_map(|e| match fact(e) {
@@ -416,7 +524,7 @@ fn a03_child_history_survives_incremental_projection_without_tools() {
     );
     assert_eq!(before, db.task_summary(&work_item("one")).unwrap());
     import(&w, &parent(), &cx(&id));
-    let mut combined = events();
+    let mut combined = events(&w, &id);
     db.ingest_events(&combined[first.len()..]).unwrap();
     let mut cold = TelemetryDb::open_in_memory().unwrap();
     cold.load_repo_dir(&w.data.join("data/v1/repos/demo"))
