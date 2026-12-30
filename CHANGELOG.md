@@ -9,6 +9,11 @@ are described on their GitHub Release pages.
 
 ### Highlights
 
+- **Confirm what you reviewed** (#202). Preview an ordinary import with its
+  destination and pass `--expect-selection` to reject changed evidence before
+  appending. Every changed publication now checks its reviewed files,
+  baseline, destination and merge options before pushing.
+
 - **Read selected task fields as JSON** (#209). Use
   `art --json report task "$task" --fields total_runs,total_tokens,metric_coverage.total_tokens`
   to check Run count, token bounds and gaps. Page through Run rows,
@@ -59,7 +64,13 @@ are described on their GitHub Release pages.
 - Check `timeline.pages.schema_version = 1` before using `--pages`.
   Existing v4 and v5 evidence still works. Planning requires no data
   migration or cache rebuild.
-- The guard is optional. Existing calls and stored data keep their
+- **Publishing scripts must change.** Review a fresh `publish --dry-run`
+  and pass the top-level `selection` as `--expect-scope` for every change.
+  Direct pushes must go to the same repository as the fetch URL. See
+  [compatibility](docs/compatibility.md) for Rust callers. Ordinary imports
+  retain their one-step mode. These checks need no data migration.
+
+- The `--expect-run` guard is optional. Existing calls and stored data keep their
   behavior. Update scripts that retry after a timeout to
   [reuse the saved ID and verify the original record](docs/cli-design.md#guard-a-write-to-the-active-run).
   Explicit `--run` continues to leave the pointer in place.

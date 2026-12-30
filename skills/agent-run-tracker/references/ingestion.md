@@ -427,7 +427,8 @@ requests or edit a published file in place.
 
 Before publishing, review the full file list, affected tasks and dependent
 Runs in `publish --dry-run`. Obtain permission for everything included.
-Confirm the approved `member_scope.selection` with `--expect-scope`.
+Confirm the approved top-level `selection` with `--expect-scope`.
+When present, `member_scope.selection` has the same value.
 If a dependency is absent, report it and keep the changes local until
 the dependency is available.
 
@@ -467,7 +468,9 @@ Reproduce historical comparisons from the original data and decisions.
    position of the work item independently; it often lies before `run start`.
    Keep the original file intact. Even a bounded preview can read earlier
    records, to establish context and a cumulative baseline.
-2. Run the `art --json ingest inspect` command of the source page. Require exit
+2. Run the `art --json ingest inspect` command of the source page. For a
+   standalone preview, omit `--data-repo`, `--repo`, `--run` and
+   `--year-month`. Keep the file, session and range options. Require exit
    `0`, `ok: true`, `dry_run: true`, no `redaction_violations` and a matching
    `identity.source`. Compare `range.requested` with the first and last
    positions observed. Check missing times, pending counts and incomplete tails.
@@ -483,17 +486,38 @@ Reproduce historical comparisons from the original data and decisions.
    left it pending: check the boundary and the pending evidence again. For a
    preview-only request, stop here.
 5. For authorized collection, [start or resume](../SKILL.md#start-or-resume) and
-   verify `art --json run status` before you write. If the source grew, preview
-   the final selection again. Import with the same reader, file, session,
-   execution ID, bounds and finalization options. For a direct import
-   that uses the active destination, add `--expect-run "$run"` to the
-   write command only. Use the [older writer procedure](../SKILL.md#record-and-verify)
-   if its help lacks the flag. Keep explicit `--run` for T3, Copilot,
-   verified process metering and saved Runs.
+   verify `art --json run status` before you write. For an ordinary file
+   import, preview again with explicit `--data-repo`, `--repo`, `--run` and
+   `--year-month`. Check the resulting Run-specific counts and keep the
+   returned `selection` locally as `$selection` for this file. Repeat the same
+   reader, file, session, execution ID, bounds and finalization options
+   with `--expect-selection`.
+6. For a direct import into the active Run, replace `--run "$run"` with
+   `--expect-run "$run"` on the write command only. Keep `--expect-selection`.
+   Use the [older writer procedure](../SKILL.md#record-and-verify) if the
+   command lacks the Run guard. Keep explicit `--run` for saved Runs, T3,
+   Copilot and verified process metering. Repeat any Copilot OTel `--session`
+   on both commands. Hosted and metered imports retain their evidence steps.
 
-After the import, verify the returned `run_id`, `events_written` and
+```sh
+art --json --repo "$repo" --data-repo "$data" ingest inspect mcode \
+  --run "$run" --year-month "$month" --file "$log" --since-ms "$start" --until-ms "$end"
+art --json --repo "$repo" --data-repo "$data" ingest mcode \
+  --expect-run "$run" --year-month "$month" --file "$log" --since-ms "$start" --until-ms "$end" \
+  --expect-selection "$selection"
+```
+
+On `stale_selection`, review the new evidence and confirm permission
+for any change. Never retry by removing the check. Out-of-range growth
+can leave a selection intact. Late results for selected calls and changes
+to a cumulative baseline can affect it. A standalone preview or a
+`--located-stdin` result supplies no direct confirmation. If the pinned
+CLI lacks this feature, report that limitation before relying on a preview.
+
+After the import, verify the returned `selection`, `run_id`, `events_written` and
 `events_skipped_duplicate`. Repeating the same import adds no events, even from a
-moved or copied log or under another producer.
+moved or copied log or under another producer. A moved or copied log needs
+a new preview because its path changed.
 
 On a retry or a later import, keep the same range, execution ID and finalization
 options. Never widen or drop the bounds of a shared session: without this Run's

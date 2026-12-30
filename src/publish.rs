@@ -30,6 +30,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::baseline::{check_against_base, extends, git, git_text, records};
 use crate::layout::{ReadLayout, is_pr_source, repo_sources, repos_dir};
@@ -69,6 +70,7 @@ pub enum MergeMethod {
 }
 
 /// One publication.
+#[derive(Clone)]
 pub struct Request<'a> {
     /// The data root, the directory that holds `data/v1`.
     pub root: &'a Path,
@@ -217,6 +219,8 @@ pub struct PullRequestReport {
 /// What a publication did, or would do in a dry run.
 #[derive(Clone, Debug, Serialize)]
 pub struct Report {
+    /// Pass this reviewed dry-run value to [`publish_scoped`] for any change.
+    pub selection: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub member_scope: Option<MemberScope>,
     pub dataset: String,
@@ -317,7 +321,9 @@ struct Repo {
     prefix: String,
 }
 
-/// Publish `request`. Validation errors are rule violations of the records
+/// Preview a publication or check an unchanged unit. To send a changed
+/// candidate, confirm the preview with [`publish_scoped`].
+/// Validation errors are rule violations of the records
 /// or of the request; runtime errors come from Git, the forge or the disk.
 /// An error after the push carries the report of what was done.
 pub fn publish(request: &Request<'_>, forge: &mut dyn Forge) -> Result<Report, PublishError> {
@@ -334,8 +340,8 @@ pub fn publish_watched(
     publish_scoped(request, forge, watch, None)
 }
 
-/// Confirm the whole-file member scope returned by a dry run. The base,
-/// publication unit and exact file bytes must still match the preview.
+/// Confirm the whole-file scope returned by a dry run. Every changed unit
+/// requires the reviewed selection before a push or a forge operation.
 pub fn publish_scoped(
     request: &Request<'_>,
     forge: &mut dyn Forge,
@@ -368,16 +374,8 @@ pub fn publish_scoped(
 
     let repo = open_repo(request.root)?;
     let top = &repo.top;
-    let remote_url = git_text(top, &["remote", "get-url", request.remote])
-        .map_err(|err| runtime(format!("数据仓没有远端 `{}`: {err}", request.remote)))?
-        .trim()
-        .to_owned();
-    if request.via == Via::Pr {
-        // The forge is asked about the repository of the fetch URL: Git
-        // must fetch from it and push to it and no other, at an endpoint
-        // that the forge reaches too.
-        check_push_targets(top, request.remote, &remote_url)?;
-    }
+    let destination = Destination::read(top, request)?;
+    let remote_url = &destination.fetch;
     let base_branch = match request.base_branch {
         Some(branch) => branch.to_owned(),
         None => default_branch(top, request.remote)?,
@@ -397,7 +395,7 @@ pub fn publish_scoped(
     // lands after them makes the push below fail, instead of being
     // replaced by files read before it.
     let tracking = |name: &str| format!("refs/remotes/{}/{name}", request.remote);
-    let (base, base_current, lease) = if request.dry_run {
+    let (base, base_current) = if request.dry_run {
         // A dry run writes nothing, not even a remote-tracking branch.
         let local = rev_parse(top, &tracking(&base_branch)).ok_or_else(|| {
             runtime(format!(
@@ -407,17 +405,20 @@ pub fn publish_scoped(
         })?;
         let remote = remote_branch(top, request.remote, &base_branch)?;
         let current = remote.as_deref() == Some(local.as_str());
-        (local, Some(current), None)
+        (local, Some(current))
     } else {
         let base = fetch(top, request.remote, &base_branch, &tracking(&base_branch))?;
-        let lease = match request.via {
-            Via::Push => None,
-            Via::Pr => Some(match remote_branch(top, request.remote, &branch)? {
-                Some(_) => Some(fetch(top, request.remote, &branch, &tracking(&branch))?),
-                None => None,
-            }),
-        };
-        (base, None, lease)
+        (base, None)
+    };
+    let unit_head = if request.via == Via::Pr {
+        match remote_branch(top, request.remote, &branch)? {
+            Some(_) if !request.dry_run => {
+                Some(fetch(top, request.remote, &branch, &tracking(&branch))?)
+            }
+            head => head,
+        }
+    } else {
+        None
     };
     // CI checks the files with the release pinned where they land.
     let art_pin = watch
@@ -450,8 +451,9 @@ pub fn publish_scoped(
     }
     // The head of the branch of the unit when it already holds every file.
     let mut current_head = None;
-    if violations.is_empty()
-        && let Some(Some(head)) = &lease
+    if !request.dry_run
+        && violations.is_empty()
+        && let Some(head) = &unit_head
     {
         let (missing, current) = check_branch(top, &base, head, &branch, &selected)?;
         violations.extend(missing);
@@ -469,23 +471,36 @@ pub fn publish_scoped(
         Unit::Task(task) => (Some(task.clone()), None),
         Unit::Run(run) => (None, Some(run.clone())),
     };
-    let member_scope = members::review(
+    // A successful PR push changes the lease itself. Only when check_branch
+    // proved that no push is needed can we replay a confirmation with its
+    // original lease. Still bind the entire candidate and all forge options.
+    let reviewed_head = if current_head.is_some() {
+        expect_scope
+            .and_then(|s| s.split_once('.'))
+            .map(|(_, head)| head)
+            .filter(|head| {
+                matches!(head.len(), 40 | 64) && head.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+    } else {
+        unit_head.as_deref()
+    };
+    let selection = destination.selection(
         request,
-        &repo,
+        &base_branch,
         &base,
-        (&remote_url, &base_branch),
+        &branch,
+        reviewed_head,
         &selected,
-    )?;
+    );
+    let member_scope = members::review(request, &repo, &base, &selected, &selection)?;
     if !request.dry_run
         && files.iter().any(|f| f.status != FileStatus::Unchanged)
-        && member_scope.as_ref().map(|s| s.selection.as_str()) != expect_scope
+        && Some(selection.as_str()) != expect_scope
     {
-        return Err(WriteError::Validation(
-            "member_scope_changed: --dry-run / --expect-scope".into(),
-        )
-        .into());
+        return Err(scope_changed(member_scope.is_some()).into());
     }
     let mut report = Report {
+        selection,
         member_scope,
         dataset: request.dataset.to_owned(),
         task,
@@ -512,14 +527,14 @@ pub fn publish_scoped(
         // only reads back the pull request of a branch that already holds
         // these files needs none.
         let write = current_head.is_none() || request.auto_merge;
-        forge.check(&remote_url, write).map_err(runtime)?;
+        forge.check(remote_url, write).map_err(runtime)?;
         if request.auto_merge {
-            forge.check_auto_merge(&remote_url).map_err(runtime)?;
+            forge.check_auto_merge(remote_url).map_err(runtime)?;
         }
         // A push to a branch that already exists changes every open pull
         // request from it, into whatever base.
-        if current_head.is_none() && matches!(lease, Some(Some(_))) {
-            check_open_before_update(request, forge, &remote_url, &branch, &base_branch)?;
+        if current_head.is_none() && unit_head.is_some() {
+            check_open_before_update(request, forge, remote_url, &branch, &base_branch)?;
         }
     }
 
@@ -534,14 +549,19 @@ pub fn publish_scoped(
         Some(head) => head,
         None => {
             let commit = commit_files(&repo, &base, &selected, &report.files, &title, &body)?;
+            // Validation and forge checks can take time. Do not let a
+            // reconfigured remote redirect the reviewed commit.
+            if Destination::read(top, request)? != destination
+                || remote_branch(top, request.remote, &base_branch)?.as_deref() != Some(&base)
+            {
+                return Err(scope_changed(report.member_scope.is_some()).into());
+            }
             push(
                 top,
                 request.remote,
                 &commit,
                 &branch,
-                lease
-                    .as_ref()
-                    .map(|head| head.as_deref().unwrap_or_default()),
+                (request.via == Via::Pr).then_some(unit_head.as_deref().unwrap_or_default()),
             )?;
             report.published = true;
             commit
@@ -552,7 +572,7 @@ pub fn publish_scoped(
         open_pull_request(
             request,
             forge,
-            &remote_url,
+            remote_url,
             &branch,
             &commit,
             &title,
@@ -713,24 +733,103 @@ fn check_open_before_update(
 /// The reason of [`check_open_before_update`], which `i18n` reads back.
 const OPEN_PR_MERGES: &str = "它的打开的 PR 会自行合并或无法确认。--auto-merge 只授权合入本次基线分支的那个 PR，不授权合入其他分支的 PR，也不能代替读不到的合并队列。请先在 GitHub 上关闭自动合并或移出合并队列；新记录可以随本次基线的 PR 合并时再加 --auto-merge；读不到合并队列时请在能用 GraphQL 的环境中发布：";
 
+fn scope_changed(members: bool) -> WriteError {
+    let code = if members {
+        "member_scope_changed"
+    } else {
+        "publication_scope_changed"
+    };
+    WriteError::Validation(format!("{code}: --dry-run / --expect-scope"))
+}
+
+/// Keep the effective URLs private. Git can resolve multiple push URLs
+/// independently of the fetch URL, including for a direct push.
+#[derive(PartialEq, Eq)]
+struct Destination {
+    // Relative file remotes are resolved from the local Git worktree.
+    top: PathBuf,
+    fetch: String,
+    pushes: String,
+}
+
+impl Destination {
+    fn read(top: &Path, request: &Request<'_>) -> Result<Self, WriteError> {
+        let remote = request.remote;
+        let fetch = git_text(top, &["remote", "get-url", remote])
+            .map_err(|err| WriteError::Runtime(format!("数据仓没有远端 `{remote}`: {err}")))?
+            .trim_end_matches(['\r', '\n'])
+            .to_owned();
+        let pushes =
+            git_text(top, &["remote", "get-url", "--push", "--all", remote]).map_err(|err| {
+                WriteError::Runtime(format!("无法读取远端 `{remote}` 的推送地址: {err}"))
+            })?;
+        if fetch.is_empty() || pushes.trim().is_empty() {
+            return Err(WriteError::Validation("missing_member_destination".into()));
+        }
+        if request.via == Via::Pr {
+            check_push_targets(remote, &fetch, &pushes)?;
+        } else if pushes.lines().any(|url| !same_repository(url, &fetch)) {
+            return Err(WriteError::Validation("member_destination_mismatch".into()));
+        }
+        Ok(Self {
+            top: real_path(top)?,
+            fetch,
+            pushes,
+        })
+    }
+
+    fn selection(
+        &self,
+        request: &Request<'_>,
+        base_branch: &str,
+        base: &str,
+        branch: &str,
+        unit_head: Option<&str>,
+        files: &[Selected],
+    ) -> String {
+        let mut hash = Sha256::new();
+        hash.update(
+            serde_json::to_vec(&(
+                "art-publication-v2",
+                request.dataset,
+                unit_name(&request.unit),
+                (request.remote, &self.fetch, &self.pushes),
+                (base_branch, base, branch, unit_head),
+                (request.via, request.auto_merge, request.merge_method),
+            ))
+            .expect("publication scope"),
+        );
+        hash.update(Sha256::digest(self.top.as_os_str().as_encoded_bytes()));
+        // select() sorted these snapshots by logical path. Include unchanged
+        // files too, including those already on the base through a shared Run.
+        for file in files {
+            hash.update(Sha256::digest(file.rel.as_bytes()));
+            hash.update(Sha256::digest(file.git_path.as_bytes()));
+            hash.update(Sha256::digest(&file.bytes));
+        }
+        let digest = hash.finalize();
+        match unit_head {
+            Some(head) => format!("sel_{digest:x}.{head}"),
+            None => format!("sel_{digest:x}"),
+        }
+    }
+}
+
 /// `remote_url` and every URL that `git push <remote>` pushes to must be
 /// at an endpoint the forge can be shown to share, and every push URL must
 /// name the repository of `remote_url`, as written or as the same GitHub
 /// repository at the same endpoint. The message names the URLs without
 /// what could authenticate.
-fn check_push_targets(top: &Path, remote: &str, remote_url: &str) -> Result<(), WriteError> {
-    let urls = git_text(top, &["remote", "get-url", "--push", "--all", remote])
-        .map_err(|err| WriteError::Runtime(format!("无法读取远端 `{remote}` 的推送地址: {err}")))?;
+fn check_push_targets(remote: &str, remote_url: &str, urls: &str) -> Result<(), WriteError> {
     let unsupported = std::iter::once(remote_url)
-        .chain(urls.lines().map(str::trim))
+        .chain(urls.lines())
         .find(|url| unsupported_endpoint(url));
     if let Some(url) = unsupported {
         return Err(WriteError::Runtime(endpoint_unsupported(url)));
     }
     let others: Vec<String> = urls
         .lines()
-        .map(str::trim)
-        .filter(|url| !url.is_empty() && !same_repository(url, remote_url))
+        .filter(|url| !same_repository(url, remote_url))
         .map(shown_url)
         .collect();
     if others.is_empty() {

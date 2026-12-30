@@ -2162,6 +2162,17 @@ or several Runs never double-counts.
 Within one source and source anchor, an adapter describes each piece of
 upstream usage by one record only.
 
+For a [confirmed direct import](cli-design.md#confirm-a-direct-import),
+the preview and writer use the same target-aware projection. Its local
+digest includes the resolved file and dataset identities, Run declarations,
+source selectors, actual boundaries, pending state and sorted event digests
+with producer identity removed. Codex Desktop binds the cumulative prefix
+through the upper bound. Claude Code session events bind the baseline and
+final readings of each selected turn. The writer takes the lock before reading
+the source, compares the projection and stages those events. Registration,
+cross-Run checks, duplicate handling and the redaction gate still run.
+Local digests and private inputs never become events.
+
 ### 6.7 Schema Version and Existing Data
 
 ART reads and writes `schema_version = 3` for Run records and ships no
@@ -2548,6 +2559,14 @@ The bytes that were selected are the bytes that are compared, checked and
 committed. A file is checked at its path through the layout, and compared and
 committed at the path that Git tracks. The two differ where a section links to
 an archive.
+
+Every changed publication must match its dry-run selection. One digest
+covers both paths and the bytes of every selected file in logical path
+order, plus the resolved baseline and destination, dataset, unit, merge
+options and the PR branch head, including an absent branch. Member graph
+checks add constraints to this same selection. The
+writer rechecks the remote and baseline before pushing. The selection
+establishes neither approval nor validity of the resulting repository.
 
 ### Baseline Checks
 

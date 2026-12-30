@@ -110,7 +110,7 @@ pub struct Parsed {
 type Counts = [u64; 4];
 
 /// The running total of one model since the session began.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize)]
 struct Total {
     counts: Counts,
     thinking: Option<u64>,
@@ -682,11 +682,12 @@ fn turn_end(uuid: &str, body: &Value) -> Result<TurnEnd, String> {
 }
 
 /// What the running totals were before a turn.
-enum Baseline {
+#[derive(Clone, Copy, serde::Serialize)]
+enum Baseline<'a> {
     /// The stretch does not reach back that far.
     Missing,
     Known {
-        totals: Totals,
+        totals: &'a Totals,
         /// Whether usage that belongs to no turn at hand can lie between this
         /// reading and the next: a result after it stated no totals.
         stale: bool,
@@ -884,6 +885,7 @@ struct Turn<'a> {
     /// Whether the window begins with the `init` of this very turn, so that it
     /// holds no event of the turn before.
     begins: bool,
+    baseline: Baseline<'a>,
     growth: Growth,
 }
 
@@ -925,7 +927,7 @@ fn split(events: &[Event]) -> Split<'_> {
                 out.interrupted.extend(turn.began_ms);
             }
             baseline = Baseline::Known {
-                totals: end.totals.clone(),
+                totals: &end.totals,
                 stale: false,
             };
             // The next turn can seem to start before this result, because the
@@ -938,6 +940,7 @@ fn split(events: &[Event]) -> Split<'_> {
         let in_time = turn
             .began_ms
             .is_some_and(|began| began >= started_at_ms.saturating_sub(RECEIPT_MS));
+        let previous = baseline;
         let growth = grown(&mut baseline, &turn, end, in_time);
         // The engine also writes results that end no turn, such as when it
         // starts. Nothing of a Run happened before one.
@@ -955,6 +958,7 @@ fn split(events: &[Event]) -> Split<'_> {
             started_at_ms,
             ended_at_ms: event.at_ms,
             after_ms: before,
+            baseline: previous,
             growth,
         });
     }
@@ -1159,6 +1163,10 @@ pub fn parse(
             if !filter.selects(turn.started_at_ms) {
                 continue;
             }
+            parsed.preview.counter_evidence.push(PublicAnchor::derive(
+                "art-claude-turn-counters-v1",
+                &serde_json::to_string(&(turn.baseline, &turn.end.totals)).expect("turn counters"),
+            ));
             let readings = readings(&turn, &mut parsed.diagnostics)?;
             let Turn {
                 window,
@@ -1260,7 +1268,7 @@ fn check_engine(stretches: &[Stretch]) -> Result<(), String> {
 /// How the totals grew in a turn, moving the baseline to its end. `in_time`
 /// tells whether the turn has an `init` at its start.
 fn grown<'a>(
-    baseline: &mut Baseline,
+    baseline: &mut Baseline<'a>,
     turn: &Window<'a>,
     end: &'a TurnEnd,
     in_time: bool,
@@ -1276,7 +1284,7 @@ fn grown<'a>(
     let previous = std::mem::replace(
         baseline,
         Baseline::Known {
-            totals: end.totals.clone(),
+            totals: &end.totals,
             stale: false,
         },
     );
@@ -1296,7 +1304,7 @@ fn grown<'a>(
     let Some(main) = known.filter(|_| end.unlisted() || turn.matches(end)) else {
         return Growth::Unproven;
     };
-    let since = growth(&end.totals, &then);
+    let since = growth(&end.totals, then);
     // Totals that equal the turn's own usage count nothing from before it. If
     // they had counted something before, the session's totals began again.
     let from_zero = !end.own.is_zero() && counts_of(&end.totals, &main) == end.own.counts;

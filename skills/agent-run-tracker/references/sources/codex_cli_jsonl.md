@@ -18,7 +18,8 @@ for every preview and import of the same output, and never for another one, even
 in the same thread. Only its digest is published.
 
 ```sh
-art --json ingest inspect codex --file "$log" --execution-id "$exec"
+art --json --repo "$repo" --data-repo "$data" ingest inspect codex \
+  --run "$run" --year-month "$month" --file "$log" --execution-id "$exec"
 ```
 
 `identity.source` must be `codex_cli_jsonl`. The range unit and the engine
@@ -26,7 +27,9 @@ version are null. The ordinal bounds and `--finalize` belong to Codex Desktop
 and are refused here.
 
 ```sh
-art --json ingest codex --file "$log" --execution-id "$exec"
+art --json --repo "$repo" --data-repo "$data" ingest codex \
+  --run "$run" --year-month "$month" --file "$log" --execution-id "$exec" \
+  --expect-selection "$selection"
 ```
 
 Codex CLI 0.179.0 counted local summarization but omitted remote compaction

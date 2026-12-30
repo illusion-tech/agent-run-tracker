@@ -30,6 +30,9 @@ pub struct Evidence {
     pub positions: Option<(u64, u64)>,
     pub times: Option<(i64, i64)>,
     pub missing_times: usize,
+    /// Local fingerprints of cumulative readings used by selected turns.
+    /// A replay can have the same delta with a different baseline.
+    pub counter_evidence: Vec<crate::identity::PublicAnchor>,
 }
 
 fn include<T: Copy + Ord>(bounds: &mut Option<(T, T)>, value: T) {

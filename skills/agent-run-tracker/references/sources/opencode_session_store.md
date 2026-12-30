@@ -10,7 +10,8 @@ and the last message of this Run. Both ends are inclusive, and the tool calls of
 a message follow it.
 
 ```sh
-art --json ingest inspect opencode --file "$store" --source-anchor "$session" --from-seq "$first" --to-seq "$last"
+art --json --repo "$repo" --data-repo "$data" ingest inspect opencode \
+  --run "$run" --year-month "$month" --file "$store" --source-anchor "$session" --from-seq "$first" --to-seq "$last"
 ```
 
 | Field | Check |
@@ -21,7 +22,9 @@ art --json ingest inspect opencode --file "$store" --source-anchor "$session" --
 | `forked_session`, `copied_history` | A fork repeats messages of its original session. They are not published, because they belong to the Run of that session. |
 
 ```sh
-art --json ingest opencode --file "$store" --source-anchor "$session" --from-seq "$first" --to-seq "$last"
+art --json --repo "$repo" --data-repo "$data" ingest opencode \
+  --run "$run" --year-month "$month" --file "$store" --source-anchor "$session" --from-seq "$first" --to-seq "$last" \
+  --expect-selection "$selection"
 ```
 
 A pending message or call is not published. Import the same range again after it

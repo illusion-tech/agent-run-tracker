@@ -81,13 +81,13 @@ fn exact_fields<'a>(observed: &NormalizedUsage, gaps: impl IntoIterator<Item = &
     exact
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 enum Source {
     Response,
     Snapshot,
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize)]
 struct Evidence {
     ordinal: u64,
     observed: Fields,
@@ -384,6 +384,15 @@ pub(super) struct Totals {
 }
 
 impl Totals {
+    pub(super) fn prefix(&self, last: u64) -> crate::identity::PublicAnchor {
+        let end = self.evidence.partition_point(|ev| ev.ordinal <= last);
+        crate::identity::PublicAnchor::derive(
+            "art-desktop-counter-evidence-v1",
+            &serde_json::to_string(&(self.zero_origin, &self.evidence[..end]))
+                .expect("counter evidence"),
+        )
+    }
+
     /// Remote compaction has a response but leaves the context counter
     /// unchanged. Local summarization can advance it like a normal response.
     /// Require matching response identity (checked by the caller) and flat

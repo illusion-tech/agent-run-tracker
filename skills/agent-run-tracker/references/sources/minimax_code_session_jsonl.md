@@ -14,7 +14,8 @@ and the last request of this Run. Both ends are inclusive. The tool calls that a
 request announced follow it, even when their results are later.
 
 ```sh
-art --json ingest inspect mcode --file "$log" --since-ms "$start" --until-ms "$end"
+art --json --repo "$repo" --data-repo "$data" ingest inspect mcode \
+  --run "$run" --year-month "$month" --file "$log" --since-ms "$start" --until-ms "$end"
 ```
 
 | Field | Check |
@@ -27,10 +28,13 @@ art --json ingest inspect mcode --file "$log" --since-ms "$start" --until-ms "$e
 | `incomplete_tail` | `true` while the last line is being written. Preview again when it is complete. |
 
 ```sh
-art --json ingest mcode --file "$log" --since-ms "$start" --until-ms "$end"
+art --json --repo "$repo" --data-repo "$data" ingest mcode \
+  --run "$run" --year-month "$month" --file "$log" --since-ms "$start" --until-ms "$end" \
+  --expect-selection "$selection"
 ```
 
-Import the same range again when pending calls have ended. Add `--finalize` to
+Review the same range again when pending calls have ended and confirm its
+new [selection](../ingestion.md#inspect-before-writing). Add `--finalize` to
 both commands only after the session has ended.
 
 An import can be repeated safely. A log that grows, is rebuilt by a compaction

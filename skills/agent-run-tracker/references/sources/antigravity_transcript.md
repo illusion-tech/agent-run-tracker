@@ -31,7 +31,8 @@ response follow it. To select by the creation time of the responses, use
 two Runs must not overlap.
 
 ```sh
-art --json ingest inspect antigravity --file "$log" --from-step "$first" --to-step "$last"
+art --json --repo "$repo" --data-repo "$data" ingest inspect antigravity \
+  --run "$run" --year-month "$month" --file "$log" --from-step "$first" --to-step "$last"
 ```
 
 Compare `range.first_step` and `range.last_step` with the saved steps. While the
@@ -40,7 +41,9 @@ transcript grows, a last response without all its tool results is deferred, so
 version.
 
 ```sh
-art --json ingest antigravity --file "$log" --from-step "$first" --to-step "$last"
+art --json --repo "$repo" --data-repo "$data" ingest antigravity \
+  --run "$run" --year-month "$month" --file "$log" --from-step "$first" --to-step "$last" \
+  --expect-selection "$selection"
 ```
 
 Import the same range again to collect a deferred response. Add `--finalize` to

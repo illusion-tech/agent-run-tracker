@@ -17,7 +17,8 @@ select a request by the `event.timestamp` of its `api_request` event, which is
 when the request ended, not when it started.
 
 ```sh
-art --json ingest inspect claude-code-otel --file "$log" --source-anchor "$session" --since-ms "$start" --until-ms "$end"
+art --json --repo "$repo" --data-repo "$data" ingest inspect claude-code-otel \
+  --run "$run" --year-month "$month" --file "$log" --source-anchor "$session" --since-ms "$start" --until-ms "$end"
 ```
 
 Check the request bounds of the preview against those event timestamps. The
@@ -25,7 +26,9 @@ engine version comes from the event attribute `app.version`. A resource's
 `service.version` can be the version of another application.
 
 ```sh
-art --json ingest claude-code-otel --file "$log" --source-anchor "$session" --since-ms "$start" --until-ms "$end"
+art --json --repo "$repo" --data-repo "$data" ingest claude-code-otel \
+  --run "$run" --year-month "$month" --file "$log" --source-anchor "$session" --since-ms "$start" --until-ms "$end" \
+  --expect-selection "$selection"
 ```
 
 A tool whose request is not in the file counts in `pending_tools` like any other

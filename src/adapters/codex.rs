@@ -224,6 +224,17 @@ pub struct Diagnostics {
 }
 
 impl Diagnostics {
+    /// Local comparison of the counter readings and response evidence up
+    /// through a selected Desktop range, including its cumulative baseline.
+    /// A difference can be material even when the projected delta is equal.
+    pub fn counter_evidence(&self, filter: &DesktopFilter) -> Option<PublicAnchor> {
+        Some(
+            self.desktop_totals
+                .as_ref()?
+                .prefix(filter.to_ordinal.unwrap_or(u64::MAX)),
+        )
+    }
+
     /// Check usage already published for the same upstream source before appending.
     /// Only the current Run can replay an already published event.
     ///

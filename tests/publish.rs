@@ -13,7 +13,7 @@ use std::process::Command;
 use agent_run_tracker::pin::{LocalBuild, PinCheck, PinStatus};
 use agent_run_tracker::publish::{
     FileKind, FileStatus, Forge, MergeMethod, MergeState, PinWatch, PublishError, PullRequest,
-    Report, Request, Unit, Via, publish, publish_watched,
+    Report, Request, Unit, Via, publish_scoped,
 };
 use agent_run_tracker::schema::{
     Completeness, EVENT_SCHEMA_VERSION, EventEnvelope, EventPayload, MetricMode, MetricScope,
@@ -21,6 +21,28 @@ use agent_run_tracker::schema::{
 };
 use agent_run_tracker::write::{WriteError, write_pr_sync_file, write_task_closure_file};
 use support::{append, linked, message, run, run_file, started, task};
+
+// Exercise the complete preview / confirm flow in the existing forge,
+// validation and race tests. Only the confirmation receives the pin watch.
+fn publish(request: &Request<'_>, forge: &mut dyn Forge) -> Result<Report, PublishError> {
+    publish_watched(request, forge, None)
+}
+
+fn publish_watched(
+    request: &Request<'_>,
+    forge: &mut dyn Forge,
+    watch: Option<PinWatch<'_>>,
+) -> Result<Report, PublishError> {
+    if request.dry_run {
+        return agent_run_tracker::publish::publish_watched(request, forge, watch);
+    }
+    let preview = Request {
+        dry_run: true,
+        ..request.clone()
+    };
+    let review = agent_run_tracker::publish::publish(&preview, forge)?;
+    publish_scoped(request, forge, watch, Some(&review.selection))
+}
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
@@ -407,6 +429,153 @@ fn failed_after_push(result: Result<Report, PublishError>) -> (String, Report) {
         }) => (message, *report),
         other => panic!("expected a runtime error with a report, got {other:?}"),
     }
+}
+
+#[test]
+fn every_changed_publication_needs_the_reviewed_files_and_destination() {
+    use agent_run_tracker::publish::publish as unconfirmed;
+    let repo = Repo::new("publish-selection");
+    let id = repo.ended_run(1, &[1, 2]);
+    let run = repo.request(Unit::Run(id.clone()), Via::Push);
+    let shared = repo.request(Unit::Task(task(1)), Via::Push);
+    let pr = Request {
+        via: Via::Pr,
+        ..shared.clone()
+    };
+    let auto = Request {
+        auto_merge: true,
+        ..pr.clone()
+    };
+    let preview = |request: &Request<'_>| {
+        let dry = Request {
+            dry_run: true,
+            ..request.clone()
+        };
+        let review = unconfirmed(&dry, &mut FakeForge::default()).unwrap();
+        assert!(review.member_scope.is_none());
+        assert!(review.selection.starts_with("sel_"));
+        review.selection
+    };
+    let refuse = |request: &Request<'_>, selection: &str| {
+        let mut forge = FakeForge::default();
+        let before = repo.remote_refs();
+        let err = validation(publish_scoped(request, &mut forge, None, Some(selection)));
+        assert!(err.contains("publication_scope_changed"), "{err}");
+        assert!(forge.calls.is_empty());
+        assert_eq!(before, repo.remote_refs());
+    };
+    assert!(
+        validation(unconfirmed(&run, &mut FakeForge::default()))
+            .contains("publication_scope_changed")
+    );
+    let first = preview(&run);
+    let task_scope = preview(&shared);
+    refuse(&shared, &first);
+    refuse(&pr, &task_scope);
+    refuse(&auto, &preview(&pr));
+    refuse(
+        &Request {
+            merge_method: Some(MergeMethod::Rebase),
+            ..auto.clone()
+        },
+        &preview(&auto),
+    );
+    git(&repo.remote, &["branch", "other", "main"]);
+    refuse(
+        &Request {
+            base_branch: Some("other"),
+            ..run.clone()
+        },
+        &first,
+    );
+
+    // An identical clone at the identical base, under the same remote name.
+    let other = repo.dir.join("other.git");
+    git(
+        &repo.dir,
+        &[
+            "clone",
+            "--bare",
+            repo.remote.to_str().unwrap(),
+            other.to_str().unwrap(),
+        ],
+    );
+    let refs = git(&other, &["for-each-ref"]);
+    let redirect = |dest: &Path| {
+        git(
+            &repo.data,
+            &["remote", "set-url", "origin", dest.to_str().unwrap()],
+        );
+    };
+    redirect(&other);
+    refuse(&run, &first);
+    redirect(&repo.remote);
+    git(
+        &repo.data,
+        &["config", "remote.origin.pushurl", other.to_str().unwrap()],
+    );
+    assert!(
+        validation(publish_scoped(
+            &run,
+            &mut FakeForge::default(),
+            None,
+            Some(&first)
+        ))
+        .contains("destination_mismatch")
+    );
+    git(&repo.data, &["config", "--unset", "remote.origin.pushurl"]);
+    assert_eq!(refs, git(&other, &["for-each-ref"]));
+
+    // Even after a successful scope check a remote can be reconfigured
+    // while checking forge permissions or validating the candidate.
+    let approved = preview(&pr);
+    let old_refs = repo.remote_refs();
+    let data = repo.data.clone();
+    let replacement = other.clone();
+    let mut forge = FakeForge {
+        on_check: Some(Box::new(move || {
+            git(
+                &data,
+                &["remote", "set-url", "origin", replacement.to_str().unwrap()],
+            );
+        })),
+        ..FakeForge::default()
+    };
+    let err = validation(publish_scoped(&pr, &mut forge, None, Some(&approved)));
+    assert!(err.contains("publication_scope_changed"), "{err}");
+    assert_eq!(old_refs, repo.remote_refs());
+    assert_eq!(refs, git(&other, &["for-each-ref"]));
+    redirect(&repo.remote);
+
+    repo.task_record(1);
+    refuse(&shared, &task_scope);
+    let before = preview(&shared);
+    append(
+        &repo.data,
+        "demo",
+        &id,
+        &[message("late", 5, 3, 2).request(&id)],
+    )
+    .unwrap();
+    refuse(&run, &first);
+    refuse(&shared, &before);
+    let scope = preview(&run);
+    git(&repo.data, &["commit", "--allow-empty", "-m", "new base"]);
+    git(&repo.data, &["push", "origin", "main"]);
+    refuse(&run, &scope);
+    let before_branch = preview(&pr);
+    git(&repo.remote, &["branch", "art/demo/task-1", "main"]);
+    refuse(&pr, &before_branch);
+    let current = preview(&pr);
+    let mut forge = FakeForge::default();
+    let send = |forge: &mut FakeForge| publish_scoped(&pr, forge, None, Some(&current)).unwrap();
+    let sent = send(&mut forge);
+    assert!(sent.published);
+    let again = send(&mut forge);
+    assert!(!again.published);
+    assert_eq!(sent.commit, again.commit);
+    assert_eq!(sent.selection, again.selection);
+    refuse(&auto, &current);
 }
 
 #[test]

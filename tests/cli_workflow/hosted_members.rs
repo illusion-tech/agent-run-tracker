@@ -438,6 +438,8 @@ fn a22_publication_confirms_whole_files_from_both_ends_and_rejects_stale_approva
     };
     let x = success(publish("one", true, None));
     let y = success(publish("two", true, None));
+    assert_eq!(x["selection"], x["member_scope"]["selection"]);
+    assert_eq!(y["selection"], y["member_scope"]["selection"]);
     assert_eq!(x["files"], y["files"]);
     assert_eq!(y["files"].as_array().unwrap().len(), 1);
     assert_eq!(
@@ -700,7 +702,16 @@ fn a18_delegation_checks_direction_range_thread_and_publication_dependencies() {
         ],
     ));
     assert_eq!(all["member_scope"]["required_runs"], json!([child]));
-    success(command(&w, &["publish", "--run", &child, "--via", "push"]));
+    let child_args = ["publish", "--run", &child, "--via", "push"];
+    let review = success(command(&w, &[&child_args[..], &["--dry-run"]].concat()));
+    success(command(
+        &w,
+        &[
+            &child_args[..],
+            &["--expect-scope", review["selection"].as_str().unwrap()],
+        ]
+        .concat(),
+    ));
     success(command(&w, &only_parent));
     let path = w.runs().join(format!("{child}.jsonl"));
     let stored = fs::read_to_string(&path).unwrap();

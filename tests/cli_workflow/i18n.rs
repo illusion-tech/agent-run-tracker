@@ -29,6 +29,26 @@ fn success(lang: &str, args: &[&str]) -> String {
 #[test]
 fn help_is_local_before_config_or_execution() {
     for lang in ["en", "zh-CN"] {
+        let inspect = success(lang, &["ingest", "inspect", "--help"]);
+        assert!(
+            inspect.contains("--expect-selection") && inspect.contains("--session"),
+            "{inspect}"
+        );
+        let ingest = success(lang, &["ingest", "mcode", "--help"]);
+        let publish = success(lang, &["publish", "--help"]);
+        let (review, required) = if lang == "zh-CN" {
+            ("选区变化", "有变化时必填")
+        } else {
+            ("Review again", "Required for every change")
+        };
+        assert!(
+            ingest.contains("--expect-selection") && ingest.contains(review),
+            "{ingest}"
+        );
+        assert!(
+            publish.contains("--expect-scope") && publish.contains(required),
+            "{publish}"
+        );
         let end = success(lang, &["run", "end", "--help"]);
         assert!(
             end.contains("--expect-run <RUN_ID>") && end.contains("clear-ended"),

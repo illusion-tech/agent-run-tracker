@@ -142,7 +142,18 @@ fn start_publish_and_doctor_report_a_pin_this_build_does_not_match() {
     );
 
     // A real publication checks before its push and reports the result too.
-    let pushed = json(&data, &["publish", "--task", task, "--via", "push"]);
+    let pushed = json(
+        &data,
+        &[
+            "publish",
+            "--task",
+            task,
+            "--via",
+            "push",
+            "--expect-scope",
+            preview["selection"].as_str().unwrap(),
+        ],
+    );
     assert_eq!(pushed["published"], true);
     expected(&pushed["art_pin"]);
 }

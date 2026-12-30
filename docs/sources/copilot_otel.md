@@ -261,11 +261,14 @@ A refused import writes nothing.
 
 ## Inspect
 
-`art ingest inspect copilot-otel` takes no `--session`, no bounds and no
-`--finalize`. It describes the whole file, so for a file of several sessions it
-is not a preview of one import. It builds no records: `events`, `requests` and
-`tools` are 0, and an empty `redaction_violations` proves nothing about the
-file. The findings are in the object `phase0_copilot_otel`:
+`art ingest inspect copilot-otel` accepts `--session` to select a conversation.
+It rejects range bounds and `--finalize`. A standalone probe builds no
+records. Its `events`, `requests` and `tools` are 0, and empty
+`redaction_violations` alone cannot establish that an import is safe.
+A [target-bound preview](../cli-design.md#confirm-a-direct-import) builds
+events, checks redaction and supplies a local selection. Use the same
+`--session` and `--expect-selection` when confirming. File diagnostics
+are in `phase0_copilot_otel`:
 
 | Fields | Meaning |
 | --- | --- |

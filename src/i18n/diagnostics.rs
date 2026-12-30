@@ -4,7 +4,21 @@ use super::Lang;
 
 impl Lang {
     pub(crate) fn diagnostic(self, raw: &str) -> String {
+        if let Some(code @ ("publication_scope_changed" | "member_scope_changed")) =
+            raw.strip_suffix(": --dry-run / --expect-scope")
+        {
+            return msg!(
+                self,
+                "operation-failed",
+                code = code,
+                hint = self.text("publish-review")
+            );
+        }
         let hint = match raw {
+            "invalid_run_record" => Some("direct-invalid-run-record"),
+            "member_destination_mismatch" | "missing_member_destination" => {
+                Some("publish-destination")
+            }
             "links_failed" | "invalid_links" | "invalid_links_path" => Some("links-failed"),
             "run_query_failed" | "compare_query_failed" | "breakdown_query_failed" => {
                 Some("query-failed")

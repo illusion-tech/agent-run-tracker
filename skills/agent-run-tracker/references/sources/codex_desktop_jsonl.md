@@ -40,7 +40,8 @@ ordinals, positions start at 0 and count nonblank records. The ranges of two
 Runs must not overlap. Never use the native session ID as an ART ID.
 
 ```sh
-art --json ingest inspect codex --file "$log" --from-ordinal "$first" --to-ordinal "$last"
+art --json --repo "$repo" --data-repo "$data" ingest inspect codex \
+  --run "$run" --year-month "$month" --file "$log" --from-ordinal "$first" --to-ordinal "$last"
 ```
 
 | Field | Check |
@@ -54,7 +55,9 @@ art --json ingest inspect codex --file "$log" --from-ordinal "$first" --to-ordin
 | `pending_tools`, `incomplete_tail` | Repeats the pending subset, and flags an unfinished last line |
 
 ```sh
-art --json ingest codex --file "$log" --from-ordinal "$first" --to-ordinal "$last"
+art --json --repo "$repo" --data-repo "$data" ingest codex \
+  --run "$run" --year-month "$month" --file "$log" --from-ordinal "$first" --to-ordinal "$last" \
+  --expect-selection "$selection"
 ```
 
 For a direct import, check that `art --json ingest capabilities --harness

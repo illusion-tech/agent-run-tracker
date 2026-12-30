@@ -201,7 +201,11 @@ lacks a capability. Never record a hosted session as a direct launch.
 
 Get permission before reading private logs. Check the source, session
 and bounds before a write. Starting, importing and publishing each
-require authorization.
+require authorization. For a reviewed direct import, [bind the preview to
+its Run](references/ingestion.md#inspect-before-writing) and confirm with
+`--expect-selection`. For each changed publication, [review the full
+candidate](references/reconciliation.md#preview-the-publication) and confirm
+with `--expect-scope`. Check the pinned CLI for these options first.
 
 For gaps or disputed results, use [independent evidence](references/ingestion.md#independent-evidence).
 Keep configured, requested and provider-reported models separate.

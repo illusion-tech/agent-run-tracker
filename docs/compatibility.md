@@ -30,6 +30,22 @@ of `art run end` do not change: an end without `--completeness` still declares
 automation. To find such Runs in existing data, use
 `art report runs <TASK_ID> --unmeasured`.
 
+**Update publishing scripts before upgrading.** Every changed
+[`art publish`](cli-design.md#publication-art-publish) now requires
+`--expect-scope` from a fresh `--dry-run`, including ordinary Runs.
+Read top-level `selection`. Older member confirmations must be renewed.
+Direct pushes also reject push URLs to another repository. Unchanged
+units remain no-ops. Rust callers can preview with `publish` or
+`publish_watched` and must send changes through `publish_scoped`
+with `Some(&report.selection)`. Add `selection: String` to `Report` literals.
+
+Ordinary imports can opt into [confirmation](cli-design.md#confirm-a-direct-import)
+with `--expect-selection`. An explicit file preview naming the data root,
+dataset and Run now reads that destination, so counts can include coverage
+and usage revisions. Omit the Run for a standalone source preview.
+Historical records, validation, reporting and caches need no changes for
+either confirmation feature.
+
 The next release also adds [`--expect-run`](cli-design.md#guard-a-write-to-the-active-run)
 for writes to the active Run. It requires no record, pointer or cache
 migration. Existing commands keep their targeting rules. A conflicting

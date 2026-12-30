@@ -80,7 +80,33 @@ fn publish_reports_what_it_pushes() {
     assert_eq!(preview["files"][0]["status"], "added");
     assert!(preview.get("commit").is_none());
 
-    let pushed = json(&data, &publish);
+    let refused = art(&data, &publish);
+    assert_eq!(refused.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("publication_scope_changed"));
+    for (lang, hint) in [
+        ("zh-CN", "复核文件和目标"),
+        ("en", "Review the files and destination"),
+    ] {
+        let refused = run_art(
+            &data,
+            &data.join(".art-config.json"),
+            &[
+                &["--data-repo", ".", "--repo", "demo", "--lang", lang][..],
+                &publish,
+            ]
+            .concat(),
+        );
+        assert_eq!(refused.status.code(), Some(2));
+        let error = String::from_utf8_lossy(&refused.stderr);
+        assert!(
+            error.contains("publication_scope_changed") && error.contains(hint),
+            "{error}"
+        );
+    }
+    let mut confirmed = publish.to_vec();
+    confirmed.extend(["--expect-scope", preview["selection"].as_str().unwrap()]);
+    let pushed = json(&data, &confirmed);
+    assert_eq!(pushed["selection"], preview["selection"]);
     assert_eq!(pushed["published"], true);
     assert_eq!(pushed["task"], task);
     assert_eq!(pushed["base_branch"], "main");
@@ -91,6 +117,7 @@ fn publish_reports_what_it_pushes() {
     let again = json(&data, &publish);
     assert_eq!(again["published"], false);
     assert_eq!(again["files"][0]["status"], "unchanged");
+    assert_eq!(json(&data, &confirmed)["published"], false);
 
     // A merge method needs auto-merge, and auto-merge needs a pull request.
     let out = art(
@@ -288,11 +315,22 @@ exec sh -c "$command"
         }
 
         fn art(&self, lang: &str, json: bool, args: &[&str]) -> Output {
+            let mut confirmed = args.to_vec();
+            let preview;
+            if args.first() == Some(&"publish") && !args.contains(&"--dry-run") {
+                let mut dry = args.to_vec();
+                dry.push("--dry-run");
+                let output = self.art(lang, true, &dry);
+                if output.status.success() {
+                    preview = serde_json::from_slice::<Value>(&output.stdout).unwrap();
+                    confirmed.extend(["--expect-scope", preview["selection"].as_str().unwrap()]);
+                }
+            }
             let mut all = vec!["--data-repo", ".", "--repo", "demo"];
             if json {
                 all.insert(0, "--json");
             }
-            all.extend_from_slice(args);
+            all.extend(confirmed);
             self.command(art_bin())
                 .env("ART_LANG", lang)
                 .args(all)

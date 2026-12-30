@@ -11,7 +11,8 @@ inclusive. The bounds select whole turns by that time, and a request without a
 turn by its own start.
 
 ```sh
-art --json ingest inspect zcode --file "$store" --source-anchor "$session" --since-ms "$start" --until-ms "$end"
+art --json --repo "$repo" --data-repo "$data" ingest inspect zcode \
+  --run "$run" --year-month "$month" --file "$store" --source-anchor "$session" --since-ms "$start" --until-ms "$end"
 ```
 
 | Field | Check |
@@ -22,7 +23,9 @@ art --json ingest inspect zcode --file "$store" --source-anchor "$session" --sin
 | `unreconciled_turns` | Turns whose rows differ from the engine's own total. This changes no record. |
 
 ```sh
-art --json ingest zcode --file "$store" --source-anchor "$session" --since-ms "$start" --until-ms "$end"
+art --json --repo "$repo" --data-repo "$data" ingest zcode \
+  --run "$run" --year-month "$month" --file "$store" --source-anchor "$session" --since-ms "$start" --until-ms "$end" \
+  --expect-selection "$selection"
 ```
 
 An open turn is not published. Import the same range again after it has ended.

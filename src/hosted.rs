@@ -1358,12 +1358,16 @@ impl Import {
         cfg: &UserConfig,
         cli: &GlobalOpts,
     ) -> Result<(), CliError> {
-        if self.runtime.is_none()
-            && self.agent_ref.is_none()
-            && self.evidence_file.is_none()
-            && self.expect_selection.is_none()
-        {
-            return crate::ingest_log(log, args, None, cwd, cfg, cli);
+        if self.runtime.is_none() && self.agent_ref.is_none() && self.evidence_file.is_none() {
+            return crate::ingest_log(
+                log,
+                args,
+                None,
+                self.expect_selection.as_deref(),
+                cwd,
+                cfg,
+                cli,
+            );
         }
         let (selection, producer) = args;
         let Some(id) = selection.run else {

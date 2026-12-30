@@ -72,7 +72,8 @@ import: requests after the bound are left out, and no pending count shows them.
 ## Preview and import
 
 ```sh
-art --json ingest inspect claude-code --file "$log" --since-ms "$start" --until-ms "$end"
+art --json --repo "$repo" --data-repo "$data" ingest inspect claude-code \
+  --run "$run" --year-month "$month" --file "$log" --since-ms "$start" --until-ms "$end"
 ```
 
 Compare `range.first_request_at_ms` and `range.last_request_at_ms` with the
@@ -81,7 +82,9 @@ requests; if they disagree or name none, omit `--harness-version` at the start
 of the Run.
 
 ```sh
-art --json ingest claude-code --file "$log" --since-ms "$start" --until-ms "$end"
+art --json --repo "$repo" --data-repo "$data" ingest claude-code \
+  --run "$run" --year-month "$month" --file "$log" --since-ms "$start" --until-ms "$end" \
+  --expect-selection "$selection"
 ```
 
 1. Import the main transcript, then set `$log` to each subagent file and to the
