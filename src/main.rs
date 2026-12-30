@@ -22,6 +22,7 @@ mod preflight;
 mod registry;
 mod report;
 mod run_defer;
+mod run_draft;
 mod run_end;
 mod run_readiness;
 mod run_registration;
@@ -88,7 +89,7 @@ use agent_run_tracker::store::compare::Cohort;
 use agent_run_tracker::store::{RunFilter, RunListRow, TelemetryDb};
 use agent_run_tracker::validate::validate_data_repo;
 use agent_run_tracker::work_item::{
-    Datasets, dataset_violation, parse_work_item, work_item_violation,
+    Datasets, dataset_violation, parse_work_item, task_linked, work_item_violation,
 };
 use agent_run_tracker::write::{
     CommitReport, DataRepo, RunOpen, RunRef, RunTxn, WriteError, resolve_run_file, run_has_ended,
@@ -453,6 +454,25 @@ enum RunCommand {
     /// 查看当前 worktree 的活动 Run 上下文。
     #[command(add = receipt!(ReadRun; active: nullable_object, task_ids: nullable_array, pointer_state: string, resume_selection: nullable_string))]
     Status,
+
+    /// 暂存未关联的 Run，保留记录并释放当前指针。
+    Shelve(run_draft::Release),
+
+    /// 在本地取消未关联的 Run，保留可恢复的记录。
+    Abandon(run_draft::Release),
+
+    /// 查看并核实当前工作树的本地草稿。
+    Drafts,
+
+    /// 关联真实工作项，在原工作树恢复草稿。
+    Resume {
+        #[arg(long, value_name = "RUN_ID")]
+        run: String,
+        #[arg(long, value_name = "TASK_ID")]
+        task: String,
+        #[arg(long)]
+        expect_selection: Option<String>,
+    },
 
     /// 预览或确认已释放工作树的交接，保留原 Run 的待收尾证据。
     #[command(add = receipt!(Handoff; ok: boolean, preview: boolean, written: integer))]
@@ -1100,9 +1120,12 @@ const INSPECT_RUN: &str = "run_01kbg8m2q4r6t8v9x0z2b4d6f8";
 const INSPECT_PRODUCER: &str = "inspect-proc";
 
 fn private_registration_args() -> bool {
-    env::args_os()
-        .skip_while(|arg| arg != "run")
-        .any(|arg| arg == "handoff" || arg == "backfill")
+    env::args_os().skip_while(|arg| arg != "run").any(|arg| {
+        matches!(
+            arg.to_str(),
+            Some("handoff" | "backfill" | "shelve" | "abandon" | "resume" | "drafts")
+        )
+    })
 }
 
 fn private_preflight_args() -> bool {
@@ -1229,7 +1252,12 @@ fn check_report_flags(mut cli: Cli) -> Result<Cli, clap::Error> {
     if matches!(
         &cli.command,
         Commands::Run {
-            action: RunCommand::Handoff { .. } | RunCommand::Backfill { .. }
+            action: RunCommand::Handoff { .. }
+                | RunCommand::Backfill { .. }
+                | RunCommand::Shelve(_)
+                | RunCommand::Abandon(_)
+                | RunCommand::Drafts
+                | RunCommand::Resume { .. }
         } | Commands::Preflight(_)
     ) {
         if repeated_long_option(None) {
@@ -1864,6 +1892,11 @@ fn opening(
 }
 
 fn pointer_state(active: &ActiveRun) -> &'static str {
+    match agent_run_tracker::write::drafts::ensure_writable(&active.data_repo, &active.run_id) {
+        Ok(()) => {}
+        Err(err) if err.message() == "run_is_draft" => return "draft_pending",
+        Err(_) => return "unverified",
+    }
     let Ok(contents) = resolve_run_file(
         &active.data_repo,
         &active.repo,
@@ -1893,27 +1926,6 @@ fn pointer_state(active: &ActiveRun) -> &'static str {
         "ended_pending_cleanup"
     } else {
         "active"
-    }
-}
-
-/// The record that links `task_id` to `run_id`. It carries no time, so
-/// linking a work item again writes the same record, which the writer skips.
-fn task_linked(run_id: &str, task_id: &str) -> EventEnvelope {
-    EventEnvelope {
-        schema_version: EVENT_SCHEMA_VERSION,
-        ingest_event_id: RecordKey::ArtCli {
-            run: run_id.to_owned(),
-            event: ArtCliEvent::TaskLinked {
-                task_id: task_id.to_owned(),
-            },
-        }
-        .encode(),
-        native_event_id: None,
-        run_id: run_id.to_owned(),
-        recorded_at_ms: None,
-        payload: EventPayload::TaskLinked {
-            task_id: task_id.to_owned(),
-        },
     }
 }
 
@@ -2250,6 +2262,18 @@ fn handle_run(
             evidence_file,
             expect_selection,
         } => run_registration::handoff(cwd, cli, &evidence_file, expect_selection.as_deref()),
+        RunCommand::Shelve(args) => {
+            run_draft::release(cwd, cli, args, run_draft::Disposition::Shelved)
+        }
+        RunCommand::Abandon(args) => {
+            run_draft::release(cwd, cli, args, run_draft::Disposition::Abandoned)
+        }
+        RunCommand::Drafts => run_draft::list(cwd, cli),
+        RunCommand::Resume {
+            run,
+            task,
+            expect_selection,
+        } => run_draft::resume(cwd, cli, &run, &task, expect_selection.as_deref()),
         RunCommand::Status => {
             let state = agent_run_tracker::config::active_state(cwd)?;
             let pending = state.as_ref().and_then(|s| s.pending_handoff.as_ref());
@@ -2283,6 +2307,9 @@ fn handle_run(
                         9,
                         ticket["selection"].as_str().unwrap_or("-"),
                     );
+                }
+                if pending.is_none() && pointer_state(a) == "draft_pending" {
+                    println!("{}", cli.lang.text("draft-pending"));
                 }
                 cli.lang.field("harness", 9, &a.harness_id);
                 if let Some(root) = &a.declared_root_runtime {

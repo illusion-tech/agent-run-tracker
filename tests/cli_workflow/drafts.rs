@@ -1,0 +1,544 @@
+//! Local dispositions preserve the source and all ownership checks.
+use super::{ActiveRunLock, MONTH, Workspace, success, work_item};
+use serde_json::{Value, json};
+use std::{fs, path::PathBuf, process::Output};
+
+fn art(w: &Workspace, args: &[&str]) -> Output {
+    w.command(&w.tree)
+        .args(["--repo", "demo", "--data-repo"])
+        .arg(&w.data)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn run(w: &Workspace, args: &[&str]) -> Value {
+    success(w.run(&w.tree, args))
+}
+
+fn start(w: &Workspace, harness: &str) -> (String, PathBuf) {
+    w.declare(&w.tree);
+    let a = run(w, &["start", "--harness", harness, "--year-month", MONTH]);
+    assert_eq!(a["task_ids"], json!([]));
+    (
+        a["run_id"].as_str().unwrap().into(),
+        a["jsonl_path"].as_str().unwrap().into(),
+    )
+}
+
+fn selection(w: &Workspace, args: &[&str]) -> String {
+    let preview = run(w, args);
+    assert_eq!(preview["preview"], true);
+    preview["selection"].as_str().unwrap().into()
+}
+
+fn confirmed(w: &Workspace, args: &[&str], key: &str) -> Output {
+    w.run(&w.tree, &[args, &["--expect-selection", key]].concat())
+}
+
+fn apply(w: &Workspace, args: &[&str]) -> Value {
+    let result = success(confirmed(w, args, &selection(w, args)));
+    assert_eq!(result["preview"], false);
+    result
+}
+
+fn refused(out: Output, code: &str) {
+    assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(err.contains(code), "{err:?} expected {code}");
+}
+
+fn summary(w: &Workspace) -> Value {
+    success(art(w, &["report", "summary"]))
+}
+
+const END: &[&str] = &[
+    "end",
+    "--status",
+    "cancelled",
+    "--completeness",
+    "partial",
+    "--gap-reason",
+    "missing_usage",
+];
+
+#[test]
+fn abandon_is_not_an_end_and_a_retry_cannot_touch_the_successor() {
+    let w = Workspace::new("draft-abandon");
+    let (a, file) = start(&w, "openai/codex/desktop");
+    let before = fs::read(&file).unwrap();
+    let pointer = fs::read(w.pointer()).unwrap();
+    let args = ["abandon", "--expect-run", &a];
+    let key = selection(&w, &args);
+    assert_eq!(fs::read(w.pointer()).unwrap(), pointer);
+    assert_eq!(run(&w, &["drafts"])["drafts"], json!([]));
+    refused(
+        confirmed(&w, &["shelve", "--expect-run", &a], &key),
+        "draft_selection_changed",
+    );
+    refused(w.run(&w.tree, END), "run_without_work_item");
+    let result = success(confirmed(&w, &args, &key));
+    assert_eq!(result["released"], true);
+    assert_eq!(result["disposition"], "abandoned");
+    assert_eq!(run(&w, &["status"])["pointer_state"], "idle");
+    let row = &run(&w, &["drafts"])["drafts"][0];
+    assert_eq!(row["selection"], key);
+    assert_eq!(row["records"], 1);
+    assert_eq!(summary(&w)["total_runs"], 0);
+    assert!(!run(&w, &["list"]).to_string().contains(&a));
+    assert_eq!(fs::read(&file).unwrap(), before);
+    refused(confirmed(&w, &args, &key), "no_active_run");
+    let b = success(w.start(&w.tree, "two"));
+    let open = fs::read(b["jsonl_path"].as_str().unwrap()).unwrap();
+    let other = fs::read(w.pointer()).unwrap();
+    refused(confirmed(&w, &args, &key), "active_run_mismatch");
+    refused(
+        w.run(
+            &w.tree,
+            &["resume", "--run", &a, "--task", &work_item("one")],
+        ),
+        "active_run_mismatch",
+    );
+    refused(
+        w.run(
+            &w.tree,
+            &[
+                "link-task",
+                "--run",
+                &a,
+                "--year-month",
+                MONTH,
+                "--task",
+                &work_item("one"),
+            ],
+        ),
+        "run_is_draft",
+    );
+    refused(
+        w.run(
+            &w.tree,
+            &[END, &["--run", &a, "--year-month", MONTH]].concat(),
+        ),
+        "run_is_draft",
+    );
+    assert_eq!(fs::read(w.pointer()).unwrap(), other);
+    assert_eq!(fs::read(&file).unwrap(), before);
+    assert_eq!(fs::read(b["jsonl_path"].as_str().unwrap()).unwrap(), open);
+    assert_eq!(summary(&w)["total_runs"], 1);
+    run(&w, END);
+    assert_eq!(
+        apply(&w, &["resume", "--run", &a, "--task", &work_item("one")])["resumed"],
+        true
+    );
+    refused(confirmed(&w, &args, &key), "draft_not_unlinked");
+    assert_eq!(run(&w, &["status"])["active"]["run_id"], a);
+    run(&w, END);
+}
+
+#[test]
+fn shelving_keeps_commit_facts_and_requires_the_reviewed_task_and_worktree() {
+    let w = Workspace::new("draft-commit");
+    let (a, file) = start(&w, "openai/codex/cli");
+    let args = ["shelve", "--expect-run", &a];
+    let stale = selection(&w, &args);
+    let oid = w.commit();
+    run(&w, &["link-commit", "--oid", &oid]);
+    let linked = fs::read(&file).unwrap();
+    refused(confirmed(&w, &args, &stale), "draft_selection_changed");
+    let result = apply(&w, &args);
+    assert_eq!(result["commits"], 1);
+    assert_eq!(result["disposition"], "shelved");
+    assert_eq!(linked, fs::read(&file).unwrap());
+    let task = work_item("one");
+    let resume = ["resume", "--run", &a, "--task", &task];
+    let key = selection(&w, &resume);
+    fs::write(
+        w.data.join(super::DATASETS_FILE),
+        r#"{"schema_version":1,"datasets":{"demo":{"work_items":"gh:other/demo"}}}"#,
+    )
+    .unwrap();
+    refused(w.run(&w.tree, &["drafts"]), "draft_target_mismatch");
+    refused(
+        w.run(
+            &w.tree,
+            &["resume", "--run", &a, "--task", "gh:other/demo#1"],
+        ),
+        "draft_target_mismatch",
+    );
+    w.declare(&w.tree);
+    refused(
+        w.run(&w.tree, &["resume", "--run", &a, "--task", "research"]),
+        "invalid_work_item",
+    );
+    refused(
+        w.run(
+            &w.tree,
+            &["resume", "--run", &a, "--task", "gh:other/demo#1"],
+        ),
+        "work_item_elsewhere",
+    );
+    refused(
+        confirmed(
+            &w,
+            &["resume", "--run", &a, "--task", &work_item("two")],
+            &key,
+        ),
+        "draft_selection_changed",
+    );
+    let second = w.root.join("another");
+    super::run_git(
+        &w.tree,
+        &["worktree", "add", "--detach", second.to_str().unwrap()],
+    );
+    refused(w.run(&second, &resume), "draft_target_mismatch");
+    assert!(!w.pointer().exists());
+    assert_eq!(linked, fs::read(&file).unwrap());
+    success(confirmed(&w, &resume, &key));
+    refused(confirmed(&w, &resume, &key), "draft_not_found");
+    assert_eq!(run(&w, &["drafts"])["drafts"], json!([]));
+    let restored = run(&w, &["status"]);
+    assert_eq!(restored["task_ids"], json!([task]));
+    assert_eq!(restored["active"]["year_month"], MONTH);
+    assert_eq!(restored["active"]["run_id"], a);
+    run(&w, END);
+    let text = fs::read_to_string(&file).unwrap();
+    assert!(text.as_bytes().starts_with(&linked));
+    for kind in ["run_started", "commit_linked", "task_linked", "run_ended"] {
+        assert_eq!(
+            text.lines()
+                .filter(|s| serde_json::from_str::<Value>(s).unwrap()["event_type"] == kind)
+                .count(),
+            1,
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn an_import_is_private_but_still_owned_even_after_catalog_rebuild() {
+    let w = Workspace::new("draft-claims");
+    let (a, file) = start(&w, "openai/codex/cli");
+    let start_only = fs::read(&file).unwrap();
+    fs::write(w.tree.join("input.jsonl"), r#"{"timestamp_ms":1712000010000,"type":"turn.completed","model":"demo/model","usage":{"input_tokens":10,"output_tokens":1}}"#).unwrap();
+    let import = [
+        "ingest",
+        "codex",
+        "--file",
+        "input.jsonl",
+        "--execution-id",
+        "first-exec",
+        "--source-anchor",
+        "draft-thread",
+    ];
+    assert_eq!(success(art(&w, &import))["events_written"], 1);
+    let before = fs::read(&file).unwrap();
+    assert_eq!(summary(&w)["total_requests"], 1);
+    apply(&w, &["shelve", "--expect-run", &a]);
+    let hidden = summary(&w);
+    for key in [
+        "total_tasks",
+        "total_runs",
+        "total_requests",
+        "total_tool_calls",
+    ] {
+        assert_eq!(hidden[key], 0, "{key} {hidden}");
+    }
+    assert!(
+        agent_run_tracker::validate::validate_data_repo(&w.data)
+            .unwrap()
+            .errors
+            .is_empty()
+    );
+    let b = success(w.start(&w.tree, "two"));
+    let path = b["jsonl_path"].as_str().unwrap();
+    let started = fs::read(path).unwrap();
+    for cold in [false, true] {
+        if cold {
+            fs::remove_file(w.data.join(".art/catalog.sqlite")).unwrap();
+        }
+        // A disconnected file or even a perfectly valid earlier prefix must
+        // not cause a catalog refresh to forget the draft's request.
+        let away = w.root.join("saved-draft.jsonl");
+        fs::rename(&file, &away).unwrap();
+        refused(art(&w, &import), "draft_record_changed");
+        refused(art(&w, &["report", "summary"]), "draft_record_changed");
+        fs::write(&file, &start_only).unwrap();
+        refused(art(&w, &import), "draft_record_changed");
+        assert_eq!(fs::read(&file).unwrap(), start_only);
+        assert_eq!(fs::read(path).unwrap(), started);
+        fs::remove_file(&file).unwrap();
+        fs::rename(away, &file).unwrap();
+        refused(art(&w, &import), "record_owned_by_other_run");
+        assert_eq!(fs::read(path).unwrap(), started);
+        assert_eq!(fs::read(&file).unwrap(), before);
+        assert_eq!(summary(&w)["total_requests"], 0);
+    }
+    run(&w, END);
+    apply(&w, &["resume", "--run", &a, "--task", &work_item("one")]);
+    assert_eq!(success(art(&w, &import))["events_written"], 0);
+    assert_eq!(summary(&w)["total_requests"], 1);
+}
+
+#[test]
+fn pending_evidence_survives_and_cannot_change_after_preview() {
+    let w = Workspace::new("draft-pending");
+    let (a, file) = start(&w, "anthropic/claude-code/desktop");
+    let release = ["shelve", "--expect-run", &a];
+    let stale = selection(&w, &release);
+    fs::write(w.tree.join("input.jsonl"), concat!(r#"{"type":"api-request","sessionId":"T","id":"pending","timestamp":"2026-12-08T10:00:04.000Z","version":"2.1.335","params":{"model":"claude"}}"#, "\n")).unwrap();
+    let imported = success(art(&w, &["ingest", "claude-code", "--file", "input.jsonl"]));
+    assert_eq!(imported["pending_requests"], 1);
+    let path = w.tree.join(format!(".git/art/pending/{a}.json"));
+    let pending = fs::read(&path).unwrap();
+    let records = fs::read(&file).unwrap();
+    refused(confirmed(&w, &release, &stale), "draft_selection_changed");
+    let shelved = apply(&w, &release);
+    assert_eq!(shelved["pending_requests"], 1);
+    assert_eq!(shelved["pending_imports"], 1);
+    assert!(!shelved.to_string().contains("input.jsonl"));
+    assert_eq!(fs::read(&file).unwrap(), records);
+    assert_eq!(fs::read(&path).unwrap(), pending);
+    let task = work_item("one");
+    let resume = ["resume", "--run", &a, "--task", &task];
+    let selection = selection(&w, &resume);
+    fs::remove_file(&path).unwrap();
+    refused(confirmed(&w, &resume, &selection), "draft_pending_changed");
+    assert!(!w.pointer().exists());
+    fs::write(&path, &pending).unwrap();
+    success(confirmed(&w, &resume, &selection));
+    assert_eq!(fs::read(&path).unwrap(), pending);
+    refused(w.run(&w.tree, END), "pending_units_at_end");
+    run(
+        &w,
+        &[
+            "end",
+            "--status",
+            "cancelled",
+            "--completeness",
+            "partial",
+            "--gap-reason",
+            "missing_response_records",
+        ],
+    );
+}
+
+#[test]
+fn confirmation_requires_an_explicit_destination_and_the_worktree_lock() {
+    let w = Workspace::new("draft-lock");
+    let (id, file) = start(&w, "openai/codex/desktop");
+    let pointer = fs::read(w.pointer()).unwrap();
+    let original = fs::read(&file).unwrap();
+    let args = ["shelve", "--expect-run", &id];
+    let key = selection(&w, &args);
+    refused(
+        w.command(&w.tree)
+            .env("ART_REPO", "demo")
+            .env("ART_DATA_REPO", &w.data)
+            .arg("run")
+            .args(args)
+            .args(["--expect-selection", &key])
+            .output()
+            .unwrap(),
+        "draft_destination_required",
+    );
+    {
+        let _lock = ActiveRunLock::acquire(&w.tree).unwrap();
+        refused(confirmed(&w, &args, &key), "lock_held");
+        assert_eq!(selection(&w, &args), key);
+    }
+    assert_eq!(fs::read(w.pointer()).unwrap(), pointer);
+    assert_eq!(fs::read(&file).unwrap(), original);
+    assert_eq!(run(&w, &["drafts"])["drafts"], json!([]));
+    success(confirmed(&w, &args, &key));
+}
+
+#[test]
+fn reject_changed_identity_an_existing_task_or_a_prepared_handoff() {
+    let w = Workspace::new("draft-identity");
+    let (a, file) = start(&w, "openai/codex/desktop");
+    let release = ["abandon", "--expect-run", &a];
+    let key = selection(&w, &release);
+    let original = fs::read(w.pointer()).unwrap();
+    let mut ptr: Value = serde_json::from_slice(&original).unwrap();
+    ptr["harness_id"] = json!("openai/codex/cli");
+    fs::write(w.pointer(), ptr.to_string()).unwrap();
+    refused(confirmed(&w, &release, &key), "draft_identity_mismatch");
+    fs::write(w.pointer(), &original).unwrap();
+    run(&w, &["link-task", "--task", &work_item("one")]);
+    let linked = fs::read(&file).unwrap();
+    refused(confirmed(&w, &release, &key), "draft_not_unlinked");
+    assert_eq!(original, fs::read(w.pointer()).unwrap());
+    {
+        let tree = ActiveRunLock::acquire(&w.tree).unwrap();
+        let state = tree.state().unwrap().unwrap();
+        let mut next = state.clone();
+        next.pending_handoff = Some(json!({"selection":"prepared"}));
+        tree.transfer(&state, &next).unwrap();
+    }
+    let ticket = fs::read(w.pointer()).unwrap();
+    refused(confirmed(&w, &release, &key), "handoff_pending");
+    assert_eq!(ticket, fs::read(w.pointer()).unwrap());
+    assert_eq!(linked, fs::read(file).unwrap());
+    assert_eq!(run(&w, &["drafts"])["drafts"], json!([]));
+}
+
+#[test]
+fn replay_each_interrupted_prefix_including_a_link_already_appended() {
+    let w = Workspace::new("draft-crash");
+    let (a, file) = start(&w, "openai/codex/desktop");
+    let open = fs::read(&file).unwrap();
+    let owner = fs::read(w.pointer()).unwrap();
+    let release = ["shelve", "--expect-run", &a];
+    let key = selection(&w, &release);
+    success(confirmed(&w, &release, &key));
+    let receipt = w.data.join(format!(".art/drafts/{a}.json"));
+    let frozen = fs::read_to_string(&receipt).unwrap();
+
+    // The receipt was published and the process stopped before clear.
+    fs::write(w.pointer(), &owner).unwrap();
+    assert_eq!(run(&w, &["status"])["pointer_state"], "draft_pending");
+    refused(
+        w.run(&w.tree, &["link-task", "--task", &work_item("one")]),
+        "run_is_draft",
+    );
+    let task = work_item("one");
+    let resume = ["resume", "--run", &a, "--task", &task];
+    refused(w.run(&w.tree, &resume), "draft_release_pending");
+    success(confirmed(&w, &release, &key));
+    assert_eq!(fs::read_to_string(&receipt).unwrap(), frozen);
+    assert_eq!(fs::read(&file).unwrap(), open);
+
+    let next = selection(&w, &resume);
+    let prepared = frozen.replace(&key, &next).replace(
+        "\"resume_task\":null",
+        &format!("\"resume_task\":\"{task}\""),
+    );
+    // Save the real, deterministic link and activated pointer for replay.
+    success(confirmed(&w, &resume, &next));
+    let linked = fs::read(&file).unwrap();
+    for (has_link, has_pointer) in [(false, false), (true, false), (true, true)] {
+        fs::write(&receipt, &prepared).unwrap();
+        fs::write(&file, if has_link { &linked } else { &open }).unwrap();
+        if !has_pointer {
+            fs::remove_file(w.pointer()).unwrap();
+        }
+        assert_eq!(summary(&w)["total_runs"], 0);
+        assert_eq!(run(&w, &["drafts"])["drafts"][0]["resume_task"], task);
+        refused(
+            w.run(
+                &w.tree,
+                &["resume", "--run", &a, "--task", &work_item("two")],
+            ),
+            "draft_target_mismatch",
+        );
+        success(confirmed(&w, &resume, &next));
+        assert!(!receipt.exists());
+        assert_eq!(fs::read(&file).unwrap(), linked);
+        assert_eq!(fs::read(w.pointer()).unwrap(), owner);
+    }
+    run(&w, END);
+}
+
+#[test]
+fn an_unverified_receipt_cannot_hide_changes_or_enable_writes() {
+    let w = Workspace::new("draft-changed");
+    let (a, file) = start(&w, "openai/codex/desktop");
+    apply(&w, &["abandon", "--expect-run", &a]);
+    let receipt = w.data.join(format!(".art/drafts/{a}.json"));
+    let saved = fs::read(&receipt).unwrap();
+    let before = fs::read(&file).unwrap();
+    fs::write(&receipt, b"{}").unwrap();
+    refused(w.run(&w.tree, &["drafts"]), "invalid_draft");
+    refused(art(&w, &["report", "summary"]), "invalid_draft");
+    refused(
+        w.run(
+            &w.tree,
+            &[
+                "link-task",
+                "--run",
+                &a,
+                "--year-month",
+                MONTH,
+                "--task",
+                &work_item("one"),
+            ],
+        ),
+        "run_is_draft",
+    );
+    fs::write(&receipt, &saved).unwrap();
+    fs::write(&file, [&before[..], b"\n"].concat()).unwrap();
+    refused(
+        w.run(
+            &w.tree,
+            &["resume", "--run", &a, "--task", &work_item("one")],
+        ),
+        "draft_record_changed",
+    );
+    refused(art(&w, &["report", "summary"]), "draft_record_changed");
+    assert_eq!(fs::read(&receipt).unwrap(), saved);
+    assert!(!w.pointer().exists());
+}
+
+#[test]
+fn a_draft_cannot_supply_another_datasets_counter_baseline() {
+    let w = Workspace::new("draft-context");
+    let (id, _) = start(&w, "openai/codex/cli");
+    fs::write(
+        w.data.join(super::DATASETS_FILE),
+        json!({"schema_version":1, "datasets":{
+            "demo":{"work_items":"gh:example/demo"},
+            "other":{"work_items":"gh:example/other"}
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    let other = |args: &[&str]| {
+        success(
+            w.command(&w.tree)
+                .args(["--repo", "other", "--data-repo"])
+                .arg(&w.data)
+                .args(args)
+                .output()
+                .unwrap(),
+        )
+    };
+    let reading = |id: &str, at: u64, input: u64, output: u64| {
+        let header = json!({"type":"thread.started","thread_id":"shared"});
+        let turn = json!({"type":"turn.completed","timestamp_ms":at,"model":"m",
+            "usage":{"input_tokens":input,"output_tokens":output}});
+        fs::write(w.tree.join(id), format!("{header}\n{turn}\n")).unwrap();
+    };
+    reading("first", 100, 10, 1);
+    success(art(
+        &w,
+        &["ingest", "codex", "--file", "first", "--execution-id", "a"],
+    ));
+    apply(&w, &["shelve", "--expect-run", &id]);
+    let task = "gh:example/other#2";
+    other(&[
+        "run",
+        "start",
+        "--harness",
+        "openai/codex/cli",
+        "--task",
+        task,
+    ]);
+    reading("later", 200, 15, 2);
+    other(&["ingest", "codex", "--file", "later", "--execution-id", "b"]);
+    let report = || other(&["report", "task", task]);
+    let hidden = report();
+    assert_eq!(hidden["observed_input_tokens"], 0);
+    assert_eq!(hidden["observed_output_tokens"], 0);
+    assert!(
+        hidden["coverage_warnings"]
+            .to_string()
+            .contains("missing_initial_baseline")
+    );
+    fs::remove_file(w.data.join(".art/catalog.sqlite")).unwrap();
+    assert_eq!(report(), hidden);
+    other(&[&["run"][..], END].concat());
+    apply(&w, &["resume", "--run", &id, "--task", &work_item("one")]);
+    let resumed = report();
+    assert_eq!(resumed["observed_input_tokens"], 5);
+    assert_eq!(resumed["observed_output_tokens"], 1);
+}

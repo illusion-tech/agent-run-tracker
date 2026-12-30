@@ -55,6 +55,7 @@ Data repository, writes and local state:
 | --- | --- |
 | `layout.rs` | Data-repository layout, dataset keys and section directories |
 | `write.rs` | The write transaction: locks, staging, claims, append |
+| `write/drafts.rs`, `run_draft.rs` | Verified local release and recovery of unlinked Runs, draft visibility and write protection |
 | `fs_atomic.rs` | Atomic file replacement and operating-system file locks |
 | `catalog.rs` | Rebuildable local catalog of Run files, claims, anchors and counter streams |
 | `validate.rs` | Validator of a whole data repository over the shared rule set |
@@ -2316,6 +2317,53 @@ ignores itself through its own `.gitignore`, and nothing in it is published.
 - **`catalog.sqlite`** is a rebuildable cache of which Run file holds each
   claim, each source anchor and each counter stream.
 
+#### Local draft receipts
+
+A local disposition leaves the original Run JSONL in place. A version 1
+receipt in `.art/drafts/<RUN_ID>.json` is the durable local decision to
+exclude that Run. **Preserve this directory** when rebuilding a cache.
+The receipt holds the original pointer, a digest of the worktree Git
+directory, the declared repository, disposition, length and digest of the
+original records, a digest of pending evidence, and the confirmation.
+A resume in progress also names the verified first task. The receipt
+contains local metadata. It never belongs in a published record.
+
+Two walks serve different purposes.
+
+- Validation and the writer's claim catalog see all source records. Moving
+  a Run away from that walk would free its request, anchor and counter
+  claims on the next refresh. Ordinary transactions check for a receipt
+  under the ingest lock, even for an explicit Run in another worktree.
+  Before refreshing the catalog, the writer walks the receipts and verifies
+  every original Run. A missing file or a valid but shorter prefix would
+  otherwise let the catalog drop existing claims. Restore the original
+  evidence before retrying.
+- Reports, cache projections, comparison evidence, cross-dataset counter
+  context, Codex meter context and publication omit drafts. Readers verify
+  the original prefix and owner before excluding it. An invalid receipt
+  or altered Run stops the read. A new process can reconstruct this view
+  from the receipts and JSONL without a warm SQLite catalog.
+
+The [local draft commands](cli-design.md#local-drafts) preview without
+writing. Confirmation rechecks the exact scope under the worktree lock,
+data repository ingest lock, Run lock and pending lock, in that order.
+A prepared handoff, deferred Run, existing link, terminal event or
+nonmatching CLI start prevents release. The operator must verify actual
+executor ownership. A filesystem receipt cannot establish that fact.
+
+| Durable state | Next step after interruption |
+| --- | --- |
+| Release receipt and original pointer | Recheck the same confirmation and clear only that pointer. |
+| Release receipt without its pointer | Release is complete. A successor owns its own pointer. |
+| Resume receipt with the first task | Append exactly the deterministic task link. Accept only the original bytes or those bytes with that one link. |
+| Resume receipt and matching link | Activate the original pointer in an idle worktree or verify the already restored pointer. |
+| Resume receipt, link and pointer | Remove the verified receipt last. Ordinary writes and reporting can resume. |
+
+No operation rewrites published events. An end or publication still
+requires a work item. Neither disposition discards pending evidence or
+authorizes log access. An abandoned Run can be recovered if the work later
+receives a real issue or pull request.
+
 #### Lock Files
 
 Four locks have a lock file, which exists only while the lock is held. Its
@@ -2463,8 +2511,8 @@ Runs. Like `.art/`, nothing in them is published. Each file holds local paths.
 
 | File | Content | Lifetime |
 | --- | --- | --- |
-| `<git-dir>/art/active-run.json` | The active pointer of the worktree; each worktree has its own, so a Run is ended where it started | Until an end in this worktree or a clear removes it |
-| `<git-dir>/art/pending/<RUN_ID>.json` | What the last import into an open Run left pending, per reader, file and range; `art run end` checks a declared end against it | Belongs to the worktree that imported; until the Run ends, its pointer is cleared or the worktree is removed |
+| `<git-dir>/art/active-run.json` | The active pointer of the worktree; each worktree has its own, so a Run is ended where it started | Until an end, transfer, deferral, verified cleanup or local disposition releases it |
+| `<git-dir>/art/pending/<RUN_ID>.json` | What the last import into an open Run left pending, per reader, file and range; `art run end` checks a declared end against it | Belongs to the worktree that imported; retained across local disposition until the Run ends, a deferral takes it or the worktree is removed |
 | `<git-common-dir>/art/deferred/<RUN_ID>.json` | The deferred record of a Run whose end waits until its session stops (`art run defer`) | Until the Run ends; it outlives the worktree that wrote it, and every worktree of the repository reads it |
 
 `art run finalize` imports the ranges of a deferred record again and ends the

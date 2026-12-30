@@ -305,3 +305,11 @@ pin-ambiguous-remote = 无法核对锁定版本：数据仓库有多个远端，
 pin-unavailable = 无法读取 { $revision } 的 art-version.json。请确认本地已有所需的 Git 对象。
 member-tasks = 连带工作项
 member-dependencies = 依赖 Run
+
+draft-shelved = 已暂存
+draft-abandoned = 已在本地取消
+draft-counts = 共 { $records } 条记录，关联 { $commits } 个提交，有 { $requests } 条请求完成记录、{ $imports } 个导入选区、{ $pending } 个待定请求和 { $tools } 个待定工具。
+draft-preview = 仅预览。确认前请核实归属和已有证据。
+draft-released = 已释放指针，草稿保留在本地。
+draft-resumed = 已关联工作项并恢复原 Run。
+no-drafts = 此工作树在指定数据集中没有草稿。

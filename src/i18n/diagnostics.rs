@@ -30,6 +30,17 @@ impl Lang {
             "active_run_mismatch" => Some("active-run-mismatch"),
             "active_run_ended" => Some("active-run-ended"),
             "handoff_pending" => Some("resume-pending-handoff"),
+            "run_is_draft" | "draft_release_pending" => Some("draft-pending"),
+            "draft_selection_changed" => Some("draft-review"),
+            "draft_not_unlinked" | "draft_deferred" => Some("draft-ineligible"),
+            "draft_not_found"
+            | "draft_target_mismatch"
+            | "draft_identity_mismatch"
+            | "draft_destination_required" => Some("draft-target"),
+            "invalid_draft"
+            | "invalid_draft_directory"
+            | "draft_pending_changed"
+            | "draft_record_changed" => Some("draft-unverified"),
             "invalid_cohort" => Some("invalid-cohort"),
             "undeclared_dataset" | "invalid_dataset" => Some("undeclared-dataset"),
             "write_conflict" => Some("write-conflict"),

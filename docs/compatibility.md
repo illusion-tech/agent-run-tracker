@@ -6,6 +6,17 @@ and early T3 builds. ART 0.12.1 lets you select
 [later Codex turns after a T3 disconnect](sources/codex_desktop_jsonl.md#earlier-disconnects).
 It keeps the same record formats and cache layouts.
 
+The next release supports [local drafts](cli-design.md#local-drafts)
+for existing open, unlinked CLI Runs and new ones. No public schema,
+record or cache migration is required. Upgrade **all** readers and
+writers sharing the checkout first. Older builds ignore private receipts,
+can count drafts and can write to them. A draft keeps its original JSONL
+in the dataset. Preserve the ignored `.art/drafts/` receipts and the
+original worktree's pending state together with the data. Copying only
+the dataset loses the local disposition. Do not discard the worktree
+or change the data root while a receipt is outstanding. Resolve any
+`draft_pending` operation with the same build and reviewed inputs.
+
 The next release can [plan from T3 pages](cli-design.md#plan-from-host-pages).
 Check `sources[].timeline.pages.schema_version = 1`. ART 0.12.1
 understands existing v4 and v5 projections but cannot read this new

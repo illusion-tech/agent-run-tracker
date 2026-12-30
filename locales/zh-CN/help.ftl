@@ -308,3 +308,15 @@ backfill-session-mismatch = 请核对日志中的会话、指定的会话或来�
 backfill-session-unverified = 补录需要确认唯一的来源会话。请核对日志中的原生会话标识，并选择已登记的会话。
 backfill-position-mismatch = 请使用登记行范围内的 Codex 原始序号
 backfill-jsonl-required = 请提供本次补录的原始 JSONL 文件
+
+help-run-shelve = 预览暂存未关联的 Run，确认后释放指针。须指定 --repo 和 --data-repo。
+help-run-abandon = 预览在本地取消未关联的 Run，确认后释放指针并保留证据。须指定 --repo 和 --data-repo。
+help-run-drafts = 核实并列出原工作树的私有草稿凭据。须指定 --repo 和 --data-repo。
+help-run-resume = 预览或确认首个工作项并在原工作树恢复草稿。须指定 --repo 和 --data-repo。
+arg-run-shelve-expect-run = 原活动 Run 的 ID。即便已有新 Run，重试也须沿用原 ID。
+arg-run-abandon-expect-run = 原活动 Run 的 ID。即便已有新 Run，重试也须沿用原 ID。
+arg-run-shelve-expect-selection = 确认本次暂存的预览。中断恢复时沿用原确认值。
+arg-run-abandon-expect-selection = 确认本次本地取消的预览。中断恢复时沿用原确认值。
+arg-run-resume-expect-selection = 确认恢复预览中的草稿和工作项。
+arg-run-resume-run = 由 art run drafts 核实的原 Run ID。
+arg-run-resume-task = 本数据集的真实工作项，例如 gh:example/widget#42。

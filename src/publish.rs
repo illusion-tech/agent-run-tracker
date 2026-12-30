@@ -33,7 +33,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::baseline::{GitObjects, check_against_base, extends, git, git_text, records};
-use crate::layout::{ReadLayout, is_pr_source, repo_sources, repos_dir};
+use crate::layout::{ReadLayout, is_pr_source, report_sources, repos_dir};
 use crate::pin::{self, LocalBuild, PinCheck};
 use crate::run_id::validate_run_id;
 use crate::validate::validate_data_repo;
@@ -1198,8 +1198,11 @@ fn select(
     if !dir.is_dir() {
         return Err(missing());
     }
+    if let Unit::Run(id) = unit {
+        crate::write::drafts::ensure_writable(root, id)?;
+    }
     let mut layout = ReadLayout::new(&repos);
-    let sources = repo_sources(&mut layout, Some(&dir))
+    let sources = report_sources(&mut layout, Some(&dir))
         .map_err(|err| WriteError::Runtime(err.into_message()))?;
     let read = |path: &Path| {
         fs::read(path)

@@ -3,7 +3,7 @@
 use super::{FileKind, Repo, Request, Selected, WriteError, blob, tracked_path};
 use crate::{
     attribution::{Graph, Run, change},
-    layout::{ReadLayout, repo_sources, repos_dir},
+    layout::{ReadLayout, report_sources, repos_dir},
     rules::{RunChecker, record_violations},
     schema::{EventEnvelope, EventPayload},
     work_item::{DATASETS_FILE, Datasets, work_item_violation},
@@ -163,7 +163,7 @@ pub(super) fn review(
         // Resolve layout and spelling locally, but read unselected files only
         // at the pinned base. A local-only child is not a published endpoint.
         let repos = repos_dir(req.root);
-        let sources = repo_sources(&mut ReadLayout::new(&repos), Some(&repos.join(req.dataset)))
+        let sources = report_sources(&mut ReadLayout::new(&repos), Some(&repos.join(req.dataset)))
             .map_err(|e| WriteError::Runtime(e.into_message()))?;
         let mut paths = BTreeMap::new();
         for path in sources.runs {

@@ -51,7 +51,7 @@ impl TelemetryDb {
             return Ok(());
         }
         if let Some(repos) = repos {
-            codex_meter::add_context(&mut ledger, repos, &owners)?;
+            codex_meter::add_report_context(&mut ledger, repos, &owners)?;
         }
         self.conn
             .execute_batch(
