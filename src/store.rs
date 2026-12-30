@@ -561,6 +561,7 @@ const UNAVAILABLE_CONTEXT: &str = "unavailable_context";
 const INVALID_CONTEXT: &str = "invalid_context";
 /// Private structural evidence for later incremental graph checks.
 const DRAFT_ENDPOINTS: &str = "draft_delegation_endpoints";
+type DraftEndpoints = BTreeMap<String, crate::attribution::Header>;
 
 /// Derived tables, cleared when a business repo is loaded again.
 const DERIVED_TABLES: &[&str] = &[
@@ -1976,12 +1977,30 @@ impl TelemetryDb {
     /// the importing producer. A mismatch aborts the batch with `conflicting_history`.
     /// A direct and a hosted Claude compaction with the same request digest
     /// must have the same owning Run, including across committed batches.
+    /// A batch naming a draft owner in the loaded snapshot fails atomically
+    /// with `run_is_draft`, including exact replays. Reload the directory
+    /// after a local disposition or resume to refresh that snapshot.
     pub fn ingest_events(&mut self, events: &[EventEnvelope]) -> Result<usize, String> {
         // Reject the whole batch before projecting any of it.
         for (idx, event) in events.iter().enumerate() {
             admit(event, Path::new("待投影批次"), idx + 1)?;
         }
         self.atomically(|db| {
+            // File rebuilds already filter verified drafts. An incremental
+            // batch must use the same snapshot, even after reopening SQLite
+            // and even if no event would trigger a delegation check.
+            let drafts: DraftEndpoints = if db.defer_recompute {
+                BTreeMap::new()
+            } else {
+                db.state(DRAFT_ENDPOINTS)?
+                    .map(|raw| serde_json::from_str(&raw))
+                    .transpose()
+                    .map_err(|e| e.to_string())?
+                    .unwrap_or_default()
+            };
+            if !drafts.is_empty() && events.iter().any(|e| drafts.contains_key(&e.run_id)) {
+                return Err("run_is_draft".into());
+            }
             // During a file rebuild, the caller gathers the very same
             // claims once across all batches, regardless of file order.
             if !db.defer_recompute && events.iter().any(Admission::relevant) {
@@ -1999,7 +2018,7 @@ impl TelemetryDb {
                 }
                 held.finish(db)?;
             }
-            db.ingest_batch(events)
+            db.ingest_batch(events, drafts)
         })
     }
 
@@ -2105,7 +2124,11 @@ impl TelemetryDb {
         Ok(inserted != 0)
     }
 
-    fn ingest_batch(&mut self, events: &[EventEnvelope]) -> Result<usize, String> {
+    fn ingest_batch(
+        &mut self,
+        events: &[EventEnvelope],
+        drafts: DraftEndpoints,
+    ) -> Result<usize, String> {
         let mut inserted = 0usize;
         let mut scopes = BTreeMap::new();
         let mut replays: BTreeMap<&str, Vec<&EventEnvelope>> = BTreeMap::new();
@@ -2202,7 +2225,7 @@ impl TelemetryDb {
             }
         }
         if !self.defer_recompute {
-            self.check_member_graph()?;
+            self.check_member_graph(drafts)?;
             self.recompute_dirty_streams()?;
             if events.iter().any(|e| crate::codex_meter::fact(e).is_some()) {
                 self.recompute_meters(self.meter_context.as_deref())?;
@@ -3921,7 +3944,7 @@ impl TelemetryDb {
         let loaded = self.load_run_files(&sources.runs, &key, datasets.as_ref(), &mut inspect);
         self.defer_recompute = false;
         let total = loaded?;
-        self.check_member_graph()?;
+        self.check_member_graph(sources.draft_endpoints)?;
         // A counter can continue in a Run of another business repository.
         // Only streams that this repository reports are read there. Every
         // readable reading is used; an unreadable part leaves the shares of

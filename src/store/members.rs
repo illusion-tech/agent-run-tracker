@@ -126,7 +126,7 @@ impl TelemetryDb {
         Ok(())
     }
 
-    pub(super) fn check_member_graph(&self) -> Result<(), String> {
+    pub(super) fn check_member_graph(&self, drafts: super::DraftEndpoints) -> Result<(), String> {
         let changed: bool = self
             .conn
             .query_row(
@@ -149,12 +149,6 @@ impl TelemetryDb {
                 .map_err(|e| e.to_string())?;
             graph.add(&row.get::<_, String>(0).map_err(sql)?, &run);
         }
-        let drafts = self
-            .state(super::DRAFT_ENDPOINTS)?
-            .map(|raw| serde_json::from_str(&raw))
-            .transpose()
-            .map_err(|e| e.to_string())?
-            .unwrap_or_default();
         graph.check_with_drafts(drafts).map_err(str::to_string)
     }
 
