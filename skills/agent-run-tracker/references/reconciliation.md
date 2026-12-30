@@ -558,6 +558,8 @@ art --json run status
    the Run file and `.art/drafts/` in the data repository. Use a compatible
    build everywhere. Never stage these files manually. A draft still owns
    its requests. Its disposition authorizes neither import nor publication.
+   If another Run conflicts with a reserved request, verify the original
+   owner and import range. Rebuilding the cache preserves that ownership.
    A linked T3 child remains reportable. If publication requires a parent
    that is only a local draft (`missing_member_endpoint`), leave the child
    unpublished. Never invent a task or remove the parent reference.

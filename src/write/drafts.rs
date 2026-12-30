@@ -200,7 +200,10 @@ fn receipts(root: &Path) -> Result<Vec<PathBuf>> {
 /// Walk receipts, not just files still on disk. A missing or truncated draft
 /// must not free any of its claims, even on a cold catalog rebuild. Resolve
 /// only inside the caller's data root, never a path supplied by a receipt.
-pub(super) fn verify_claim_sources(root: &Path) -> Result<HashMap<String, (PathBuf, Header)>> {
+pub(super) fn verify_claim_sources(
+    root: &Path,
+    mut reserve: impl FnMut(&EventEnvelope) -> std::result::Result<(), String>,
+) -> Result<HashMap<String, (PathBuf, Header)>> {
     let mut hidden = HashMap::new();
     for path in receipts(root)? {
         let (receipt, _) = load(&path)?;
@@ -208,7 +211,7 @@ pub(super) fn verify_claim_sources(root: &Path) -> Result<HashMap<String, (PathB
         let target = resolve_run_file(root, &a.repo, &a.year_month, &a.run_id)
             .map_err(WriteError::Validation)?;
         let contents = read_file(&target)?;
-        let verified = verify_start(a, receipt.original(&contents)?)?;
+        let verified = verify_start(a, receipt.original(&contents)?, &mut reserve)?;
         hidden.insert(a.run_id.clone(), (target, verified.endpoint));
     }
     Ok(hidden)
@@ -216,8 +219,14 @@ pub(super) fn verify_claim_sources(root: &Path) -> Result<HashMap<String, (PathB
 
 /// Do not turn a broken receipt into permission to hide unrelated records.
 /// No per-Run filesystem probes in the common case without any drafts.
-pub(crate) fn exclude(root: &Path, files: &mut Vec<PathBuf>) -> Result<BTreeMap<String, Header>> {
-    let hidden = verify_claim_sources(root)?;
+pub(crate) fn exclude(
+    root: &Path,
+    files: &mut Vec<PathBuf>,
+    reserve: impl FnMut(&EventEnvelope) -> std::result::Result<(), String>,
+) -> Result<BTreeMap<String, Header>> {
+    // Claims span the data root. Only endpoints of files in the requested
+    // dataset may support its delegation graph.
+    let hidden = verify_claim_sources(root, reserve)?;
     let mut endpoints = BTreeMap::new();
     if hidden.is_empty() {
         return Ok(endpoints);
@@ -251,7 +260,11 @@ struct VerifiedStart {
 
 /// Only an ordinary CLI start may be detached. Check the producer as well
 /// as the fields visible in the pointer, including the optional root engine.
-fn verify_start(active: &ActiveRun, text: &str) -> Result<VerifiedStart> {
+fn verify_start(
+    active: &ActiveRun,
+    text: &str,
+    mut reserve: impl FnMut(&EventEnvelope) -> std::result::Result<(), String>,
+) -> Result<VerifiedStart> {
     let mut verified = VerifiedStart::default();
     let mut root = None;
     let failed = || invalid("draft_identity_mismatch");
@@ -263,6 +276,7 @@ fn verify_start(active: &ActiveRun, text: &str) -> Result<VerifiedStart> {
         {
             return Err(failed());
         }
+        reserve(&event).map_err(WriteError::Validation)?;
         verified.endpoint.observe_endpoint(&event);
         match event.payload {
             EventPayload::RunStarted {
@@ -319,7 +333,7 @@ fn owner(cwd: &Path) -> Result<(PathBuf, String)> {
 fn summary(receipt: &Receipt, text: &str, git: &Path) -> Result<Summary> {
     let evidence = &receipt.evidence;
     let active = &evidence.active;
-    let verified = verify_start(active, receipt.original(text)?)?;
+    let verified = verify_start(active, receipt.original(text)?, |_| Ok(()))?;
     let imports = pending_state::load(git, &active.run_id).map_err(runtime)?;
     if digest(&encode(&imports)?) != evidence.pending_digest {
         return Err(invalid("draft_pending_changed"));

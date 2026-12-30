@@ -1201,6 +1201,8 @@ Verify that the pointer is idle before starting another Run.
 `run drafts` verifies and lists local receipts for this dataset and
 worktree in `drafts`. Open drafts are absent from ordinary reporting,
 `run list` and publication. They retain their claims after cache rebuild.
+Another Run cannot reuse a reserved native request position, including
+through the Rust incremental API. A conflict rejects the entire batch.
 Even explicit writes to the saved Run are blocked (`run_is_draft`).
 Keep its JSONL, the data repository's private `.art/drafts/` directory,
 and the original worktree including pending records. Do not stage the

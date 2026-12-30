@@ -23,7 +23,11 @@ Rust callers must refresh a projection with `TelemetryDb::load_repo_dir`
 or `rebuild_repo_dir` after a local disposition or resume. Reopening the
 SQLite file retains its last snapshot. `ingest_events` rejects an entire
 batch containing a draft owner in that snapshot with `run_is_draft`,
-including a replay of the original start.
+including a replay of the original start. Verified drafts also retain
+their native positions and record, message and turn claims across the
+data repository. A conflicting batch under another Run fails before
+projection. If a development cache has only draft endpoints and returns
+`draft_admission_missing`, reload it from the original files and receipts.
 On a [draft confirmation failure](cli-design.md#local-drafts), check
 `outcome`, `steps` and `retry` even when the process exits without a
 success receipt. A partial resume may already be bound to its first task.

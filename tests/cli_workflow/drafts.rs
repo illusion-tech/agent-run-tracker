@@ -274,6 +274,164 @@ fn incremental_replay_cannot_readmit_a_draft_owner() {
 }
 
 #[test]
+fn draft_keeps_native_positions_across_rebuild_and_incremental_replay() {
+    use super::hosted::CODEX;
+    use agent_run_tracker::{adapters::codex::parse_codex_jsonl, store::TelemetryDb};
+
+    let w = Workspace::new("draft-native");
+    let (a, _) = start(&w, "openai/codex/desktop");
+    fs::write(w.tree.join("input.jsonl"), CODEX).unwrap();
+    success(art(&w, &["ingest", "codex", "--file", "input.jsonl"]));
+    assert_eq!(summary(&w)["total_requests"], 1);
+    apply(&w, &["shelve", "--expect-run", &a]);
+    let next = run(
+        &w,
+        &[
+            "start",
+            "--harness",
+            "openai/codex/desktop",
+            "--year-month",
+            MONTH,
+            "--task",
+            &work_item("two"),
+        ],
+    );
+    let b = next["run_id"].as_str().unwrap();
+    let parse = |source: &str| parse_codex_jsonl(b, None, b, None, "", source).unwrap();
+    let replay = parse(CODEX);
+    let unrelated = parse(
+        &CODEX
+            .replace("\"ordinal\":1", "\"ordinal\":3")
+            .replace("private-response", "other-response"),
+    );
+    assert_eq!(replay.len(), 1);
+    let dir = w.data.join("data/v1/repos/demo");
+    let cache = w.tree.join("draft.sqlite");
+    TelemetryDb::open(&cache)
+        .unwrap()
+        .rebuild_repo_dir(&dir)
+        .unwrap();
+    let mut db = TelemetryDb::open(&cache).unwrap();
+    let before = db.global_summary().unwrap();
+    assert_eq!(before.total_runs, 1);
+    assert_eq!(before.total_requests, 0);
+    // The same native position can arrive with a different revision ID.
+    let mut revision = CODEX.to_owned();
+    revision.push_str(
+        &CODEX
+            .lines()
+            .nth(1)
+            .unwrap()
+            .replace("\"ordinal\":1", "\"ordinal\":2"),
+    );
+    let revised = parse(&revision);
+    assert_ne!(replay[0].ingest_event_id, revised[0].ingest_event_id);
+    let mixed = [unrelated.as_slice(), &replay].concat();
+    let reversed = [replay.as_slice(), &unrelated].concat();
+    for batch in [&replay, &revised, &mixed, &reversed] {
+        let result = db.ingest_events(batch);
+        assert_eq!(db.global_summary().unwrap(), before, "{result:?}");
+        assert_eq!(result.unwrap_err(), "conflicting_host_claim");
+        assert!(db.member_endpoint(&a).unwrap().is_none());
+    }
+    assert_eq!(db.ingest_events(&unrelated).unwrap(), 1);
+    let admitted = db.global_summary().unwrap();
+    assert_eq!(admitted.total_requests, 1);
+
+    // A second writer can supply the conflict as a file instead of a batch.
+    let file = next["jsonl_path"].as_str().unwrap();
+    let original = fs::read_to_string(file).unwrap();
+    let row = serde_json::to_string(&replay[0]).unwrap();
+    fs::write(file, format!("{original}{row}\n")).unwrap();
+    assert_eq!(
+        db.rebuild_repo_dir(&dir).unwrap_err(),
+        "conflicting_host_claim"
+    );
+    assert_eq!(db.global_summary().unwrap(), admitted);
+    assert_eq!(db.ingest_events(&unrelated).unwrap(), 0);
+    assert_eq!(
+        db.ingest_events(&replay).unwrap_err(),
+        "conflicting_host_claim"
+    );
+    fs::write(file, original).unwrap();
+
+    // An older cache may have endpoints but no draft ownership evidence.
+    // It can be refreshed from the originals. It cannot admit a new owner.
+    drop(db);
+    rusqlite::Connection::open(&cache)
+        .unwrap()
+        .execute("UPDATE projection_state SET value = json_remove(value, '$.draft_owners', '$.draft_claims')
+                  WHERE key = 'execution_admission'", [])
+        .unwrap();
+    let mut db = TelemetryDb::open(&cache).unwrap();
+    assert_eq!(
+        db.ingest_events(&replay).unwrap_err(),
+        "draft_admission_missing"
+    );
+    assert_eq!(db.global_summary().unwrap(), admitted);
+    db.load_repo_dir(&dir).unwrap();
+    assert_eq!(
+        db.ingest_events(&replay).unwrap_err(),
+        "conflicting_host_claim"
+    );
+
+    run(&w, END);
+    apply(&w, &["resume", "--run", &a, "--task", &work_item("one")]);
+    db.load_repo_dir(&dir).unwrap();
+    assert_eq!(
+        db.ingest_events(&replay).unwrap_err(),
+        "conflicting_host_claim"
+    );
+    assert_eq!(db.global_summary().unwrap().total_requests, 1);
+    assert_eq!(db.global_summary().unwrap().total_runs, 2);
+}
+
+#[test]
+fn a_draft_reserves_non_codex_claims_even_for_a_new_dataset() {
+    use crate::support;
+    use agent_run_tracker::store::TelemetryDb;
+
+    let w = Workspace::new("draft-other");
+    let (a, _) = start(&w, "anthropic/claude-code/desktop");
+    let held = support::message("draft-message", 1, 7, 5);
+    fs::write(w.tree.join("input.jsonl"), held.lines()).unwrap();
+    success(art(&w, &["ingest", "claude-code", "--file", "input.jsonl"]));
+    assert_eq!(summary(&w)["total_requests"], 1);
+    apply(&w, &["abandon", "--expect-run", &a]);
+
+    // This dataset does not yet have files, so it has neither a local
+    // delegation endpoint nor any visible records to reject a duplicate.
+    let other = w.data.join("data/v1/repos/other");
+    let cache = w.tree.join("other.sqlite");
+    let b = support::run(2);
+    let mut begin = support::started(&b);
+    if let agent_run_tracker::schema::EventPayload::RunStarted { harness_id, .. } =
+        &mut begin.payload
+    {
+        *harness_id = "anthropic/claude-code/desktop".into();
+    }
+    let mut db = TelemetryDb::open(&cache).unwrap();
+    assert_eq!(db.load_repo_dir(&other).unwrap(), 0);
+    drop(db);
+    let mut db = TelemetryDb::open(&cache).unwrap();
+    let replay = held.request(&b);
+    let fresh = support::message("fresh-message", 4, 5, 3).request(&b);
+    let batch = [begin, fresh, replay];
+    assert_eq!(
+        db.ingest_events(&batch).unwrap_err(),
+        "record_owned_by_other_run"
+    );
+    assert_eq!(db.global_summary().unwrap().total_runs, 0);
+    assert!(db.member_endpoint(&a).unwrap().is_none());
+    assert_eq!(db.ingest_events(&batch[..2]).unwrap(), 2);
+    assert_eq!(
+        db.ingest_events(&batch[2..]).unwrap_err(),
+        "record_owned_by_other_run"
+    );
+    assert_eq!(db.global_summary().unwrap().total_requests, 1);
+}
+
+#[test]
 fn an_import_is_private_but_still_owned_even_after_catalog_rebuild() {
     let w = Workspace::new("draft-claims");
     let (a, file) = start(&w, "openai/codex/cli");
@@ -311,6 +469,25 @@ fn an_import_is_private_but_still_owned_even_after_catalog_rebuild() {
     let b = success(w.start(&w.tree, "two"));
     let path = b["jsonl_path"].as_str().unwrap();
     let started = fs::read(path).unwrap();
+    // CLI snapshots reserve record keys even though they do not provide
+    // a Desktop position or claim individual messages.
+    let replay = agent_run_tracker::adapters::codex::parse_codex_jsonl(
+        b["run_id"].as_str().unwrap(),
+        Some("first-exec"),
+        "another-reader",
+        Some("draft-thread"),
+        "",
+        &fs::read_to_string(w.tree.join("input.jsonl")).unwrap(),
+    )
+    .unwrap();
+    let mut db = agent_run_tracker::store::TelemetryDb::open_in_memory().unwrap();
+    db.load_repo_dir(&w.data.join("data/v1/repos/demo"))
+        .unwrap();
+    assert_eq!(
+        db.ingest_events(&replay).unwrap_err(),
+        "record_owned_by_other_run"
+    );
+    assert_eq!(db.global_summary().unwrap().total_requests, 0);
     for cold in [false, true] {
         if cold {
             fs::remove_file(w.data.join(".art/catalog.sqlite")).unwrap();
