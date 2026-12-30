@@ -284,7 +284,7 @@ fn a_foreign_database_at_the_catalog_path_keeps_its_bytes() {
 
 #[test]
 fn a_catalog_of_an_earlier_rule_is_never_used() {
-    for previous in 10..=20 {
+    for previous in 10..=21 {
         assert_catalog_rebuilt(previous);
     }
 }
@@ -321,6 +321,7 @@ fn assert_catalog_rebuilt(previous: u32) {
     // Version 18 omitted direct tool aliases for verified revert logs.
     // Version 19 omitted guarded call identities for moved tools.
     // Version 20 lacked the scoped reverse claim for a guarded digest.
+    // Version 21 lacked the digest claim of a Claude Code compaction.
     conn.pragma_update(None, "user_version", previous).unwrap();
     drop(conn);
     // A reader does not use it, and a writer rebuilds it.
@@ -338,7 +339,7 @@ fn assert_catalog_rebuilt(previous: u32) {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!((version, earlier), (21, 0));
+    assert_eq!((version, earlier), (22, 0));
     drop(conn);
     assert_eq!(report(&root), expected);
 }

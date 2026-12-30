@@ -7,6 +7,7 @@ pub(super) mod meter;
 mod supplement;
 pub(super) mod timeline;
 mod turn;
+mod uri;
 use agent_run_tracker::adapters::antigravity::results as planner;
 
 use std::borrow::Cow;
@@ -921,6 +922,27 @@ impl Guard {
             cli,
         )?;
         check_run(checker).map_err(|r| r.error(cli))?;
+        // A first thread binding may have to agree with an earlier child.
+        // Late tool positions may also affect an existing transfer. A
+        // timeline runs this check once on the entire segment instead.
+        let history = held
+            .lines()
+            .filter(|s| !s.trim().is_empty())
+            .map(serde_json::from_str::<EventEnvelope>)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| Reason::Held.error(cli))?;
+        let known: HashSet<_> = history.iter().map(|e| &e.ingest_event_id).collect();
+        agent_run_tracker::attribution::preflight_append(
+            &target.root,
+            &target.repo,
+            &target.id,
+            &history,
+            records
+                .iter()
+                .chain(&batch.facts)
+                .filter(|e| !known.contains(&e.ingest_event_id)),
+        )
+        .map_err(|e| Reason::Rule(e).error(cli))?;
         Ok(batch)
     }
 
@@ -1152,35 +1174,6 @@ impl Guard {
             } else {
                 checker.push(0, event);
             }
-        }
-        // Re-evaluate any active transfers when a late call position
-        // arrives. Preserve the registered order of attribution changes.
-        if facts.iter().any(|e| {
-            matches!(
-                agent_run_tracker::outcomes::fact(e),
-                Some(agent_run_tracker::outcomes::Fact::CodexToolPosition { .. })
-            )
-        }) && known
-            .values()
-            .any(|e| agent_run_tracker::attribution::change(e).is_some())
-        {
-            let history = held
-                .lines()
-                .filter(|s| !s.trim().is_empty())
-                .map(serde_json::from_str::<EventEnvelope>)
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|_| Reason::Held.error(cli))?;
-            agent_run_tracker::attribution::preflight_append(
-                &target.root,
-                &target.repo,
-                &target.id,
-                &history,
-                records
-                    .iter()
-                    .chain(&facts)
-                    .filter(|e| !known.contains_key(&e.ingest_event_id)),
-            )
-            .map_err(|e| Reason::Rule(e).error(cli))?;
         }
         let (observed_usage, complete_usage) =
             turn::observed(records, &facts, known.values()).map_err(|r| r.error(cli))?;

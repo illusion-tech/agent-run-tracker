@@ -113,7 +113,7 @@ pub(super) fn validate<'a>(
         for id in &r.subjects {
             let m = requests.get(id).ok_or(INVALID)?;
             if m.agent_ref != "root"
-                || m.root_thread != r.root_thread
+                || *m.run_thread() != r.root_thread
                 || Some(&m.runtime_id) != r.runtime_id.as_ref()
                 || Some(&m.instance) != r.instance.as_ref()
                 || owners.insert(id, r.ordinal).is_some_and(|n| n != r.ordinal)

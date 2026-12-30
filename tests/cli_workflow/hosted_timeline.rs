@@ -2,6 +2,8 @@
 //! Codex session. Both Codex files deliberately use the same ordinal window.
 use super::*;
 
+#[path = "hosted_delegates.rs"]
+mod delegates;
 #[path = "hosted_reconciliation.rs"]
 mod reconciliation;
 

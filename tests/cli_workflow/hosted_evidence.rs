@@ -11,7 +11,7 @@ mod codex_tools;
 #[path = "hosted_history.rs"]
 mod history;
 #[path = "hosted_members.rs"]
-mod members;
+pub(super) mod members;
 #[path = "hosted_outcomes.rs"]
 mod outcomes;
 #[path = "hosted_revisions.rs"]

@@ -87,7 +87,7 @@ fn sidechain(record: &Value) -> bool {
     record.get("isSidechain").and_then(Value::as_bool) == Some(true)
 }
 
-fn is_boundary(record: &Value) -> bool {
+pub(super) fn is_boundary(record: &Value) -> bool {
     record.get("type").and_then(Value::as_str) == Some("system")
         && record.get("subtype").and_then(Value::as_str) == Some("compact_boundary")
         && !sidechain(record)
@@ -95,7 +95,7 @@ fn is_boundary(record: &Value) -> bool {
 
 /// A record that starts a segment of the main chain: the first prompt, or
 /// a compaction boundary. Both have a null `parentUuid`.
-fn is_root(record: &Value) -> bool {
+pub(super) fn is_root(record: &Value) -> bool {
     matches!(record.get("parentUuid"), Some(Value::Null))
         && !sidechain(record)
         && (record.get("type").and_then(Value::as_str) == Some("user") || is_boundary(record))

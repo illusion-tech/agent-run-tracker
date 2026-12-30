@@ -76,6 +76,54 @@ pub fn is_compaction_log_of(records: &[Value], session: &str) -> bool {
     calls > 0
 }
 
+/// An answered call from a private session log. Keep both IDs local.
+pub struct AnsweredCompaction {
+    /// The upstream request ID.
+    pub request: String,
+    /// Timestamp of the paired `sent` record.
+    pub started_at_ms: i64,
+    /// Timestamp of the successful `came` record.
+    pub ended_at_ms: i64,
+    /// The root of the transcript segment it summarized, if it names one.
+    pub root: Option<String>,
+}
+
+/// The answered calls of `session`; `None` when the log does not pair.
+#[must_use]
+pub fn answered_compactions(records: &[Value], session: &str) -> Option<Vec<AnsweredCompaction>> {
+    let calls = compact::session_calls(records, session)?;
+    Some(
+        calls
+            .into_iter()
+            .filter_map(|call| {
+                Some(AnsweredCompaction {
+                    request: call.request?,
+                    started_at_ms: call.start,
+                    ended_at_ms: call.answered?,
+                    root: call.root,
+                })
+            })
+            .collect(),
+    )
+}
+
+/// The compaction boundaries of one session's main chain, each as its place
+/// in `records` and the root of the segment it closes, if the file names it.
+#[must_use]
+pub fn compaction_boundaries(records: &[&Value]) -> Vec<(usize, Option<String>)> {
+    let mut out = Vec::new();
+    let mut root: Option<&str> = None;
+    for (at, record) in records.iter().enumerate() {
+        if coverage::is_boundary(record) {
+            out.push((at, root.map(str::to_owned)));
+        }
+        if coverage::is_root(record) {
+            root = record["uuid"].as_str().filter(|id| !id.trim().is_empty());
+        }
+    }
+    out
+}
+
 /// Which requests an import selects, and whether the file has stopped
 /// growing.
 #[derive(Clone, Copy, Debug, Default)]
@@ -374,7 +422,9 @@ pub fn engine(record: &Value) -> Option<(u64, u64, u64)> {
     Some((parts.next()??, parts.next()??, parts.next()??))
 }
 
-fn timestamp(record: &Value) -> Option<i64> {
+/// Read a transcript timestamp as milliseconds since the Unix epoch.
+#[must_use]
+pub fn timestamp(record: &Value) -> Option<i64> {
     record
         .get("timestamp")
         .and_then(Value::as_str)

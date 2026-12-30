@@ -88,6 +88,9 @@ fn inspect(
     if let Some((_, v)) = check.finish().first() {
         return Err(invalid(v.code));
     }
+    if let Some(parent) = run.delegating_parent() {
+        required.insert(parent.to_owned());
+    }
     graph.add(file_id, &run);
     Ok(())
 }

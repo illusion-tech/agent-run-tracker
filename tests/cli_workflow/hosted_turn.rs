@@ -103,6 +103,40 @@ fn read(w: &Workspace, run: &str, p: &Value, token: Option<&str>, extra: &[&str]
 }
 
 #[test]
+fn a_single_turn_matches_the_encoded_launch_of_its_thread() {
+    let (w, id) = started("turn-encoded");
+    source(&w, &rows());
+    let spelled = |encoded: &str| {
+        let text = proof(&id, true).to_string().replace(
+            &format!("run:thread:{ROOT}:"),
+            &format!("run:thread:{encoded}:"),
+        );
+        let mut p: Value = serde_json::from_str(&text).unwrap();
+        p["thread"]["threadId"] = json!("child:demo%2F1");
+        p
+    };
+    let good = spelled("child%3Ademo%252F1");
+    let dry = success(read(&w, &id, &good, None, &[]));
+    assert_eq!(dry["requests"], 2);
+    let token = dry["selection"].as_str();
+    success(read(&w, &id, &good, token, &[]));
+    assert_eq!(
+        success(read(&w, &id, &good, token, &[]))["events_written"],
+        0
+    );
+    for wrong in [
+        "child:demo%2F1",
+        "child%3Ademo%2F1",
+        "child%253Ademo%25252F1",
+    ] {
+        reject(
+            read(&w, &id, &spelled(wrong), None, &[]),
+            "unverified_t3_item",
+        );
+    }
+}
+
+#[test]
 fn t3_native_item_selects_only_its_turn_and_replays_after_close() {
     let (w, id) = started("turn-join");
     let p = proof(&id, true);

@@ -4,7 +4,8 @@ mod antigravity;
 mod claude;
 
 use super::{
-    Guard, Launch, Reason, Witness, check_record, check_run, diagnostic, read, stale, turn, usable,
+    Guard, Launch, Reason, Witness, check_record, check_run, diagnostic, read, stale, turn, uri,
+    uri::launch_id, usable,
 };
 use crate::{
     CliAdapterKind, CliError, CopilotScope, GlobalOpts, RunTarget, Selection, SourceLog,
@@ -53,9 +54,22 @@ struct Plan {
     to_ordinal: u64,
     recent_runs: Vec<Run>,
     items: Vec<Item>,
+    delegation: Option<Delegation>,
     #[serde(skip)]
     task_interval: [u64; 2],
 }
+
+/// Independent evidence that another T3 thread launched this one.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Delegation {
+    delegation_id: String,
+    parent_thread_id: String,
+    child_thread_id: String,
+}
+
+/// T3 reserves this prefix for the threads it creates for delegated tasks.
+const DELEGATED_THREAD: &str = "thread:delegated-task:";
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -75,6 +89,7 @@ struct Run {
     driver_kind: Option<String>,
     file_index: Option<usize>,
     acp_log_index: Option<usize>,
+    compaction_file_index: Option<usize>,
     #[serde(default)]
     steps: Vec<Step>,
 }
@@ -113,10 +128,6 @@ impl Run {
                 .unwrap_or(&self.provider_instance_id),
         )
     }
-}
-
-fn launch_id(thread: &str, n: u64) -> String {
-    format!("run:thread:{thread}:ordinal:{n}")
 }
 
 pub(super) fn launch_event(
@@ -172,6 +183,11 @@ impl Plan {
         }
         let mut runs = BTreeMap::new();
         let mut ids = HashSet::new();
+        let primary_files: HashSet<_> = self
+            .recent_runs
+            .iter()
+            .filter_map(|r| r.file_index)
+            .collect();
         for r in &self.recent_runs {
             let provider = &r.provider_instance_id;
             if !(self.from_ordinal..=self.to_ordinal).contains(&r.ordinal)
@@ -219,6 +235,12 @@ impl Plan {
                         || r.engine() != Some(ANTIGRAVITY_RUNTIME)
                         || !r.steps.is_empty()
                 })
+                || r.compaction_file_index.is_some_and(|i| {
+                    i >= files
+                        || r.engine() != Some(CLAUDE)
+                        || r.file_index.is_none()
+                        || primary_files.contains(&i)
+                })
                 || (!r.steps.is_empty()
                     && (r.engine() != Some(ANTIGRAVITY_RUNTIME)
                         || r.file_index.is_none()
@@ -226,6 +248,24 @@ impl Plan {
             {
                 return Err(Reason::Range);
             }
+        }
+        // A delegate must never pass as an independent root. The thread name
+        // shows that a parent exists. Only the evidence can name it.
+        let mut measured = self.recent_runs.iter().filter(|r| r.file_index.is_some());
+        let valid_delegation = match &self.delegation {
+            Some(d) => {
+                usable(&d.delegation_id)
+                    && usable(&d.parent_thread_id)
+                    && d.child_thread_id == *host
+                    && d.parent_thread_id != *host
+                    && measured.all(|r| r.engine() == Some(CLAUDE))
+            }
+            None => {
+                !host.starts_with(DELEGATED_THREAD) || !measured.any(|r| r.engine() == Some(CLAUDE))
+            }
+        };
+        if !valid_delegation {
+            return Err(Reason::Delegation);
         }
         let mut seen = HashSet::new();
         for i in &self.items {
@@ -344,6 +384,7 @@ impl Plan {
                     to_ordinal: self.to_ordinal,
                     recent_runs: vec![],
                     items: vec![],
+                    delegation: self.delegation.clone(),
                     task_interval: [self.from_ordinal, self.to_ordinal],
                 });
             }
@@ -393,18 +434,21 @@ impl Plan {
         items: &[&Item],
         raw: &str,
         producer: &str,
+        log: Option<&str>,
         held: &HashMap<String, EventEnvelope>,
-    ) -> Result<(Vec<EventEnvelope>, usize), Reason> {
+    ) -> Result<claude::Selected, Reason> {
         let ended = matches!(
             r.status.as_str(),
             "completed" | "interrupted" | "failed" | "cancelled"
         );
-        let (mut events, pending) = claude::select(&self.run_id, producer, raw, items, ended)?;
-        let thread = PublicAnchor::derive("art-t3-thread-v1", &self.thread.thread_id);
+        let mut selected = claude::select(&self.run_id, producer, raw, items, ended, log)?;
+        let host = |id: &str| PublicAnchor::derive("art-t3-thread-v1", id);
+        let thread = host(&self.thread.thread_id);
+        let delegation = self.delegation.as_ref();
         let mut facts = Vec::new();
-        for event in &mut events {
+        for event in &mut selected.events {
             let EventPayload::RequestCompleted {
-                native_message_id: Some(id),
+                native_message_id,
                 request_id,
                 raw_usage,
                 ..
@@ -412,8 +456,15 @@ impl Plan {
             else {
                 return Err(Reason::Native);
             };
-            *id = execution::claude_message(id).to_string();
-            let key = RecordKey::ClaudeTranscript(TranscriptRecord::Message(id.clone()));
+            let record = if let Some(id) = native_message_id {
+                *id = execution::claude_message(id).to_string();
+                TranscriptRecord::Message(id.clone())
+            } else {
+                let id = event.native_event_id.as_mut().ok_or(Reason::Native)?;
+                *id = execution::claude_compaction(id).to_string();
+                TranscriptRecord::CompactRequest(id.clone())
+            };
+            let key = RecordKey::ClaudeTranscript(record);
             *request_id = key.entity(&self.run_id);
             *raw_usage = None;
             event.ingest_event_id = key.encode();
@@ -426,9 +477,11 @@ impl Plan {
                 runtime_version: None,
                 instance: observations::instance(CLAUDE, &r.provider_instance_id),
                 host_thread: thread.clone(),
-                root_thread: thread.clone(),
+                root_thread: delegation
+                    .map_or_else(|| thread.clone(), |d| host(&d.parent_thread_id)),
                 agent_ref: "root".into(),
-                delegation: None,
+                delegation: delegation
+                    .map(|d| PublicAnchor::derive("art-t3-delegation-v1", &d.delegation_id)),
                 native_parent: None,
                 cli_thread: None,
                 response: None,
@@ -443,8 +496,8 @@ impl Plan {
                 facts.push(usage.event(&self.run_id, crate::now_ms()));
             }
         }
-        events.extend(facts);
-        Ok((events, pending))
+        selected.events.extend(facts);
+        Ok(selected)
     }
 
     fn planner(&self, r: &Run, session: &str, position: u64, created_at_ms: i64) -> Guard {
@@ -582,6 +635,7 @@ impl Reader<'_> {
         file: &Path,
         raw: &str,
         items: &[&Item],
+        // The ACP server log or the Claude Code compaction log.
         diagnostic: Option<&str>,
         checked: &mut Checked,
     ) -> Result<Value, CliError> {
@@ -601,12 +655,28 @@ impl Reader<'_> {
                 details = self.native(file, producer, &guard, checked)?;
             }
             Some(CLAUDE) => {
-                let (events, pending) = self
+                let selected = self
                     .plan
-                    .claude(r, items, raw, producer, &checked.held)
+                    .claude(r, items, raw, producer, diagnostic, &checked.held)
                     .map_err(err)?;
-                details["pending_requests"] = json!(pending);
-                checked.events.extend(events);
+                if let Some(log) = diagnostic {
+                    checked.bindings.push(crate::content_digest(log));
+                }
+                // Compare the exact request set with report task --members
+                // without exposing any native identifier or transcript text.
+                let mut keys: Vec<_> = selected
+                    .events
+                    .iter()
+                    .filter(|e| matches!(e.payload, EventPayload::RequestCompleted { .. }))
+                    .map(|e| e.ingest_event_id.as_str())
+                    .collect();
+                keys.sort_unstable();
+                details["request_set_sha256"] = json!(crate::content_digest(&keys.join("\n")));
+                details["pending_requests"] = json!(selected.pending);
+                details["compactions"] = json!(selected.compactions);
+                details["missing_compactions"] = json!(selected.missing_compactions);
+                details["delegated"] = json!(self.plan.delegation.is_some());
+                checked.events.extend(selected.events);
             }
             Some(ANTIGRAVITY_RUNTIME) => {
                 let provider = &r.provider_instance_id;
@@ -683,7 +753,8 @@ impl Reader<'_> {
                 && let Some(index) = r.file_index
             {
                 let path = &files[index];
-                for i in [Some(index), r.acp_log_index].into_iter().flatten() {
+                let diagnostic = r.acp_log_index.or(r.compaction_file_index);
+                for i in [Some(index), diagnostic].into_iter().flatten() {
                     if let std::collections::hash_map::Entry::Vacant(entry) = logs.entry(i) {
                         entry.insert(read(&files[i], self.cli)?);
                     }
@@ -694,7 +765,7 @@ impl Reader<'_> {
                     path,
                     &logs[&index],
                     items,
-                    r.acp_log_index.map(|i| logs[&i].as_str()),
+                    diagnostic.map(|i| logs[&i].as_str()),
                     &mut checked,
                 )?
             } else {

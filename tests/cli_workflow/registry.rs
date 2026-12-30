@@ -171,6 +171,10 @@ fn runtime_discovery_and_host_capabilities_are_separate_offline_checks() {
         assert_eq!(source["timeline"]["schema_version"], 5);
         assert_eq!(source["locate"]["supported"], false);
         assert_eq!(source["inspect_only"], false);
+        let claude = source["source"] == "claude_code_transcript";
+        for key in ["compaction_file_index", "delegation"] {
+            assert_eq!(source["timeline"].get(key).is_some(), claude);
+        }
         assert_eq!(source["guarded_import"]["scope"], "bounded_requests");
         if source["source"] == "codex_desktop_jsonl" {
             assert_eq!(

@@ -26,7 +26,9 @@ refused. Verify the delegation and preview the original file again.
    understands schema v3 can still reject a new event or ignore a new field.
 3. **Rebuild local reports.** Select the same dataset and data directory as
    before. Run `art sync rebuild` for SQLite layout 55. Writers refresh
-   the claim catalog to version 21. Replay needs only the published records.
+   the claim catalog to version 21 in 0.12.1. The next writer rebuilds it
+   at version 22 to reserve compaction request digests across direct and
+   hosted imports. Replay needs only the published records.
    Keep any authorized originals you need to [recover missing evidence](#when-to-return-to-the-source).
 4. **Check the result.** Run `art validate` and `art report doctor`. Compare
    the same work items before and after the upgrade. For a proposed data
@@ -172,6 +174,12 @@ identity. A model or file format cannot establish either one.
   matching prefix is valid. Retain ordered `codex_turn.members` and any
   `prefix` witnesses. Revert suffixes keep separate response keys and
   `hosted_member.history`. Existing ordinal keys remain valid.
+- **Claude Code delegates and compactions.** ART 0.12.1 and earlier reject a
+  `hosted_member` whose `root` agent carries a delegation, and one that binds
+  a compaction request. Upgrade every reader and the validator of the data
+  repository before you publish either. The parent of a delegated Claude
+  Code Run must be in the same dataset and present in the publication or
+  its baseline. Records of ordinary threads and their replays are unchanged.
 - **Ownership.** A T3 request needs its own `hosted_member`. The catalog
   also reserves direct Claude transcript identities. Mixed hosted and
   unbound Desktop usage on one thread, conflicting CLI thread aliases

@@ -1,42 +1,11 @@
 //! T3 ACP tool IDs can identify individual native planner requests. A
 //! provider turn number or a text segment alone only identifies a session.
-use super::{Item, Reason};
+use super::{Item, Reason, uri};
 use agent_run_tracker::{adapters::parse_rfc3339_to_epoch_ms, identity::PublicAnchor};
 use serde::Deserialize;
 use std::collections::HashSet;
 
 const PREFIX: &str = "turn-item:provider:antigravity:native-item:";
-
-/// Accept exactly the UTF-8 component spelling produced by T3's
-/// encodeURIComponent, including its extra five unescaped punctuation marks.
-pub(super) fn decode_uri(value: &str) -> Option<String> {
-    fn plain(b: u8) -> bool {
-        b.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&b)
-    }
-    fn hex(b: u8) -> Option<u8> {
-        match b {
-            b'0'..=b'9' => Some(b - b'0'),
-            b'A'..=b'F' => Some(b - b'A' + 10),
-            _ => None,
-        }
-    }
-    let mut decoded = Vec::with_capacity(value.len());
-    let mut bytes = value.bytes();
-    while let Some(b) = bytes.next() {
-        if plain(b) {
-            decoded.push(b);
-        } else if b == b'%' {
-            let escaped = (hex(bytes.next()?)? << 4) | hex(bytes.next()?)?;
-            if plain(escaped) {
-                return None;
-            }
-            decoded.push(escaped);
-        } else {
-            return None;
-        }
-    }
-    String::from_utf8(decoded).ok()
-}
 
 struct Evidence {
     session: String,
@@ -52,10 +21,10 @@ fn identify(items: &[&Item], instance: &str) -> Result<Evidence, Reason> {
         let Some(encoded) = item.item_id.strip_prefix(PREFIX) else {
             continue;
         };
-        let id = decode_uri(encoded).ok_or(Reason::Activity)?;
+        let id = uri::decode(encoded).ok_or(Reason::Activity)?;
         let (native, scoped) = if let Some(rest) = id.strip_prefix("provider-instance:") {
             let (provider, native) = rest.split_once(':').ok_or(Reason::Activity)?;
-            if decode_uri(provider).as_deref() != Some(instance) {
+            if uri::decode(provider).as_deref() != Some(instance) {
                 return Err(Reason::Instance);
             }
             (native, true)
@@ -442,11 +411,11 @@ mod tests {
     #[test]
     fn component_requires_canonical_escaping_and_valid_utf8() {
         assert_eq!(
-            decode_uri("a-_.!~*'()%3A%2B%25%E5%8D%81").as_deref(),
+            uri::decode("a-_.!~*'()%3A%2B%25%E5%8D%81").as_deref(),
             Some("a-_.!~*'():+%十")
         );
         for bad in ["a:b", "a+b", "a%3ab", "%", "%2", "%61", "%FF", "十"] {
-            assert!(decode_uri(bad).is_none());
+            assert!(uri::decode(bad).is_none());
         }
     }
 

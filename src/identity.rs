@@ -1126,6 +1126,19 @@ pub fn claims(event: &EventEnvelope) -> Vec<Claim> {
             message,
         });
     }
+    // A compaction names no message. Both readers reserve its request digest.
+    if let Ok(RecordKey::ClaudeTranscript(TranscriptRecord::CompactRequest(id))) =
+        RecordKey::decode(&event.ingest_event_id)
+    {
+        out.push(Claim::Message {
+            source: CLAUDE_TRANSCRIPT.into(),
+            message: if PublicAnchor::parse(&id).is_ok() {
+                id
+            } else {
+                crate::execution::claude_compaction(&id).to_string()
+            },
+        });
+    }
     if let Ok(RecordKey::ClaudeEvents(SessionEventRecord::Turn { result, .. })) =
         RecordKey::decode(&event.ingest_event_id)
     {

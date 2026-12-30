@@ -56,7 +56,7 @@ use crate::schema::EventEnvelope;
 /// a reader, so a rule change never leaves results of the old rule behind.
 /// `tests::what_a_line_is_indexed_as_belongs_to_the_catalog_version` fails
 /// when the derivation changes without a new version.
-const CATALOG_VERSION: u32 = 21;
+const CATALOG_VERSION: u32 = 22;
 const CATALOG_FILE: &str = "catalog.sqlite";
 /// The stream of files that hold a cumulative record of no known stream.
 const SUSPECT_STREAM: &str = "";
@@ -956,6 +956,29 @@ mod tests {
             }
         })
         .to_string();
+        let compaction = serde_json::json!({
+            "schema_version": 3,
+            "ingest_event_id": "claude_code_transcript:compact_req:req_1",
+            "native_event_id": "req_1",
+            "run_id": run,
+            "recorded_at_ms": 10,
+            "event_type": "request_completed",
+            "request_id": "r",
+            "raw_model_id": "claude-opus-5-6",
+            "effort": reading["effort"].clone(),
+            "status": "succeeded",
+            "usage": reading["usage"].clone(),
+            "provenance": {
+                "source": "claude_code_transcript",
+                "producer_instance_id": "prod",
+                "source_anchor": "src_a69b32d57f1a6e9ead31b3687f1504e0",
+                "metric_mode": "delta",
+                "scope": "run_self",
+                "completeness": "complete",
+                "adapter_version": "test"
+            }
+        })
+        .to_string();
         let native = crate::adapters::codex::parse_codex_jsonl(
             &run,
             None,
@@ -1064,6 +1087,7 @@ mod tests {
                 .to_string(),
             ),
             ("session event turn", turn),
+            ("transcript compaction", compaction),
             (
                 "planner origin",
                 serde_json::to_string(
@@ -1088,7 +1112,7 @@ mod tests {
             .map(|(label, line)| (*label, indexed(line)))
             .collect();
         let expected: (u32, Vec<(&str, &str)>) = (
-            21,
+            22,
             vec![
                 (
                     "reading",
@@ -1137,6 +1161,10 @@ mod tests {
                 (
                     "session event turn",
                     "claims=[id:claude_code_session_events:turn:r1:claude-opus-5-6 turn:claude_code_session_events:r1] anchors=[claude_code_session_events/src_a69b32d57f1a6e9ead31b3687f1504e0] streams=[] unclassified=false",
+                ),
+                (
+                    "transcript compaction",
+                    "claims=[id:claude_code_transcript:compact_req:req_1 msg:claude_code_transcript:src_21dd6d88c00dbaa4a8a9cccfb8f79f23] anchors=[claude_code_transcript/src_a69b32d57f1a6e9ead31b3687f1504e0] streams=[] unclassified=false",
                 ),
                 (
                     "planner origin",

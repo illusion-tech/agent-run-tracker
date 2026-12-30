@@ -374,7 +374,7 @@ fn a10_a15_a18_delegation_revision_does_not_move_the_charge_or_role() {
 }
 
 // All Git refs in these tests belong to an isolated, disposable local directory.
-pub(super) fn baseline(w: &Workspace) -> std::path::PathBuf {
+pub(crate) fn baseline(w: &Workspace) -> std::path::PathBuf {
     use crate::run_git;
     let remote = w.root.join("baseline.git");
     run_git(

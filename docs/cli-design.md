@@ -1633,7 +1633,8 @@ For each [T3 engine](adapters.md#hosting-a-native-engine), check
 stretch of the same engine, provider instance and native session.
 A restart or a return to an earlier engine starts another Run. A model
 change within a continuing session can stay on the same Run. Keep the
-same verified work items on all targets. Handle delegations separately.
+same verified work items on all targets. A delegated thread needs its own
+import. For Claude Code see [delegated threads](#delegated-claude-code-threads).
 
 ```sh
 art --json --repo "$repo" --data-repo "$data" ingest t3 \
@@ -1672,6 +1673,11 @@ The T3 thread and launch identifiers are independent of ART Run IDs.
   Supply `--run` in chronological segment order. A single `--year-month`
   applies to all targets, or repeat it once per target. The default is
   the current UTC month. Supply only local items from the selected Runs.
+- **Identifiers.** Copy `threadId` and every `runId` unchanged. T3 encodes
+  the thread inside a `runId` with `encodeURIComponent`. The thread
+  `child:demo%2F1` has the launch `run:thread:child%3Ademo%252F1:ordinal:1`.
+  ART compares that exact form. A missing or repeated escape fails with
+  `unverified_t3_item`.
 - **Missing launches.** Keep `queued`, `starting`, `preparing` and
   `rolled_back` launches without a file. They preserve a gap and add no
   requests. A rollback does not remove usage observed earlier. If an
@@ -1704,7 +1710,22 @@ The T3 thread and launch identifiers are independent of ART Run IDs.
   a nonempty `stop_reason` qualifies once the host launch has ended.
   Check `pending_requests` for unsettled messages. No child contributes
   to the parent's usage. A tool identifier links a request and proves no tool
-  outcome. Only a digest of the message ID is stored.
+  outcome. Only a digest of the message ID is stored. To reconcile a
+  launch with `report task --members`, compare `request_set_sha256` in
+  preview and confirmation. This is the lowercase SHA-256 of the sorted
+  public request `record_id` values for that selection, joined with LF
+  and no trailing LF. Include any selected compaction requests.
+- **Claude Code compactions.** With separate permission to read the session's
+  [compaction log](sources/claude_code_transcript.md#compaction-calls), pass
+  it as another `--file` and set `compactionFileIndex` on the launch. ART
+  opens no other file. Each attributed call is a request of its own. It must
+  name the segment that the boundary closes. The main messages immediately
+  before and after that boundary must both match the launch. A summary can
+  start as early as the first message in that uninterrupted sequence of
+  matches, and its answer must arrive by the boundary. `compactions` counts
+  these calls. `missing_compactions` counts boundaries next to a matched
+  message without exactly one such call, including when no log is supplied.
+  A boundary at the edge can belong to a neighboring launch and stays a gap.
 - **Antigravity.** Use the native
   `brain/<conversation>/.system_generated/logs/` transcript. The ACP
   instance and session must agree with the evidence and canonical path.
@@ -1756,6 +1777,39 @@ turn explicitly included in this task or contribute its usage.
 unmatched requests. An isolated import has no knowledge of turns
 outside its declared interval. Record task boundaries explicitly, including
 any missing tail. See the [portable collection procedure](../skills/agent-run-tracker/references/ingestion.md#collect-a-t3-task-across-engines).
+
+##### Delegated Claude Code threads
+
+Give a delegated Claude Code thread its own ART Run, registered with
+`run start --parent` and its actual role, such as `review`. Import its
+launches with a projection of the delegated thread and add the independently
+observed relation at the top level:
+
+```json
+"delegation": {
+  "delegationId": "delegation-A",
+  "parentThreadId": "demo",
+  "childThreadId": "thread:delegated-task:command%3Aexample"
+}
+```
+
+Use the delegation receipt's `taskId` as `delegationId`. Check its
+`childThreadId` against `thread.threadId` and the issuing thread against
+the child's `parentThreadId`. The requests stay on the child
+Run with their actual engine and never join the thread of the parent. ART
+stores digests of the relation. The T3 parent Run must already be registered
+in the same dataset. All children must agree on its thread, and its first
+hosted request must identify that thread even when it arrives later.
+A missing parent fails with `missing_member_endpoint` and a mismatch with
+`invalid_member_endpoint`. Publish the parent first or include both Runs
+in the [same publication](#publication-art-publish).
+
+A thread whose ID starts with `thread:delegated-task:` is never imported as an
+independent Claude Code root. Without the relation the import fails with
+`invalid_delegation`, and the work stays a gap until the evidence arrives.
+Never derive the relation from the ID, a model or matching amounts. This
+object covers Claude Code only. For a Codex or Antigravity delegate use a
+[verified launch](#import-a-verified-launch).
 
 #### Select a Codex turn from T3
 
@@ -2045,11 +2099,11 @@ error formats. Unreadable files still exit 1.
 | --- | --- |
 | `invalid_evidence_format`, `unsupported_evidence_version` | Verify the schema, field types and allowed fields for the selected source. |
 | `evidence_run_mismatch`, `evidence_harness_mismatch`, `evidence_runtime_mismatch` | Match the target Run, host and engine independently. |
-| `evidence_agent_mismatch`, `invalid_delegation` | Verify the subject and both endpoints of a delegation. |
+| `evidence_agent_mismatch`, `invalid_delegation` | Verify the subject and both endpoints of a delegation. A delegated Claude Code thread needs `delegation` and a Run registered with `--parent`. |
 | `evidence_session_mismatch`, `evidence_thread_mismatch` | Match the native session and thread separately. |
 | `evidence_range_mismatch`, `evidence_request_count_mismatch` | Verify inclusive bounds and the complete ordered request list for those bounds. |
 | `evidence_position_mismatch`, `evidence_response_mismatch` | Compare each ordinal or step and each response ID with the independent record. |
-| `unverified_t3_item` | Check the T3 thread, launch, provider instance and native item identities. Exclude inherited items. Supply one completed anchor per measured Codex turn. |
+| `unverified_t3_item` | Copy the T3 identifiers unchanged. Check the T3 thread, launch, provider instance and native item identities. Exclude inherited items. Supply one completed anchor per measured Codex turn. |
 | `t3_segment_mismatch` | Supply one distinct ART Run for each verified segment, in order. Check engine, provider instance, native session, missing ordinals, unverified launches and repeated year and month arguments. |
 | `invalid_t3_timeline` | Verify the interval, launch identity and owner of every referenced request. Do not reuse an ordinal for another launch or move a request to a different turn. |
 | `unverified_codex_turn`, `invalid_codex_turn` | Check the root turn, lifecycle, active prefix and previous assignments. Never reuse a host Run for a different turn. |

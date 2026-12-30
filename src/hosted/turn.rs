@@ -1,6 +1,6 @@
 //! Join one explicitly selected T3 Run to a root Codex turn via a native
 //! activity item. No prompt, output, command, clock or directory matching.
-use super::{Launch, Reason, Witness, usable};
+use super::{Launch, Reason, Witness, uri::launch_id, usable};
 use agent_run_tracker::{
     execution::CODEX,
     identity::{PublicAnchor, T3_DESKTOP},
@@ -329,7 +329,7 @@ impl Activity {
             || !usable(host)
             || !usable(&run.provider_instance_id)
             || run.ordinal == 0
-            || run.run_id != format!("run:thread:{host}:ordinal:{}", run.ordinal)
+            || run.run_id != launch_id(host, run.ordinal)
             || self.item.run_id != run.run_id
             || self
                 .item
