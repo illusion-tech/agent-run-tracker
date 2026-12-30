@@ -500,6 +500,10 @@ On failure the last object with `diagnostic_version: 1` gives `phase`,
 - For `preview`, repeat the preview and review the selection. For
   `verify_target`, reconcile the intended target and all completed or unknown
   steps. Always do this for `partial` and `unknown` outcomes.
+  For `run_not_found`, check the dataset, Run ID and month. For
+  `member_destination_mismatch`, check every push URL against the reviewed
+  destination. For `missing_member_endpoint`, verify which related Run the
+  baseline needs. Review a fresh preview after correcting the target.
   If `run finalize` reports `deferred_cleanup_failed`, check `run_end`.
   Both `completed` and `already_done` mean the end is recorded. Repair the
   cleanup condition and repeat `finalize` for that Run. During publication,

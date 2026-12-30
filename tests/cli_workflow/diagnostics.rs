@@ -52,7 +52,9 @@ pub(crate) fn check_receipt(path: &[&str], present: &[&str], receipt: &Value) {
             "boolean" => v.is_boolean(),
             "integer" => v.is_i64() || v.is_u64(),
             "object" => v.is_object(),
+            "nullable_array" => v.is_array() || v.is_null(),
             "nullable_object" => v.is_object() || v.is_null(),
+            "nullable_string" => v.is_string() || v.is_null(),
             "object_or_array" => v.is_object() || v.is_array(),
             "string" => v.is_string(),
             _ => false,
@@ -108,6 +110,74 @@ fn both_languages_agree_on_parse_validation_locks_and_idle_worktrees() {
         assert_eq!(run("en"), run("zh-CN"));
     };
     let end = ["run", "end", "--status", "succeeded"];
+    let id = "run_00000000000000000000000000";
+    let restore = [
+        "run",
+        "restore",
+        "--task",
+        "gh:illusion-tech/demo#1",
+        "--role",
+        "review",
+        "--harness",
+        "openai/codex/cli",
+        "--harness-version",
+        "1",
+        "--started-at-ms",
+        "1",
+        "--ended-at-ms",
+        "2",
+        "--status",
+        "succeeded",
+    ];
+    for (args, code) in [
+        (
+            &["--run", "bad", "--year-month", "2026-12"][..],
+            "invalid_run_id",
+        ),
+        (
+            &["--run", id, "--year-month", "2026-12", "--parent", "bad"],
+            "invalid_run_id",
+        ),
+        (&["--run", id, "--year-month", "bad"], "invalid_year_month"),
+    ] {
+        both(&[&restore[..], args].concat(), 2, "execute", code, "never");
+    }
+    for args in [
+        &["run", "list", "--task", "bad"][..],
+        &["report", "task", "bad"],
+        &[
+            "report",
+            "task",
+            "gh:illusion-tech/demo#1",
+            "--include-task",
+            "bad",
+        ],
+    ] {
+        both(args, 2, "execute", "invalid_work_item", "never");
+    }
+    both(
+        &[
+            "report",
+            "task",
+            "gh:illusion-tech/demo#1",
+            "--include-task",
+            "gh:other/demo#2",
+        ],
+        2,
+        "execute",
+        "member_work_item_elsewhere",
+        "never",
+    );
+    let missing = [&end[..], &["--run", id, "--year-month", "2026-12"]].concat();
+    let month = data.join("data/v1/repos/demo/runs/2026-12");
+    both(&missing, 1, "execute", "run_not_found", "verify_target");
+    assert!(!month.exists());
+    fs::create_dir_all(&month).unwrap();
+    both(&missing, 1, "execute", "run_not_found", "verify_target");
+    let lock =
+        agent_run_tracker::write::acquire_run_write_lock(&data, "demo", "2026-12", id).unwrap();
+    both(&missing, 1, "execute", "lock_unverified", "verify_target");
+    drop(lock);
     for args in [
         &["report", "breakdown", "bad-work-item"][..],
         &[
@@ -182,6 +252,12 @@ fn both_languages_agree_on_parse_validation_locks_and_idle_worktrees() {
     let start = call("en", &["run", "start", "--harness", "openai/codex/cli"]);
     assert!(start.status.success(), "{start:?}");
     let receipt: Value = serde_json::from_slice(&start.stdout).unwrap();
+    let status = call("en", &["run", "status"]);
+    check_receipt(
+        &["run", "status"],
+        &[],
+        &serde_json::from_slice(&status.stdout).unwrap(),
+    );
     let file = receipt["jsonl_path"].as_str().unwrap();
     let before = fs::read(file).unwrap();
     both(
@@ -209,6 +285,69 @@ fn both_languages_agree_on_parse_validation_locks_and_idle_worktrees() {
     fs::remove_dir_all(root).unwrap();
 }
 
+#[test]
+fn source_refusals_keep_their_codes_in_both_languages() {
+    let root = temp_dir("diagnostic-sources");
+    fs::write(root.join("sample.jsonl"), br#"{"a":1}"#).unwrap();
+    for lang in ["en", "zh-CN"] {
+        for (adapter, code) in [
+            ("codex", "unsupported_codex_format"),
+            ("mcode", "unsupported_mcode_log"),
+            ("claude-code-events", "unsupported_session_events"),
+            ("claude-code", "unsupported_claude_code_log"),
+            ("zcode", "missing_source_anchor"),
+            ("opencode", "missing_source_anchor"),
+        ] {
+            let out = run_art(
+                &root,
+                &root.join("config"),
+                &[
+                    "--json",
+                    "--lang",
+                    lang,
+                    "ingest",
+                    "inspect",
+                    adapter,
+                    "--file",
+                    "sample.jsonl",
+                ],
+            );
+            let diag = snapshot(out, 2, "execute", code, "never");
+            assert!(diag["error"].as_str().unwrap().contains(code));
+        }
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn minify_is_one_option_across_all_report_levels() {
+    let root = temp_dir("report-minify");
+    let task = "gh:illusion-tech/demo#1";
+    for args in [
+        &["--minify", "report", "summary", "--minify"][..],
+        &["report", "--minify", "summary", "--minify"],
+        &["--minify", "report", "--minify", "doctor"],
+        &["--minify", "report", "task", task, "--minify"],
+        &[
+            "--minify",
+            "report",
+            "task",
+            task,
+            "--fields",
+            "total_runs",
+            "--minify",
+        ],
+    ] {
+        let out = run_art(
+            &root,
+            &root.join("config"),
+            &[&["--json"][..], args].concat(),
+        );
+        snapshot(out, 2, "parse", "argument_conflict", "never");
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
 fn option<'a>(desc: &'a Value, id: &str) -> &'a Value {
     desc["arguments"]
         .as_array()
@@ -216,6 +355,84 @@ fn option<'a>(desc: &'a Value, id: &str) -> &'a Value {
         .iter()
         .find(|a| a["id"] == id)
         .unwrap_or_else(|| panic!("missing {id} on {}", desc["path"]))
+}
+
+fn check_hosted_constraints(action: &str, desc: &Value) {
+    let rules = desc["constraints"].as_array().unwrap();
+    if action != "antigravity" {
+        let arg = option(desc, "primary_source");
+        assert_eq!(
+            arg["values"],
+            json!(["codex_cli_jsonl", "codex_desktop_jsonl"])
+        );
+    }
+    for (adapter, runtime) in [
+        ("codex", "openai/codex"),
+        ("antigravity", "google/antigravity"),
+    ] {
+        if action == "inspect" || action == adapter {
+            assert!(
+                rules.iter().any(|r| r["if_present"] == "evidence_file"
+                    && (action != "inspect" || r["if_value"]["adapter"] == adapter)
+                    && r["requires_value"]["runtime"] == runtime),
+                "{action} {adapter}"
+            );
+        }
+    }
+    if action == "inspect" {
+        assert_eq!(option(desc, "year_month")["requires"], json!(["run"]));
+        assert_eq!(desc["result"]["optional_fields"]["selection"], "string");
+        let adapters = option(desc, "adapter");
+        for adapter in adapters["values"].as_array().unwrap() {
+            let excluded = rules.iter().any(|r| {
+                r["if_value"]["adapter"] == *adapter
+                    && r["conflicts_with"]
+                        .as_array()
+                        .is_some_and(|ids| ids.contains(&json!("evidence_file")))
+            });
+            assert_eq!(
+                excluded,
+                adapter != "codex" && adapter != "antigravity",
+                "{adapter}"
+            );
+        }
+    }
+    if action != "inspect" {
+        let mode = rules
+            .iter()
+            .find(|r| r["if_any_present"].is_array())
+            .unwrap();
+        assert_eq!(
+            mode["if_any_present"],
+            json!(["runtime", "agent_ref", "evidence_file"])
+        );
+    }
+    let guard = rules
+        .iter()
+        .find(|constraint| {
+            constraint["if_present"] == "evidence_file" && constraint["conflicts_with"].is_array()
+        })
+        .unwrap();
+    if action != "antigravity" {
+        assert_eq!(guard["if_absent"], "primary_source");
+        assert_eq!(guard["requires_value"]["counter_start"], "0");
+        assert!(
+            guard["conflicts_with"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("execution_id"))
+        );
+    }
+    if action != "codex" {
+        for flag in ["since_ms", "until_ms"] {
+            assert!(
+                guard["conflicts_with"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(flag))
+            );
+        }
+    }
 }
 
 #[test]
@@ -262,27 +479,32 @@ fn describe_ignores_broken_config_git_and_log_paths_and_keeps_private_errors_pri
             .contains(&json!("end"))
     );
     assert_eq!(describe(&["run", "list"])["result"]["format"], "array");
+    let report = describe(&["report", "summary"]);
+    for (id, scope) in [
+        ("json", json!([])),
+        ("pretty", json!(["report"])),
+        ("compact", json!(["report"])),
+        ("minify", json!(["report"])),
+    ] {
+        assert_eq!(option(&report, id)["scope"], scope, "{id}");
+    }
     let end = describe(&["run", "end"]);
     assert!(end["constraints"].as_array().unwrap().contains(&json!({
         "if_contains":{"gap_reason":"uncollected_tail"},"requires_value":{"completeness":"partial"}
+    })));
+    let defer = describe(&["run", "defer"]);
+    assert!(defer["constraints"].as_array().unwrap().contains(&json!({
+        "forbidden_values":{"gap_reason":["uncollected_tail"]}
     })));
     let watch = describe(&["copilot", "watch"]);
     assert!(watch["constraints"].as_array().unwrap().contains(&json!({
         "if_value":{"interval_ms":0},"requires_any":["once","hook"]
     })));
     let hooks = describe(&["copilot", "install-hooks"]);
-    let hook_option = |id: &str| {
-        hooks["arguments"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|row| row["id"] == id)
-            .unwrap()
-    };
-    assert_eq!(hook_option("repo")["global"], true);
-    assert_eq!(hook_option("data_repo")["global"], true);
+    assert_eq!(option(&hooks, "repo")["global"], true);
+    assert_eq!(option(&hooks, "data_repo")["global"], true);
     assert!(
-        hook_option("events")["values"]
+        option(&hooks, "events")["values"]
             .as_array()
             .unwrap()
             .contains(&json!("sessionEnd"))
@@ -291,45 +513,40 @@ fn describe_ignores_broken_config_git_and_log_paths_and_keeps_private_errors_pri
         (["report", "doctor"], "git"),
         (["report", "compare"], "sources"),
         (["ingest", "t3"], "worktree"),
+        (["run", "start"], "git"),
+        (["run", "link-commit"], "git"),
+        (["run", "handoff"], "git"),
+        (["run", "end"], "local_state"),
+        (["run", "defer"], "local_state"),
+        (["run", "finalize"], "local_state"),
     ] {
         assert!(
             describe(&path)["effects"]["reads"]
                 .as_array()
                 .unwrap()
-                .contains(&json!(resource))
+                .contains(&json!(resource)),
+            "{path:?} must declare {resource}"
         );
+    }
+    assert_eq!(
+        describe(&["run", "restore"])["effects"]["reads"],
+        json!(["config", "records"])
+    );
+    for action in ["pr", "links"] {
+        let sync = describe(&["sync", action]);
+        assert!(
+            sync["effects"]["writes"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("local_state"))
+        );
+        if action == "links" {
+            assert_eq!(sync["effects"]["writes_if"]["absent"], "dry_run");
+        }
     }
     for action in ["inspect", "codex", "antigravity"] {
         let desc = describe(&["ingest", action]);
-        let guard = desc["constraints"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|constraint| {
-                constraint["if_present"] == "evidence_file"
-                    && constraint["conflicts_with"].is_array()
-            })
-            .unwrap();
-        if action != "antigravity" {
-            assert_eq!(guard["if_absent"], "primary_source");
-            assert_eq!(guard["requires_value"]["counter_start"], "0");
-            assert!(
-                guard["conflicts_with"]
-                    .as_array()
-                    .unwrap()
-                    .contains(&json!("execution_id"))
-            );
-        }
-        if action != "codex" {
-            for flag in ["since_ms", "until_ms"] {
-                assert!(
-                    guard["conflicts_with"]
-                        .as_array()
-                        .unwrap()
-                        .contains(&json!(flag))
-                );
-            }
-        }
+        check_hosted_constraints(action, &desc);
     }
     assert_eq!(
         describe(&["copilot", "watch"])["streams"]["failure"]["stdout"],
@@ -371,6 +588,34 @@ fn describe_ignores_broken_config_git_and_log_paths_and_keeps_private_errors_pri
         json!({"network":"none","reads":[],"writes":[]})
     );
     for lang in ["en", "zh-CN"] {
+        let out = run(
+            lang,
+            &[
+                "ingest",
+                "inspect",
+                "codex",
+                "--file",
+                "absent",
+                "--harness",
+                "openai/codex/cli",
+                "--runtime",
+                "openai/codex",
+                "--run",
+                "run_00000000000000000000000000",
+                "--data-repo",
+                ".",
+                "--repo",
+                "demo",
+                "--evidence-file",
+                "absent",
+                "--primary-source",
+                "private-invalid-meter",
+            ],
+        );
+        let diag: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(diag["code"], "invalid_codex_meter");
+        assert_eq!(diag["phase"], "execute");
+        assert!(!diag.to_string().contains("private-"));
         let out = run(lang, &["describe", "private-unregistered-command"]);
         let value = snapshot(out, 2, "execute", "unknown_command", "never");
         assert!(!value.to_string().contains("private-"));

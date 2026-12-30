@@ -20,6 +20,7 @@ parse-value = 参数值无效。
 parse-invalid = 参数无效。
 parse-help = 请用 --help 核对选项和可选值。
 minify-json = --minify 需要 --json。
+minify-repeated = --minify 只能指定一次。
 pretty-json = --pretty 与 --json 不能同时使用。
 compact-conflict = --compact 不能与 --pretty 或 --json 同时使用。
 minify-report = --minify 仅用于 report。

@@ -1,7 +1,7 @@
 //! Synthetic parent and delegate records. No transcript or network access.
 use super::super::{
-    AG, CHILD, CX, MONTH, ROOT, T3, Workspace, command, reject, reject_other, started, success,
-    work_item,
+    AG, CHILD, CX, MONTH, ROOT, T3, Workspace, command, reject, reject_other, rejection, started,
+    success, work_item,
 };
 use super::{close, evidence, ingest, rebuild};
 use serde_json::{Value, json};
@@ -479,8 +479,28 @@ fn a22_publication_confirms_whole_files_from_both_ends_and_rejects_stale_approva
             "another-local-repository",
         ],
     );
-    reject_other(publish("two", true, None), "member_destination_mismatch");
+    let mismatch = rejection(publish("two", true, None));
+    assert_eq!(mismatch["code"], "member_destination_mismatch");
+    assert_eq!(mismatch["error"], "member_destination_mismatch");
+    assert_eq!(mismatch["retry"], "verify_target");
+    assert_eq!(mismatch["steps"]["push"], "not_started");
     crate::run_git(&w.data, &["config", "--unset", "remote.origin.pushurl"]);
+    let declaration = w.data.join("data/v1/datasets.json");
+    let saved = fs::read(&declaration).unwrap();
+    fs::write(
+        &declaration,
+        br#"{"schema_version":1,"datasets":{"demo":{"work_items":"gh:example/other"}}}"#,
+    )
+    .unwrap();
+    let changed = rejection(command(
+        &w,
+        &["publish", "--run", &p, "--via", "push", "--dry-run"],
+    ));
+    assert_eq!(changed["code"], "member_dataset_changed");
+    assert_eq!(changed["retry"], "verify_target");
+    assert_eq!(changed["steps"]["push"], "not_started");
+    fs::write(declaration, saved).unwrap();
+    assert_eq!(head(), original);
     let another = change(
         "phase",
         "bind",
@@ -689,7 +709,10 @@ fn a18_delegation_checks_direction_range_thread_and_publication_dependencies() {
             || String::from_utf8_lossy(&missing.stdout).contains("missing_member_endpoint"),
         "{missing:?}"
     );
-    reject_other(missing, "missing_member_endpoint");
+    let missing = rejection(missing);
+    assert_eq!(missing["code"], "missing_member_endpoint");
+    assert_eq!(missing["retry"], "verify_target");
+    assert_eq!(missing["steps"]["push"], "not_started");
     let all = success(command(
         &w,
         &[

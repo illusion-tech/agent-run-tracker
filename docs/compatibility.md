@@ -306,6 +306,18 @@ before assembling a command. For instance, the event names accepted by
 `copilot install-hooks` are now listed by the parser. An unknown event still
 exits with code 2 and is classified as `invalid_value` at parse time.
 
+Use `scope` to place inherited options. A script that supplies `--minify`
+before `report` must omit it from the report arguments. Older builds could
+accept both copies for some reports. Repeated copies now consistently fail
+with exit code 2 and `argument_conflict`. A single copy still works in either
+position. The `values` of `--primary-source` describe the existing meter
+check, including its private execution-time error for unknown sources.
+
+Check `retry` even when an unfamiliar `code` replaces a generic
+`validation_failed` or `runtime_error`. For example, a missing Run and a
+member publication destination mismatch both require target verification.
+No additional retry happens inside ART.
+
 Rust callers can use `publish_with_progress` for step details. Existing
 publication entry points and receipt types remain available. These CLI
 changes require no record migration or changes to historical validation.

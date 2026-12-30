@@ -607,9 +607,14 @@ installed binary, even if a different release wrote the data.
 - `arguments` and `groups` come from the built clap parser. Refer to arguments
   by `id` in relationships and use `long`, `short` or the one-based `position`
   to construct a command. Check the root and intermediate levels for options
-  scoped to those levels. A `global` option can also precede the subcommand.
-  For example, `--repo` can precede `init`, but the required `--data-repo`
-  must follow it. Each argument describes its type, arity per occurrence
+  scoped to those levels. For a `global` option, `scope` is the command path
+  where the option first becomes available. It remains available on every
+  descendant. For instance, `--json` has scope `[]` and can precede the
+  entire command. `--pretty` and `--compact` have scope `["report"]` and
+  must follow `report`. The root also accepts `--minify` for a report.
+  Supply it once across the entire command. For `init`, `--repo` can precede
+  the command, but the required `--data-repo` must follow it.
+  Each argument describes its type, arity per occurrence
   (null maximum means unbounded), repetition, defaults and enumerated `values`.
   An empty enumeration leaves the value to the parser and domain checks.
   For multi-value arguments, `value_names` lists the roles in order when
@@ -640,9 +645,13 @@ installed binary, even if a different release wrote the data.
   Run IDs omits `--expect-selection` and writes no records. A publication
   preview can read the network. A real publication may update a branch, a
   pull request and auto-merge. Capabilities grant no permission to use them.
-  `local_state` includes transaction locks and the local claims cache.
+  `local_state` includes pending and deferred records, transaction locks and
+  the local claims cache. Both `sync pr` and a non-preview `sync links`
+  can create local lock files even when the operation fails. `links` names
+  the per-task link records written by `sync links`.
   `sources` includes input files such as the cohort of `report compare`.
-  `git` includes local queries such as the pin check of `report doctor`.
+  `git` includes local queries such as pin checks by `run start` and
+  `report doctor`, and commit lookups by `run link-commit` and `run handoff`.
 
 #### Applying constraints
 
@@ -657,15 +666,19 @@ defaults. For example, `--interval-ms 0` requires `--once` or `--hook`.
 | `if_files_changed: true` | For publication, apply the rule if any preview file has a status other than `unchanged`. Confirm the preview with its top-level `selection`. |
 | `if_value` | Match each argument to the specified value, such as the adapter of `ingest inspect`. |
 | `if_contains` | Match an item in a list. For `gap_reason`, split on commas and trim each item. |
+| `forbidden_values` | Reject any listed value for the named argument. Apply the same item splitting and trimming as for `if_contains`. |
 | `requires_explicit`, `requires_any` | Supply all or at least one of the listed arguments, respectively. |
 | `requires_value`, `conflicts_with` | Match the required values or omit every conflicting argument, respectively. |
 | `unique_values` | Supply each value of the named argument at most once. |
 | `exclusive_values`, `requires_exactly_one` | Select at most one or exactly one member of the given set for each named argument. |
 
-For example, `ingest inspect codex` accepts ordinal bounds. A T3 proof
-also rules out `--execution-id` and requires the default counter start.
-The direct Codex CLI meter selected by `--primary-source` has its own
-rules. For JSON reports `--minify` conflicts with `--compact` and `--pretty`.
+For example, `run defer` excludes `uncollected_tail` anywhere in the gap
+list. For T3 proofs, `ingest inspect --evidence-file` accepts `codex` with
+`openai/codex` or `antigravity` with `google/antigravity`. Use `ingest t3`
+for T3 Claude Code activity. A T3 Codex proof also rules out `--execution-id`
+and requires the default counter start. The direct Codex CLI meter uses
+`--primary-source codex_cli_jsonl` or `--primary-source codex_desktop_jsonl`.
+An unknown meter still returns `invalid_codex_meter` during execution.
 
 ### Top-level setup & validation
 
@@ -3631,7 +3644,8 @@ the terminal width, destination or caller.
   warnings or an exact aggregate. For one Run, use
   [Run details](#run-details-within-a-work-item).
 - `--minify` without `--json`, with either text flag, or outside `report` exits
-  with code `2`.
+  with code `2`. Repeating it across command levels also exits with code `2`
+  and reports `argument_conflict` in JSON mode.
 - Errors go to stderr and leave stdout empty. Check the
   [exit code](#5-exit-code-contract) before you parse stdout.
 
@@ -4535,6 +4549,15 @@ and `kind: "validation"` with codes such as `missing_argument`,
 `run_without_work_item`. A failed dataset check retains the validation
 receipt and can also list recognized `violation_codes`.
 
+For malformed selectors, `run restore` reports `invalid_run_id` (including
+an invalid parent) or `invalid_year_month`. An invalid `run list --task`
+reports `invalid_work_item`. When the selected record is missing, `run end`
+and `run readiness` report `run_not_found`. Check the dataset, ID and month.
+An existing lock refusal keeps its own code. Source checks can return
+specific reasons such as `unsupported_mcode_log`, `unsupported_session_events`
+or `missing_source_anchor`. The [defer refusals](#defer-the-end) also carry
+their rule in `code`.
+
 | `retry` | Caller action | Example code |
 | --- | --- | --- |
 | `retry` | Retry the same operation within a bounded retry budget. | `preview_remote_read_failed` |
@@ -4550,6 +4573,13 @@ the push. `merge_authorization_required` applies to the requested base.
 If another base has an open PR with auto-merge enabled or in a merge queue,
 `other_base_merge_pending` requires `verify_target`. Adding `--auto-merge`
 cannot resolve that condition.
+
+For member publication, `member_destination_mismatch` means that the push
+targets differ from the reviewed fetch destination. `member_dataset_changed`
+indicates a different work-item declaration on the baseline.
+`missing_member_endpoint` indicates an absent related Run. These refusals
+require `verify_target` and leave the push step at `not_started`. Check the
+destination, declarations and required Runs before making a new preview.
 
 A busy deferred or pending record lock returns `lock_held` and `wait` before
 the end is written. After an end, a failed `run finalize` cleanup returns

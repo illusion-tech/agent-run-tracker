@@ -20,6 +20,7 @@ parse-value = Invalid argument value.
 parse-invalid = Invalid arguments.
 parse-help = See --help for accepted options and values.
 minify-json = --minify requires --json.
+minify-repeated = Specify --minify only once.
 pretty-json = --pretty conflicts with --json.
 compact-conflict = --compact conflicts with --pretty and --json.
 minify-report = --minify is available only for report.

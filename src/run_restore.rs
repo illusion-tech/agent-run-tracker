@@ -46,11 +46,11 @@ pub(super) fn restore(
     if let Some(violation) = harness_violation(&identity.harness_id) {
         return Err(CliError::Validation(violation.to_string()));
     }
-    validate_run_id(&id).map_err(CliError::Validation)?;
+    validate_run_id(&id).map_err(CliError::invalid_run_id)?;
     if let Some(parent) = &identity.parent_run_id {
-        validate_run_id(parent).map_err(CliError::Validation)?;
+        validate_run_id(parent).map_err(CliError::invalid_run_id)?;
     }
-    validate_year_month(&identity.year_month).map_err(CliError::Validation)?;
+    validate_year_month(&identity.year_month).map_err(CliError::invalid_month)?;
     let root = run_data_root(cwd, &resolve_data_repo(cli.data_repo.as_deref(), cfg)?)?;
     let repo = repo_key(
         &repos_dir(&root),

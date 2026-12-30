@@ -533,6 +533,7 @@ fn at_home(lines: &[String]) -> Vec<String> {
 
 fn refused(out: &std::process::Output, code: &str) {
     assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert_eq!(error_of(out)["code"], code, "{out:?}");
     assert!(
         String::from_utf8_lossy(&out.stderr).contains(code),
         "{out:?}"
@@ -2222,6 +2223,10 @@ fn defer_refuses_what_finalize_could_not_close() {
         &cli.defer(&["--gap-reason", "uncollected_tail"]),
         "deferred_uncollected_tail",
     );
+    refused(
+        &cli.defer(&["--gap-reason", "missing_usage, uncollected_tail "]),
+        "deferred_uncollected_tail",
+    );
     let file = cli.write(&[api("A-req", "2026-12-08T09:59:58.000Z")]);
     let since = T.to_string();
     cli.json(&[
@@ -2259,6 +2264,16 @@ fn defer_refuses_what_finalize_could_not_close() {
     refused(&cli.defer(&[]), "deferred_unsupported_source");
     assert_eq!(cli.json(&["run", "status"])["active"]["run_id"], json!(run));
     assert!(!cli.deferred_record(&run).exists());
+}
+
+#[test]
+fn defer_recognizes_an_ended_run_behind_the_pointer() {
+    let cli = Cli::new();
+    let (run, _) = cli.start();
+    cli.json(&["run", "end", "--run", &run, "--status", "succeeded"]);
+    let out = cli.defer(&[]);
+    refused(&out, "deferred_run_ended");
+    assert_eq!(error_of(&out)["retry"], "verify_target");
 }
 
 /// A deferred Run that another worktree ended needs no import: `finalize`
@@ -2630,10 +2645,9 @@ fn an_interrupted_deferral_is_completed_not_replaced() {
         "pid=1\n",
     )
     .unwrap();
-    refused(
-        &cli.art(&["run", "defer", "--status", "failed"]),
-        "deferred_record_conflict",
-    );
+    let conflict = cli.art(&["run", "defer", "--status", "failed"]);
+    refused(&conflict, "deferred_record_conflict");
+    assert_eq!(error_of(&conflict)["retry"], "verify_target");
     let again = cli.defer(&[]);
     assert!(again.status.success(), "{again:?}");
     let out: Value = serde_json::from_slice(&again.stdout).unwrap();
@@ -2655,6 +2669,17 @@ fn defer_binds_the_content_the_import_read() {
     let mut lines = unanswered();
     let file = cli.write(&lines);
     cli.ingest(&file, None);
+    // Old pending records can predate the length used to bind the prefix.
+    let pending = cli.pending_record(&run);
+    let saved = fs::read(&pending).unwrap();
+    let mut old: Value = serde_json::from_slice(&saved).unwrap();
+    old["imports"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("snapshot_len");
+    fs::write(&pending, old.to_string()).unwrap();
+    refused(&cli.defer(&[]), "deferred_import_unbound");
+    fs::write(pending, saved).unwrap();
     // Another session's transcript takes the path before the deferral.
     cli.write(&[
         api("X-req", "2026-12-08T09:59:58.000Z"),
@@ -2662,7 +2687,9 @@ fn defer_binds_the_content_the_import_read() {
         progress("2026-12-08T10:00:01.000Z"),
         progress("2026-12-08T10:00:02.000Z"),
     ]);
-    refused(&cli.defer(&[]), "deferred_source_changed");
+    let changed = cli.defer(&[]);
+    refused(&changed, "deferred_source_changed");
+    assert_eq!(error_of(&changed)["retry"], "verify_target");
     assert_eq!(cli.json(&["run", "status"])["active"]["run_id"], json!(run));
     assert!(!cli.deferred_record(&run).exists());
     // The source the import read, grown since, is accepted.
