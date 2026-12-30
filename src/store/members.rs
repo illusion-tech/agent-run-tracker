@@ -390,8 +390,7 @@ impl TelemetryDb {
         let mut selected = BTreeSet::new();
         let mut owners = BTreeMap::new();
         let mut stmt = self
-            .conn
-            .prepare_cached(
+            .prepare_coverage(
                 "SELECT t.owner, r.harness_id, r.gap_reason, r.coverage_reason FROM member_tasks t JOIN run_coverage r ON t.owner=r.run_id
              WHERE t.task_id=?1 AND (?2 IS NULL OR t.owner=?2)
              AND (NOT ?3 OR r.status IN ('failed','cancelled','aborted'))
