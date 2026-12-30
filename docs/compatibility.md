@@ -266,8 +266,10 @@ incomplete batches can fail. Rebuild from complete Run files.
   digest requires the native attempt. A conflicting root runtime rejects
   the batch even when declared later.
 - Supply a native child member in the same batch as its first child
-  history or an earlier batch. A later parent request must agree with
-  the usage witnessed in copied history.
+  history or an earlier batch. Parent requests and subsequent native
+  readings must agree with the usage witnessed in copied history.
+  This check applies in either import order. It leaves Runs without
+  child history unchanged.
 - A Claude Code compaction belongs to one Run across direct and T3
   imports. A second owner fails with `record_owned_by_other_run` on
   incremental import and on rebuild. Layout 55 remains valid. When an

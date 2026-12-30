@@ -145,6 +145,9 @@ For a first-level child C of root P the following checks apply.
    Child requests use their original ordinals and response deltas.
    Import the parent's own file separately, in either order. A copied
    parent request can detect a disagreement but supplies no usage.
+   For each copied response, ART checks the original parent request and
+   every later native reading in the Run. A reading can fill an unknown
+   field. A conflicting count blocks the import in either order.
 4. A child compaction marker with an ID contributes no request or tokens.
    The report retains `missing_compaction_response` until a matching
    child response is admitted in that Run. Neither a copied marker nor

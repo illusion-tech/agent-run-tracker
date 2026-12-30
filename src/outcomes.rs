@@ -613,16 +613,17 @@ pub fn fact(e: &EventEnvelope) -> Option<&Fact> {
 
 /// Validate graph membership independently of line order, including cold reads.
 pub(crate) fn check_run(records: &HashMap<String, EventEnvelope>) -> Result<(), &'static str> {
-    let inherited = inherited_usage(records.values().filter_map(fact))?;
-    if !inherited.is_empty() {
+    let history = ChildHistories::read(
+        records.values().filter_map(fact),
+        records.values().filter_map(observations::host_fact),
+    )?;
+    if !history.inherited.is_empty() {
         for member in records.values().filter_map(execution::member) {
-            if let Some(response) = &member.response
-                && let Some(expected) = inherited.get(response)
+            if history.copied(member)
                 && let Some(EventPayload::RequestCompleted { usage, .. }) =
                     records.get(&member.record_id).map(|e| &e.payload)
-                && **expected != CodexChildHistory::usage(response, usage)
             {
-                return Err("conflicting_history");
+                history.check_parent(member, &crate::usage::Bounds::disclosed(usage))?;
             }
         }
     }
@@ -630,23 +631,96 @@ pub(crate) fn check_run(records: &HashMap<String, EventEnvelope>) -> Result<(), 
         records.values().filter_map(execution::member),
         records.values().filter_map(crate::codex_meter::fact),
         records.values().filter_map(fact),
+        &history,
     )
 }
 
-pub(crate) fn inherited_usage<'a>(
-    facts: impl Iterator<Item = &'a Fact>,
-) -> Result<HashMap<&'a PublicAnchor, &'a PublicAnchor>, &'static str> {
-    let mut seen = HashMap::new();
-    for fact in facts {
-        if let Fact::CodexChildHistory(history) = fact {
-            for (id, digest) in &history.inherited {
-                if seen.insert(id, digest).is_some_and(|old| old != digest) {
+/// A repeated native import may keep the original request intact and append
+/// a separate reading. Check the complete set in either order, on disk and
+/// during incremental ingestion. Provider receipts remain independent.
+#[derive(Default)]
+pub(crate) struct ChildHistories<'a> {
+    children: HashMap<&'a PublicAnchor, &'a CodexChildHistory>,
+    inherited: HashMap<&'a PublicAnchor, &'a PublicAnchor>,
+    readings: HashMap<&'a PublicAnchor, Vec<&'a observations::planner::PlannerUsage>>,
+}
+
+impl<'a> ChildHistories<'a> {
+    pub(crate) fn read(
+        facts: impl Iterator<Item = &'a Fact>,
+        observations: impl Iterator<Item = &'a ExecutionFact>,
+    ) -> Result<Self, &'static str> {
+        let mut index = Self::default();
+        for fact in facts {
+            let Fact::CodexChildHistory(h) = fact else {
+                continue;
+            };
+            if index
+                .children
+                .insert(&h.thread, h)
+                .is_some_and(|prior| prior.first != h.first || prior.inherited != h.inherited)
+            {
+                return Err("conflicting_history");
+            }
+            for (id, digest) in &h.inherited {
+                if index
+                    .inherited
+                    .insert(id, digest)
+                    .is_some_and(|old| old != digest)
+                {
                     return Err("conflicting_history");
                 }
             }
         }
+        if !index.children.is_empty() {
+            for observation in observations {
+                if let ExecutionFact::PlannerUsage(u) = observation {
+                    index.readings.entry(&u.subject).or_default().push(u);
+                }
+            }
+        }
+        Ok(index)
     }
-    Ok(seen)
+
+    pub(crate) fn copied(&self, member: &execution::HostedMember) -> bool {
+        member
+            .response
+            .as_ref()
+            .is_some_and(|id| self.inherited.contains_key(id))
+    }
+
+    pub(crate) fn check_parent(
+        &self,
+        member: &execution::HostedMember,
+        original: &crate::usage::Bounds,
+    ) -> Result<(), &'static str> {
+        let response = member.response.as_ref().ok_or("conflicting_history")?;
+        let digest = CodexChildHistory::usage(response, &original.exact_usage());
+        if self.inherited.get(response).copied() != Some(&digest) {
+            return Err("conflicting_history");
+        }
+        if !self.readings.is_empty()
+            && let Some(updates) = self.readings.get(&member.subject())
+        {
+            // Only native Antigravity revisions can supersede the original.
+            if updates
+                .iter()
+                .any(|u| u.revision.is_some() || u.observed.is_some())
+            {
+                return Err("conflicting_history");
+            }
+            let (_, conflicts) = observations::planner::reconcile(
+                *original,
+                updates.iter().copied().cloned().collect(),
+                Vec::new(),
+                crate::usage::Semantics::of(crate::identity::CODEX_DESKTOP),
+            );
+            if !conflicts.is_empty() {
+                return Err("conflicting_history");
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Both file validation and incremental projection must be able to prove
@@ -655,6 +729,7 @@ pub(crate) fn check_bindings<'a>(
     hosts: impl Iterator<Item = &'a execution::HostedMember>,
     meters: impl Iterator<Item = &'a crate::codex_meter::Fact>,
     facts: impl Iterator<Item = &'a Fact> + Clone,
+    history: &ChildHistories<'a>,
 ) -> Result<(), &'static str> {
     if facts.clone().next().is_none() {
         return Ok(());
@@ -674,25 +749,18 @@ pub(crate) fn check_bindings<'a>(
     let mut calls = HashMap::new();
     let mut model_edges = HashMap::new();
     let mut tool_edges = HashMap::new();
-    let mut children = HashMap::new();
-    let mut unbound = HashSet::new();
-    for fact in facts.clone() {
-        if let Fact::CodexChildHistory(h) = fact {
-            if children
-                .insert(&h.thread, h)
-                .is_some_and(|prior| prior.first != h.first || prior.inherited != h.inherited)
-            {
-                return Err("conflicting_history");
-            }
-            unbound.insert(&h.thread);
-        }
-    }
+    let children = &history.children;
+    let mut unbound: HashSet<_> = children.keys().copied().collect();
     for m in hosts {
         let key = RecordKey::decode(&m.record_id).map_err(|_| "invalid_outcome_member")?;
         let thread = key.anchor().unwrap_or(&m.session);
+        let subject = m.subject();
         let owner = scope(&m.instance, &m.session, thread);
         if let Some(child) = children.get(thread) {
+            // An inherited child's native requests are immutable, including
+            // when a later import presents a single-header view.
             if m.native_parent.is_none()
+                || history.readings.contains_key(&subject)
                 || !matches!(&key, RecordKey::CodexDesktop {
                     record: DesktopRecord::Position(n), ..
                 } if *n >= child.first)
@@ -709,8 +777,8 @@ pub(crate) fn check_bindings<'a>(
                     ..
                 } = &key
             {
-                roots.insert(m.subject(), *n);
-                if root_positions.insert(*n, m.subject()).is_some() {
+                roots.insert(subject.clone(), *n);
+                if root_positions.insert(*n, subject.clone()).is_some() {
                     return Err("invalid_codex_turn");
                 }
             }
@@ -726,7 +794,7 @@ pub(crate) fn check_bindings<'a>(
             }
         }
         scopes.insert(owner.clone(), m.runtime_id.as_str());
-        requests.insert(m.subject(), (owner, m.runtime_id.as_str()));
+        requests.insert(subject, (owner, m.runtime_id.as_str()));
     }
     if !unbound.is_empty() {
         return Err("invalid_native_history");

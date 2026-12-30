@@ -21,8 +21,9 @@ are described on their GitHub Release pages.
 - **Import Codex children with inherited history in T3** (#197).
   Supply the complete numbered file and a verified native delegation.
   ART checks the parent and child headers and counts only the child's
-  selected requests and tools. A missing compaction response leaves a
-  gap until the child response is imported.
+  selected requests and tools. Conflicting native readings of a copied
+  parent response block the import in either order. A missing compaction
+  response leaves a gap until the child response is imported.
 - **Import T3 threads with escaped IDs** (#198). T3 encodes the thread
   inside a launch ID. ART compared the raw text, so threads of delegated
   tasks failed with `unverified_t3_item`. The single-turn and timeline

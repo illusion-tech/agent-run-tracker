@@ -140,7 +140,7 @@ impl TelemetryDb {
             crate::schema::ExecutionFact::Outcome(outcome) => Some(outcome.as_ref()),
             _ => None,
         });
-        let inherited = crate::outcomes::inherited_usage(outcomes.clone())?;
+        let history = crate::outcomes::ChildHistories::read(outcomes.clone(), facts.iter())?;
         let runtime = scope.header.runtime.as_deref();
         if !meters.is_empty() {
             use rusqlite::OptionalExtension;
@@ -171,17 +171,14 @@ impl TelemetryDb {
             .map_err(|e| e.to_string())?;
         let mut hosts = Vec::new();
         for host in scope.bound_hosts()? {
-            let expected = host
-                .response
-                .as_ref()
-                .and_then(|id| inherited.get_key_value(id));
+            let copied = history.copied(host);
             let (anchor, source, kind, bounds) = native
                 .query_row(params![format!("{owner}:{}", host.record_id), owner], |r| {
                     Ok((
                         r.get::<_, Option<String>>(0)?,
                         r.get::<_, String>(1)?,
                         r.get::<_, String>(2)?,
-                        if expected.is_some() {
+                        if copied {
                             r.get::<_, Option<String>>(3)?
                         } else {
                             None
@@ -190,15 +187,11 @@ impl TelemetryDb {
                 })
                 .map_err(|e| e.to_string())?;
             let anchor = anchor.ok_or("missing_hosted_anchor")?;
-            if let Some((response, digest)) = expected {
+            if copied {
                 let usage: crate::usage::Bounds =
                     serde_json::from_str(bounds.as_deref().ok_or("conflicting_history")?)
                         .map_err(|_| "conflicting_history")?;
-                if **digest
-                    != crate::outcomes::CodexChildHistory::usage(response, &usage.exact_usage())
-                {
-                    return Err("conflicting_history".into());
-                }
+                history.check_parent(host, &usage)?;
             }
             if host
                 .native_source(Some(&anchor))
@@ -219,6 +212,7 @@ impl TelemetryDb {
             hosts.iter().map(|(m, _)| *m),
             meters.iter().map(|(_, meter)| meter),
             outcomes,
+            &history,
         )
         .map_err(str::to_owned)
     }
