@@ -299,7 +299,9 @@ interval.
    and then 31–60. Keep the host projection private. The plan alone
    cannot create progress. Keep the primary transcript for each owner.
    Bind a new Claude compaction or Antigravity ACP log only with explicit
-   authorization and a fresh preview. A separately verified child on the
+   authorization and a fresh preview. Keep the same diagnostic file
+   for a launch once bound, even if a later batch omits it.
+   A separately verified child on the
    same T3 root uses its own delegation and selection. Its work cannot
    advance the root's launch range.
 4. After an interruption, check that the previous writer has stopped.

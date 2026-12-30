@@ -164,7 +164,7 @@ pub(super) fn direct<'a>(
         return Err(unsupported(cli));
     }
     let mut sources = Sources::new();
-    observe(&mut sources, log.file, raw, cli)?;
+    let primary = observe(&mut sources, log.file, raw, cli)?;
     let mut gaps = Vec::new();
     let range = Bounds { first, last };
     if let Some((reason, ordinal)) = desktop::review(raw, bounds, range, selection) {
@@ -197,7 +197,7 @@ pub(super) fn direct<'a>(
         bounds,
         task_ids,
     };
-    let segments = vec![Segment::new(target, range, &sources, gaps)];
+    let segments = vec![Segment::new(target, range, BTreeSet::from([primary]), gaps)];
     Batch::review(
         cli,
         target,
@@ -243,16 +243,16 @@ pub(crate) fn observe(
     path: &Path,
     raw: &str,
     cli: &GlobalOpts,
-) -> Result<(), CliError> {
+) -> Result<String, CliError> {
     let id = key(path).map_err(|code| error(cli, code))?;
     let stamp = Stamp::of(raw.as_bytes());
     if sources
-        .insert(id, stamp.clone())
+        .insert(id.clone(), stamp.clone())
         .is_some_and(|prior| prior != stamp)
     {
         return Err(error(cli, "checkpoint_source_changed"));
     }
-    Ok(())
+    Ok(id)
 }
 
 // No path from disk is ever opened. The caller must supply the files again.
@@ -309,8 +309,10 @@ pub(crate) struct Segment {
     // The primary transcript fixes ownership. Diagnostic inputs are
     // explicitly selected for a batch and need not exist in earlier ones.
     pub sources: BTreeSet<String>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub auxiliary_sources: BTreeSet<String>,
+    // A launch can gain a diagnostic log, but cannot switch to another
+    // file once the binding has been confirmed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub auxiliary_sources: BTreeMap<u64, String>,
     pub gaps: Vec<Gap>,
     // A missing header can later be resolved on a new Run. The original
     // interval stays visible without claiming ownership of that launch.
@@ -319,13 +321,18 @@ pub(crate) struct Segment {
 }
 
 impl Segment {
-    pub fn new(target: &RunTarget, range: Bounds, sources: &Sources, gaps: Vec<Gap>) -> Self {
+    pub fn new(
+        target: &RunTarget,
+        range: Bounds,
+        sources: BTreeSet<String>,
+        gaps: Vec<Gap>,
+    ) -> Self {
         Self {
             run_id: target.id.clone(),
             year_month: target.month.clone(),
             range,
-            sources: sources.keys().cloned().collect(),
-            auxiliary_sources: BTreeSet::new(),
+            sources,
+            auxiliary_sources: BTreeMap::new(),
             gaps,
             reassigned: BTreeSet::new(),
         }

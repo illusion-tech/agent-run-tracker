@@ -12,7 +12,7 @@ fn timed(n: usize) -> String {
     )
 }
 
-fn progress(w: &Workspace, id: &str) -> Value {
+pub(super) fn progress(w: &Workspace, id: &str) -> Value {
     let out = success(w.run(&w.root, &["checkpoints", "--run", id]));
     assert!(!out.to_string().contains("private-"));
     out["checkpoints"][0].clone()
@@ -350,7 +350,7 @@ fn checkpoint_direct_late_tool_and_pending_tail_match_one_shot() {
     assert_eq!(got["by_attempt"].as_object().unwrap().len(), 1);
 }
 
-fn t3(
+pub(super) fn t3(
     w: &Workspace,
     ids: &[String],
     p: &Value,

@@ -1718,7 +1718,7 @@ in `checkpoints` has these fields.
 | Field | Meaning |
 | --- | --- |
 | `scope` | Adapter, opaque source identity, work items and fixed bounds |
-| `confirmed` | Committed intervals with Run ID, storage month, primary `sources`, optional `auxiliary_sources` and outstanding gaps. `reassigned` lists former placeholders resolved by another Run |
+| `confirmed` | Committed intervals with Run ID, storage month, primary `sources` and outstanding gaps. Optional `auxiliary_sources` maps launch ordinals to verified diagnostic file keys. `reassigned` lists former placeholders resolved by another Run |
 | `unconfirmed` | Holes and tail of the authorized interval, excluding committed ranges even when they still have gaps |
 | `in_flight` | Interrupted or ongoing batch. The first `committed` segments committed. The next may also have committed. Re-preview the whole batch |
 | `sources` | Local file identities and verified byte lengths and digests |
@@ -1775,8 +1775,9 @@ a resolved poll. The script itself still needs a terminal result.
 Keep the primary transcript for each Run. A later batch may explicitly
 bind an authorized Claude compaction log or Antigravity ACP log, or
 omit a diagnostic file it does not use. Preview the new selection.
-Earlier file fingerprints remain in the collection. A changed prefix
-still fails when that file is supplied again. For an interrupted batch,
+Once a launch has a confirmed diagnostic file, use that same file
+when revisiting the launch. Omitting it preserves the binding.
+A different path or changed prefix fails verification. For an interrupted batch,
 preserve the original primary and auxiliary bindings.
 
 For a separately verified T3 or native Codex child, use its own

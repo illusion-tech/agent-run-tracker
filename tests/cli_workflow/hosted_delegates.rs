@@ -33,6 +33,12 @@ fn child_run(w: &Workspace, parent: Option<&str>) -> String {
 }
 
 fn child_in(w: &Workspace, tree: &std::path::Path, parent: Option<&str>) -> String {
+    let id = start_child(w, tree, parent);
+    success(w.run(tree, &["end", "--status", "succeeded"]));
+    id
+}
+
+fn start_child(w: &Workspace, tree: &std::path::Path, parent: Option<&str>) -> String {
     let task = work_item("one");
     let mut args = vec![
         "start",
@@ -50,12 +56,10 @@ fn child_in(w: &Workspace, tree: &std::path::Path, parent: Option<&str>) -> Stri
     if let Some(id) = parent {
         args.extend(["--parent", id]);
     }
-    let id = success(w.run(tree, &args))["run_id"]
+    success(w.run(tree, &args))["run_id"]
         .as_str()
         .unwrap()
-        .to_owned();
-    success(w.run(tree, &["end", "--status", "succeeded"]));
-    id
+        .to_owned()
 }
 
 /// One completed launch with two messages around a compaction. The first
@@ -705,6 +709,75 @@ fn pages_preserve_escaped_delegate_ownership_and_authorized_compactions() {
     assert_eq!(written["turns"], dry["turns"]);
     assert_eq!(snapshot(&w, &[parent]), parent_before);
     assert!(!snapshot(&w, &runs).join("").contains("private-"));
+    success(command(&w, &["validate"]));
+}
+
+#[test]
+fn checkpoint_accepts_late_compaction_evidence_for_the_same_launch() {
+    let (w, parent) = started("checkpoint-late-compaction");
+    success(w.run(&w.tree, &["end", "--status", "succeeded"]));
+    let runs = [start_child(&w, &w.tree, Some(&parent))];
+    save(&w, MSG, &transcript());
+    save(&w, LOG, &call("one", "private-seg", 12, 19));
+    let plain = delegate(&runs[0], THREADS[4]);
+    let enriched = authorized(plain.clone());
+    let submit = |proof: &Value, files: &[&str], key: Option<&str>| {
+        checkpoint::t3(&w, &runs, proof, files, Some(("1", "1")), key)
+    };
+    let preview = success(submit(&plain, &[MSG], None));
+    let original = preview["selection"].as_str();
+    let first = success(submit(&plain, &[MSG], original));
+    assert_eq!(first["turns"][0]["requests"], 2);
+    assert_eq!(first["turns"][0]["missing_compactions"], 1);
+    let before = snapshot(&w, &runs);
+    let files = [MSG, LOG];
+    let dry = success(submit(&enriched, &files, None));
+    assert_ne!(preview["selection"], dry["selection"]);
+    reject(submit(&enriched, &files, original), "stale_selection");
+    assert_eq!(snapshot(&w, &runs), before);
+    let token = dry["selection"].as_str();
+    let write = success(submit(&enriched, &files, token));
+    let turn = &write["turns"][0];
+    assert_eq!(turn["requests"], 3);
+    assert_eq!(turn["compactions"], 1);
+    assert_eq!(turn["missing_compactions"], 0);
+    assert_eq!(turn["observed_usage"]["input_tokens"], 147);
+    assert_eq!(turn["observed_usage"]["output_tokens"], 23);
+    let after = snapshot(&w, &runs);
+    assert!(after[0].starts_with(&before[0]) && after != before);
+    assert_eq!(
+        success(submit(&enriched, &files, token))["events_written"],
+        0
+    );
+    let state = checkpoint::progress(&w, &runs[0]);
+    assert_eq!(state["sources"].as_object().unwrap().len(), 2);
+    let segment = &state["confirmed"][0];
+    let log_key = segment["auxiliary_sources"]["1"].as_str().unwrap();
+    assert!(!state["sources"][log_key].is_null());
+    assert_eq!(state["next"], "checkpoint_pending");
+    assert_eq!(
+        state["confirmed"][0]["gaps"][0]["reason"],
+        "checkpoint_unsupported"
+    );
+    // The newly authorized file is subject to the same prefix check.
+    for path in files {
+        let path = w.tree.join(path);
+        let saved = fs::read_to_string(&path).unwrap();
+        fs::write(&path, format!("\n{saved}")).unwrap();
+        reject(submit(&enriched, &files, None), "checkpoint_source_changed");
+        fs::write(&path, saved).unwrap();
+    }
+    let omitted = success(submit(&plain, &[MSG], None));
+    success(submit(&plain, &[MSG], omitted["selection"].as_str()));
+    assert_eq!(checkpoint::progress(&w, &runs[0]), state);
+    let replacement = "other-calls.jsonl";
+    fs::copy(w.tree.join(LOG), w.tree.join(replacement)).unwrap();
+    reject(
+        submit(&enriched, &[MSG, replacement], None),
+        "checkpoint_scope_changed",
+    );
+    assert_eq!(snapshot(&w, &runs), after);
+    assert_eq!(checkpoint::progress(&w, &runs[0]), state);
     success(command(&w, &["validate"]));
 }
 
