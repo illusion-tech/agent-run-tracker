@@ -240,7 +240,12 @@ version and a reader does not use it, so a rule change never leaves results of
 the old rule behind. A unit test pins what representative lines are indexed as
 under the current version.
 
-**Writers.** Only writers change the catalog. A writer refreshes it when its
+**Writers.** Only writers change the catalog. Under the ingest lock, a writer
+checks database ownership before making any changes. It commits any reset,
+catalog markers, tables and indexes in one SQLite transaction. The subsequent
+refresh runs in a separate transaction.
+
+A writer refreshes the catalog when its
 transaction begins, while it holds the ingest lock and over a complete view of
 the data repository, so the claims it checks stay as it read them until it
 commits. A Run file that cannot be read, or a line that no event decoder reads,

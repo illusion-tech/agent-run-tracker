@@ -302,30 +302,38 @@ impl Catalog {
     }
 
     fn open_at(path: &Path) -> Result<Connection, CatalogError> {
-        let conn = Connection::open(path).map_err(db_error("打开"))?;
+        let mut conn = Connection::open(path).map_err(db_error("打开"))?;
         conn.busy_timeout(Duration::from_secs(30))
             .map_err(db_error("打开"))?;
+        Self::initialize(&mut conn, path)?;
+        Ok(conn)
+    }
+
+    fn initialize(conn: &mut Connection, path: &Path) -> Result<(), CatalogError> {
+        // The ingest lock serializes writers. Keep the ownership check, reset,
+        // markers and DDL in one transaction so readers never see a partial
+        // layout. A current catalog needs only a read transaction.
+        let tx = conn.transaction().map_err(db_error("初始化"))?;
         // Ownership is decided before anything is written, whatever the
         // layout version says.
-        let owner =
-            cache_file::ownership(&conn, cache_file::CATALOG, &crate::cache_layouts::CATALOG)
-                .map_err(db_error("读取"))?;
+        let owner = cache_file::ownership(&tx, cache_file::CATALOG, &crate::cache_layouts::CATALOG)
+            .map_err(db_error("读取"))?;
         if !owner.may_reset() {
             return Err(CatalogError::Other(format!(
                 "{} 不是 ART 创建的所有权目录，未作改动",
                 path.display()
             )));
         }
-        let version: u32 = conn
+        let version: u32 = tx
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .map_err(db_error("读取"))?;
         if owner != cache_file::Ownership::Ours || version != CATALOG_VERSION {
-            crate::store::drop_schema(&conn).map_err(db_error("重置"))?;
-            cache_file::mark(&conn, cache_file::CATALOG).map_err(db_error("写入"))?;
-            conn.pragma_update(None, "user_version", CATALOG_VERSION)
+            crate::store::drop_schema(&tx).map_err(db_error("重置"))?;
+            cache_file::mark(&tx, cache_file::CATALOG).map_err(db_error("写入"))?;
+            tx.pragma_update(None, "user_version", CATALOG_VERSION)
                 .map_err(db_error("写入"))?;
         }
-        conn.execute_batch(
+        tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS files (
                 path BLOB PRIMARY KEY,
                 len INTEGER NOT NULL,
@@ -356,7 +364,7 @@ impl Catalog {
             CREATE INDEX IF NOT EXISTS streams_by_path ON streams (path);",
         )
         .map_err(db_error("初始化"))?;
-        Ok(conn)
+        tx.commit().map_err(db_error("提交"))
     }
 
     fn relative<'p>(&self, path: &'p Path) -> &'p Path {
@@ -845,8 +853,130 @@ pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{CATALOG_VERSION, Indexed, SUSPECT_STREAM, path_from_key, path_key};
+    use super::{
+        CATALOG_VERSION, Catalog, CatalogError, Indexed, SUSPECT_STREAM, path_from_key, path_key,
+    };
+    use crate::cache_file;
+    use rusqlite::Connection;
     use std::path::Path;
+
+    fn old_layout(conn: &Connection) {
+        cache_file::mark(conn, cache_file::CATALOG).unwrap();
+        conn.execute_batch("PRAGMA user_version=1; CREATE TABLE previous AS SELECT 42 AS n;")
+            .unwrap();
+    }
+
+    fn previous_value(conn: &Connection) -> i32 {
+        conn.query_row("SELECT n FROM previous", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    fn layout(conn: &Connection) -> (i32, u32, usize) {
+        conn.query_row(
+            "SELECT application_id, user_version,
+                    (SELECT count(*) FROM sqlite_master WHERE sql IS NOT NULL)
+             FROM pragma_application_id, pragma_user_version",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn failed_catalog_ddl_rolls_back_creation_and_upgrade() {
+        let path = Path::new(":memory:");
+        for stale in [false, true] {
+            let mut conn = Connection::open_in_memory().unwrap();
+            if stale {
+                old_layout(&conn);
+            }
+            let before = layout(&conn);
+            // Enough space for the markers and first tables, but not all indexes.
+            conn.execute_batch("PRAGMA max_page_count=6").unwrap();
+            let err = Catalog::initialize(&mut conn, path).unwrap_err().message();
+            assert!(err.starts_with("初始化所有权目录失败"), "{err}");
+            assert!(conn.is_autocommit());
+            assert_eq!(layout(&conn), before);
+            if stale {
+                assert_eq!(previous_value(&conn), 42);
+            }
+            conn.execute_batch("PRAGMA max_page_count=10000").unwrap();
+            Catalog::initialize(&mut conn, path)
+                .map_err(CatalogError::message)
+                .unwrap();
+            assert_eq!(layout(&conn), (cache_file::CATALOG, CATALOG_VERSION, 7));
+        }
+    }
+
+    fn catalog_path(label: &str) -> std::path::PathBuf {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "art-catalog-{label}-{}-{stamp}.sqlite",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn a_reader_blocking_catalog_commit_leaves_the_old_layout_retryable() {
+        let path = catalog_path("reader");
+        let mut writer = Connection::open(&path).unwrap();
+        writer.execute_batch("PRAGMA journal_mode=DELETE").unwrap();
+        writer.busy_timeout(std::time::Duration::ZERO).unwrap();
+        old_layout(&writer);
+        let mut reader = Connection::open(&path).unwrap();
+        let snapshot = reader.transaction().unwrap();
+        // Hold a real read lock until the writer has attempted COMMIT.
+        assert_eq!(previous_value(&snapshot), 42);
+        let err = Catalog::initialize(&mut writer, &path)
+            .unwrap_err()
+            .message();
+        assert!(err.starts_with("提交所有权目录失败"), "{err}");
+        assert!(writer.is_autocommit());
+        assert_eq!(previous_value(&snapshot), 42);
+        snapshot.commit().unwrap();
+        assert_eq!(previous_value(&writer), 42);
+        Catalog::initialize(&mut writer, &path)
+            .map_err(CatalogError::message)
+            .unwrap();
+        assert_eq!(layout(&reader), (cache_file::CATALOG, CATALOG_VERSION, 7));
+        drop((writer, reader));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn reopening_a_current_catalog_needs_no_write() {
+        let path = catalog_path("current");
+        let mut conn = Catalog::open_at(&path)
+            .map_err(CatalogError::message)
+            .unwrap();
+        conn.execute_batch("PRAGMA query_only=ON").unwrap();
+        Catalog::initialize(&mut conn, &path)
+            .map_err(CatalogError::message)
+            .unwrap();
+        drop(conn);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_matching_version_does_not_authorize_a_foreign_catalog() {
+        let path = catalog_path("foreign");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE unrelated AS SELECT 42 AS n;")
+            .unwrap();
+        conn.pragma_update(None, "user_version", CATALOG_VERSION)
+            .unwrap();
+        drop(conn);
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(matches!(
+            Catalog::open_at(&path),
+            Err(CatalogError::Other(_))
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        std::fs::remove_file(path).unwrap();
+    }
 
     /// What [`Indexed::of`] derives from a Run file, in a stable form.
     fn indexed(line: &str) -> String {
@@ -1197,7 +1327,7 @@ mod tests {
     /// upgrade neither a reader nor a writer may use it.
     #[test]
     fn a_version_7_entry_for_a_removed_run_ended_field_is_never_used() {
-        use super::{CATALOG_FILE, Catalog, Fingerprint, StreamView};
+        use super::{CATALOG_FILE, Fingerprint, StreamView};
         let root = std::env::temp_dir().join(format!(
             "art-catalog-upgrade-{}-{}",
             std::process::id(),
