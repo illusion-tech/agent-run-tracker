@@ -539,7 +539,7 @@ impl RunUsage {
     }
 
     /// Whether the Run has evidence about tokens.
-    fn has_usage(&self) -> bool {
+    pub(crate) fn has_usage(&self) -> bool {
         !self.direct.usage.is_empty() || !self.subagent.usage.is_empty() || self.covers_tree()
     }
 

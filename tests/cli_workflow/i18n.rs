@@ -234,7 +234,8 @@ const ADDED_SINCE_V070: &[(&str, &str, &str)] = &[
     (
         "run",
         "  end          ",
-        "  defer        推迟结束当前工作树的活动 Run：写下待收尾记录并释放指针，待会话停止写入后用 run finalize 收尾。
+        "  readiness    只读预检当前（或指定）Run 的收尾条件、可声明的完整度和实际测量覆盖。
+  defer        推迟结束当前工作树的活动 Run：写下待收尾记录并释放指针，待会话停止写入后用 run finalize 收尾。
   finalize     按待收尾记录以 --finalize 重新导入各文件与区间，再结束 Run。
   deferred     列出本仓库的待收尾记录。",
     ),

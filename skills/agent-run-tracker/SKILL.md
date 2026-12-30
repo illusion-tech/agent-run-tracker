@@ -324,7 +324,8 @@ before retrying. Keep the saved ID even if another Run has started.
   trailer only where project policy permits it.
 - **Usage and end.** [Inspect, import and end the Run](references/ingestion.md),
   including failed or cancelled attempts. Never end a Run without its matching
-  active pointer. Inspect [per-metric coverage](references/reconciliation.md#read-full-results)
+  active pointer. Where `art run readiness` exists, run it before the end and
+  pass `--require-ready` to `run end`. Inspect [per-metric coverage](references/reconciliation.md#read-full-results)
   when available. Keep a measured zero distinct from a missing value.
   Declare pending tools separately from missing model responses.
 - **Checks and publication.** [Validate, sync and report](references/reconciliation.md)

@@ -1,6 +1,7 @@
 unknown = unknown
 label-metrics = Metrics
 label-original-end = Original end
+label-measurement = Usage evidence
 label-model-sample = Model sample
 metric-exact = exact
 metric-lower-bound = lower bound

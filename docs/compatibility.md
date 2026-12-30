@@ -14,6 +14,13 @@ repository pin before sharing such Runs. Existing files require no edits.
 Rebuilding a report cannot recover requests that a previous import
 refused. Verify the delegation and preview the original file again.
 
+It also adds [`art run readiness`](cli-design.md#check-before-the-end) and
+`art run end --require-ready`. Record formats, `art validate` and the defaults
+of `art run end` do not change: an end without `--completeness` still declares
+`complete`, even for a Run without any usage. Pass `--require-ready` in new
+automation. To find such Runs in existing data, use
+`art report runs <TASK_ID> --unmeasured`.
+
 The next release also adds [`--expect-run`](cli-design.md#guard-a-write-to-the-active-run)
 for writes to the active Run. It requires no record, pointer or cache
 migration. Existing commands keep their targeting rules. A conflicting
@@ -241,6 +248,7 @@ and exhaustive matches as applicable.
 
 | Rust type | Required change |
 | --- | --- |
+| `RunFilter`, `RunDetail` | Supply `unmeasured` and `measurement`. Prefer `..RunFilter::default()`. |
 | `RunListRow`, `Timing` | Supply `timing` and distinguish verified and unverified records in `backfill_coverage`. |
 | `ExecutionFact` | Handle `RunRegistration` and `BackfillImport`. |
 | `EventPayload::RunEnded` | Supply `tool_gaps`. Use `Vec::new()` for an unscoped historical end. |

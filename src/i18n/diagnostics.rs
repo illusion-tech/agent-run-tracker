@@ -69,6 +69,19 @@ impl Lang {
             "lock_held" => msg!(self, "lock-held", path = fields.next()?),
             "lock_unverified" => msg!(self, "lock-unverified", path = fields.next()?),
             "run_without_work_item" => self.text("missing-work-item"),
+            "run_not_ready" => msg!(
+                self,
+                "run-not-ready",
+                run = fields.next()?,
+                reasons = fields.next()?
+            ),
+            "run_not_found" => msg!(
+                self,
+                "run-not-found",
+                run = fields.next()?,
+                month = fields.next()?
+            ),
+            "run_changed_during_check" => msg!(self, "run-changed", run = fields.next()?),
             "uncollected_tail_not_partial" => self.text("uncollected-tail-not-partial"),
             "deferred_uncollected_tail" => self.text("deferred-uncollected-tail"),
             "deferred_run_ended" => msg!(self, "deferred-run-ended", run = fields.next()?),

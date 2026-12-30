@@ -2809,3 +2809,6 @@ fn transcript_run_self_requests_share_the_usage_and_timing_population() {
     cli.json(&["sync", "rebuild"]);
     assert_eq!(report(), row);
 }
+
+#[path = "readiness.rs"]
+mod readiness;

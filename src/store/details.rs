@@ -96,6 +96,8 @@ pub struct RunUsageDetail {
 /// The original Run fields plus the available measurements for that Run.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RunDetail {
+    /// Whether usage was recorded at all, within the queried work item.
+    pub measurement: super::run_state::Measurement,
     pub metric_coverage: super::metrics::Coverage,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub t3_turns: Vec<super::t3::Turn>,
@@ -243,6 +245,8 @@ pub struct RunFilter<'a> {
     pub run_id: Option<&'a str>,
     pub failed_or_cancelled: bool,
     pub incomplete: bool,
+    /// Runs whose usage nothing states, whatever completeness they declare.
+    pub unmeasured: bool,
 }
 
 /// The denominator belongs to the work item before applying the predicates.
@@ -312,9 +316,17 @@ impl TelemetryDb {
             [task_id], |row| row.get(0),
         ).map_err(|err| format!("统计工作项 Run 数量失败: {err}"))?;
         let rows = self.run_rows(Some(task_id), None, filter)?;
-        let runs = rows
+        let population = [task_id.to_owned()];
+        let mut selected = Vec::with_capacity(rows.len());
+        for info in rows {
+            let measurement = self.measurement(&info.row.run_id, &population)?;
+            if !filter.unmeasured || measurement == super::run_state::Measurement::Unmeasured {
+                selected.push((info, measurement));
+            }
+        }
+        let runs = selected
             .into_iter()
-            .map(|info| {
+            .map(|(info, measurement)| {
                 let mut direct = Accumulator::default();
                 let mut tree = Accumulator::default();
                 let mut model_evidence = super::evidence::ModelEvidence::default();
@@ -336,6 +348,7 @@ impl TelemetryDb {
                 let metric_coverage = projection.metrics();
                 let request_coverage = projection.requests;
                 Ok(RunDetail {
+                    measurement,
                     t3_turns: timeline.finish(),
                     metric_coverage,
                     outcomes: projection.outcomes.finish(

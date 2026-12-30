@@ -110,8 +110,8 @@ first has the highest priority.
 
 | Command | Destination |
 | --- | --- |
-| `run start`, `run restore`, `run list`, `sync`, `report`, `publish`; `run end`, `run link-task`, `run link-commit` and `ingest` imports with an explicit `--run`; `copilot watch` | Global flags → nonempty `ART_DATA_REPO` / `ART_REPO` → user defaults. An unset repository key falls back to `laneflow`. An unset data repository is an error. |
-| `run end`, `run link-task`, `run link-commit` and imports without `--run`; `run defer`; `run clear-ended` | The active pointer of the worktree. The environment and user defaults do not override it, and conflicting destination or month flags are rejected. |
+| `run start`, `run restore`, `run list`, `sync`, `report`, `publish`; `run end`, `run readiness`, `run link-task`, `run link-commit` and `ingest` imports with an explicit `--run`; `copilot watch` | Global flags → nonempty `ART_DATA_REPO` / `ART_REPO` → user defaults. An unset repository key falls back to `laneflow`. An unset data repository is an error. |
+| `run end`, `run readiness`, `run link-task`, `run link-commit` and imports without `--run`; `run defer`; `run clear-ended` | The active pointer of the worktree. The environment and user defaults do not override it, and conflicting destination or month flags are rejected. |
 | `run finalize` | The deferred record. `--data-repo` and `--repo` may only repeat what it holds. |
 | `validate` | Positional `DATA_REPO` → global `--data-repo` → nonempty `ART_DATA_REPO` → `default_data_repo` → current directory. |
 | `run status`, `run deferred` | None. They read the active pointer of the worktree and the deferred records of the repository. |
@@ -573,7 +573,7 @@ bypass a check.
 | --- | --- |
 | [Setup and validation](#top-level-setup--validation) | `init`, `new-id`, `validate`, `version` |
 | [`registry`](#registry) | `lookup`, `check`, `pricelist` |
-| [`run`](#run-lifecycle-art-run) | `start`, `status`, `handoff`, `backfill`, `link-task`, `link-commit`, `end`, `defer`, `finalize`, `deferred`, `clear-ended`, `restore`, `list` |
+| [`run`](#run-lifecycle-art-run) | `start`, `status`, `handoff`, `backfill`, `link-task`, `link-commit`, `readiness`, `end`, `defer`, `finalize`, `deferred`, `clear-ended`, `restore`, `list` |
 | [`ingest`](#log-ingestion-art-ingest) | `capabilities`, `locate`, `inspect`, `evidence`, `t3`, `codex`, `claude-code`, `claude-code-otel`, `claude-code-events`, `antigravity`, `mcode`, `zcode`, `opencode`, `copilot-otel`, `copilot-session` |
 | [`copilot`](#copilot-sources) | `watch`, `install-hooks` |
 | [`sync`](#synchronization-art-sync) | `pr`, `task`, `links`, `rebuild` |
@@ -1005,24 +1005,105 @@ A refused `--oid` writes nothing:
 | `abbreviated_oid_unconfirmed_repository` | 2 | An abbreviation in a repository that does not meet the conditions above |
 | `oid_resolution_failed` | 1 | Git could not be started to resolve the OID |
 
+#### Check before the end
+
+`art run readiness [--run <RUN_ID>] [--year-month <YYYY-MM>]` answers, without
+taking a lock or writing anything, what an end of the Run may declare. It
+projects the dataset in memory and leaves the configured cache alone. The exit
+code is `0` whatever the answer is, so read the fields of `--json`:
+
+| Field | Meaning |
+| --- | --- |
+| `state` | `open`, `deferred` or `ended`. |
+| `can_end` | `art run end` can write an end with some declaration. |
+| `can_declare_complete` | Nothing that ART knows contradicts `complete`. |
+| `blockers` | Each `code`, whether it `prevents` the `end` or only `complete`, and whether `art run end` refuses it by default (`enforced`) or only with `--require-ready`. |
+| `suggested_declaration` | A completeness and gap reason that the end accepts, `null` when the Run cannot end. |
+| `needs_confirmation` | What ART cannot establish and the caller must. |
+| `pending` | What the imports of this worktree left pending, with the evidence of each range. `recorded: false` means that this worktree holds no such record. It does not mean that nothing is pending. |
+| `tool_gaps` | Recorded tool attempts without a resolved result, by code. |
+| `end_declaration` | The saved end, which later imports never change. |
+| `coverage` | What the records prove now: `measurement`, the total of tokens and the names of the metrics by state. |
+| `metric_coverage` | [Each metric](#effective-coverage) of this Run on its own. |
+
+`coverage.measurement.state` separates three cases that a token count alone
+cannot:
+
+| State | Meaning |
+| --- | --- |
+| `measured` | The Run holds a usage record. Genuine zero usage is `measured` with an `exact` value of `0`. |
+| `covered_by_ancestor` | The Run holds none, and the subtree summary of the ancestor `run_id` states the usage of its tree. That ancestor, and every Run between, links each work item of this Run. The Run's own metrics stay unknown. |
+| `unmeasured` | Nothing states the usage. It is unknown, never zero. |
+
+| Blocker | Prevents | Enforced | Cause |
+| --- | --- | --- | --- |
+| `run_already_ended` | end | yes | The Run has an end. |
+| `run_without_work_item` | end | yes | The Run links no work item. |
+| `run_clock` | end | yes | The clock is before the start of the Run. |
+| `deferred_run_needs_finalize` | complete | yes | The end is [deferred](#defer-the-end). |
+| `unresolved_tools_at_end` | complete | yes | A recorded tool attempt is pending, unknown or conflicting. |
+| `pending_units_at_end` | complete | yes | An imported range has pending units, or is stale or unconfirmed. |
+| `unmeasured_run` | complete | no | The measurement is `unmeasured`. |
+| `incomplete_usage` | complete | no | The Run is measured, and its total of tokens is not exact. |
+| `coverage_gaps` | complete | no | The records show a gap, listed in `coverage.gap_reason`. |
+
+| Confirmation | What to establish |
+| --- | --- |
+| `outcome_status` | How the work ended. |
+| `all_work_imported` | Every file and range of the work is imported. ART sees only what was imported. |
+| `pending_units_unrecorded` | The Run is measured, and this worktree recorded nothing about pending units. The source may not report them, or another worktree imported it. |
+| `ancestor_summary_scope` | The summary of the ancestor includes this Run. |
+
+An unresolved tool does not lower the precision of tokens that are proven on
+their own, so the suggestion names `missing_response_records` only for missing
+or unconfirmed model responses. When no reader supports the harness, declare
+`unsupported_harness_adapter` in place of the suggested `missing_usage`.
+
+A Run whose file or local records change during the check is read again, and
+`run_changed_during_check` (exit code `1`) reports one that does not settle.
+`run_not_found` (exit code `1`) means that the month holds no such Run.
+
 #### End a Run
 
 ```text
 art run end --status <STATUS> [--completeness <LEVEL>] [--gap-reason <TEXT>]
             [--known-wait-ms <MS>] [--expect-run <RUN_ID> | --run <RUN_ID>]
-            [--year-month <YYYY-MM>]
+            [--year-month <YYYY-MM>] [--require-ready]
 ```
 
 - The status is `succeeded`, `failed`, `cancelled`, `aborted` or `incomplete`.
 - The completeness is `complete`, `partial` or `unknown`. `complete` is the
   default, even without an import. When data is missing, give a gap reason
   without sensitive content.
+- The end applies the rules of [`art run readiness`](#check-before-the-end)
+  again while it holds the lock of the Run file. By default it refuses only the
+  enforced blockers, as earlier releases do.
+- `--require-ready` also refuses a declaration that hides a known gap:
+  `complete` with any blocker, `partial` without a gap reason, and `partial`
+  for an unmeasured or deferred Run without a reason that names missing usage.
+  `unknown` hides nothing. The refusal is `run_not_ready` (exit code `2`), its
+  JSON error carries the fields of the readiness report, and nothing is
+  written. If the dataset cannot be projected, the end fails with exit code `1`.
+  New automation should always pass this option. When the Run already has an
+  end, the option checks nothing.
+- `--require-ready` does not check which Run this is. Combine it with
+  [`--expect-run`](#guard-a-write-to-the-active-run), which is checked first,
+  so that a retry never ends the Run of a later executor.
 - A Run that links no work item cannot end (`run_without_work_item`, exit code
   `2`). Link one with `run link-task` and end again.
 - `run_ended` records how the Run ended, never its usage or cost. Tokens and
   the estimated cost come from `art report task <TASK_ID>`, which adds them up
   from the records of the linked Runs each time. `report summary` gives counts
   across work items and the model distribution, not tokens or cost.
+
+**Receipt.** With `--json`, `declaration` holds the `completeness` and
+`gap_reason` as saved, including the reasons that ART added. Its `source` is
+`written` for a new end and `existing` when the command only cleared the
+pointer of a Run that had already ended. In that case the arguments of this
+call were not recorded. `coverage` is what the records prove after the command,
+with the fields of the readiness report. It is `null`, with
+`coverage_error: "projection_unavailable"`, when the dataset cannot be
+projected: the end stands all the same.
 
 **Unresolved tools.** Direct Codex Desktop imports and guarded tool
 attempts provide durable evidence. ART checks the Run file under lock.
@@ -3929,6 +4010,7 @@ task report or the same coverage gaps as Doctor.
 art --json --minify --repo "$repo" --data-repo "$data" report runs "$task" --run "$run"
 art --repo "$repo" --data-repo "$data" report runs "$task" --failed-or-cancelled
 art --repo "$repo" --data-repo "$data" report runs "$task" --incomplete --compact
+art --json --repo "$repo" --data-repo "$data" report runs "$task" --unmeasured
 ```
 
 | Selector | Runs |
@@ -3936,6 +4018,7 @@ art --repo "$repo" --data-repo "$data" report runs "$task" --incomplete --compac
 | `--run <RUN_ID>` | The Run with this complete canonical ID within the work item |
 | `--failed-or-cancelled` | Failed, cancelled and aborted Runs |
 | `--incomplete` | Runs whose effective coverage is not complete, including unknown coverage and gaps without a reason |
+| `--unmeasured` | Runs whose usage nothing states, which add `unmeasured_run` to the totals of the work item. This includes Runs that declared `complete`, which `--incomplete` leaves out. |
 
 Give at least one selector, and each option at most once, even across
 subcommand boundaries. Several selectors select the intersection. For a single
@@ -3949,7 +4032,10 @@ neither triggers a broader query. An invalid selector or format exits with code
 `2`; configuration, cache and load errors exit with code `1`. Errors leave
 stdout empty, and their text on stderr is redacted.
 
-Each row keeps the nine fields of `runs[]` in the task report and adds the
+Each row has a `measurement` with the
+[states of the readiness report](#check-before-the-end). An ancestor counts
+only if it links the queried work item. A row
+keeps the nine fields of `runs[]` in the task report and adds the
 harness, start and end times and
 [per-Run evidence](architecture.md#run-detail-queries). Shared Runs count whole
 and list their original work items.
