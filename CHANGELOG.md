@@ -35,9 +35,11 @@ are described on their GitHub Release pages.
   again using the [child's inclusive boundary](docs/sources/codex_desktop_jsonl.md#inherited-native-child-history).
 - Preview rejected threads again with the T3 identifiers unchanged.
   Existing references and replays of ordinary threads stay the same.
-- A `thread:delegated-task:` thread with Claude Code launches needs
-  `delegation` and a Run started with `--parent`. Publish the registered
-  T3 parent first or include it with the child.
+- Single-turn and timeline imports reject `thread:delegated-task:` threads
+  as independent roots for every engine. Use a verified launch for Codex
+  or Antigravity delegates. For Claude Code, supply timeline `delegation`
+  and a Run started with `--parent`. Publish the registered T3 parent
+  first or include it with the child.
 - Upgrade the validator of the data repository before you publish
   delegated Claude Code Runs or hosted compactions. ART 0.12.1 and
   earlier reject these records. Writers rebuild the local claim catalog

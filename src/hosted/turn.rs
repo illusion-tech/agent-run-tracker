@@ -345,6 +345,10 @@ impl Activity {
         {
             return Err(Reason::Activity);
         }
+        // The single-turn format has no delegation evidence.
+        if host.starts_with(super::DELEGATED_THREAD_PREFIX) {
+            return Err(Reason::Delegation);
+        }
         let id = self
             .item
             .item_id

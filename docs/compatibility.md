@@ -174,6 +174,10 @@ identity. A model or file format cannot establish either one.
   matching prefix is valid. Retain ordered `codex_turn.members` and any
   `prefix` witnesses. Revert suffixes keep separate response keys and
   `hosted_member.history`. Existing ordinal keys remain valid.
+  Both automatic routes reject `thread:delegated-task:` threads as
+  independent roots. Use a [verified launch](cli-design.md#import-a-verified-launch)
+  for Codex and Antigravity delegates. A Claude Code delegate requires
+  [timeline delegation evidence](cli-design.md#delegated-claude-code-threads).
 - **Claude Code delegates and compactions.** ART 0.12.1 and earlier reject a
   `hosted_member` whose `root` agent carries a delegation, and one that binds
   a compaction request. Upgrade every reader and the validator of the data

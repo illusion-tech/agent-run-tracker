@@ -103,6 +103,18 @@ fn read(w: &Workspace, run: &str, p: &Value, token: Option<&str>, extra: &[&str]
 }
 
 #[test]
+fn a_single_turn_cannot_select_a_t3_delegate_as_root() {
+    let (w, id) = started("turn-delegate");
+    source(&w, &rows());
+    let mut p = proof(&id, true);
+    let launch = "run:thread:thread%3Adelegated-task%3Acommand%253Aprivate-1:ordinal:7";
+    p["thread"]["threadId"] = json!("thread:delegated-task:command%3Aprivate-1");
+    p["run"]["runId"] = json!(launch);
+    p["item"]["runId"] = json!(launch);
+    reject(read(&w, &id, &p, None, &[]), "invalid_delegation");
+}
+
+#[test]
 fn a_single_turn_matches_the_encoded_launch_of_its_thread() {
     let (w, id) = started("turn-encoded");
     source(&w, &rows());
