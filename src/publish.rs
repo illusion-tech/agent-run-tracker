@@ -449,7 +449,8 @@ pub fn publish_scoped(
             )),
         }
     }
-    // The head of the branch of the unit when it already holds every file.
+    // A content match makes the branch a candidate for reuse. Its full tree
+    // still has to match the independently validated publication below.
     let mut current_head = None;
     if !request.dry_run
         && violations.is_empty()
@@ -471,9 +472,8 @@ pub fn publish_scoped(
         Unit::Task(task) => (Some(task.clone()), None),
         Unit::Run(run) => (None, Some(run.clone())),
     };
-    // A successful PR push changes the lease itself. Only when check_branch
-    // proved that no push is needed can we replay a confirmation with its
-    // original lease. Still bind the entire candidate and all forge options.
+    // A successful PR push changes the lease itself. Try the original lease
+    // only on the no-push path, which cannot fall back to replacing the head.
     let reviewed_head = if current_head.is_some() {
         expect_scope
             .and_then(|s| s.split_once('.'))
@@ -522,6 +522,12 @@ pub fn publish_scoped(
     if request.dry_run || !report.has_changes() {
         return Ok(report);
     }
+    let candidate = || validated_candidate(&repo, &base, &selected, &report.files);
+    if let Some(head) = &current_head {
+        // Another writer may have pushed the same files without ever running
+        // the repository-wide and baseline checks. Verify before using the forge.
+        candidate()?.verify_tree(head)?;
+    }
     if request.via == Via::Pr {
         // Push access is needed for a push and for auto-merge; a retry that
         // only reads back the pull request of a branch that already holds
@@ -544,29 +550,28 @@ pub fn publish_scoped(
         unit_name(&request.unit)
     );
     let body = message_body(&request.unit, &report.files);
-    let commit = match current_head {
-        // The branch already holds these files: nothing to push.
-        Some(head) => head,
-        None => {
-            let commit = commit_files(&repo, &base, &selected, &report.files, &title, &body)?;
-            // Validation and forge checks can take time. Do not let a
-            // reconfigured remote redirect the reviewed commit.
-            if Destination::read(top, request)? != destination
-                || remote_branch(top, request.remote, &base_branch)?.as_deref() != Some(&base)
-            {
-                return Err(scope_changed(report.member_scope.is_some()).into());
-            }
-            push(
-                top,
-                request.remote,
-                &commit,
-                &branch,
-                (request.via == Via::Pr).then_some(unit_head.as_deref().unwrap_or_default()),
-            )?;
-            report.published = true;
-            commit
-        }
+    let commit = match &current_head {
+        Some(head) => head.clone(),
+        None => candidate()?.commit(&title, &body)?,
     };
+    // Validation and forge checks can take time. A push has a lease, while
+    // reuse needs an explicit check that the validated head is still there.
+    if Destination::read(top, request)? != destination
+        || remote_branch(top, request.remote, &base_branch)?.as_deref() != Some(&base)
+        || (current_head.is_some() && remote_branch(top, request.remote, &branch)? != current_head)
+    {
+        return Err(scope_changed(report.member_scope.is_some()).into());
+    }
+    if current_head.is_none() {
+        push(
+            top,
+            request.remote,
+            &commit,
+            &branch,
+            (request.via == Via::Pr).then_some(unit_head.as_deref().unwrap_or_default()),
+        )?;
+        report.published = true;
+    }
     report.commit = Some(commit.clone());
     if request.via == Via::Pr {
         open_pull_request(
@@ -1244,11 +1249,9 @@ fn compare(top: &Path, base: &str, file: &Selected) -> Result<Option<FileStatus>
 /// it changed since it left the baseline must survive: a Run file must be
 /// extended by the file published now, and a file outside this
 /// publication must be held by the baseline already. Returns the
-/// violations, and whether the branch already holds exactly what this
-/// publication would commit: every selected file as read now, and every
-/// other file it changed as the baseline holds it. Anything else, such as
-/// a shared Run that reached the baseline through another work item, means
-/// the commit is made again on the baseline.
+/// violations and whether the records match well enough to try reuse.
+/// This comparison ignores line endings, modes and changes to the baseline
+/// outside the branch diff. Only the validated Git tree can establish equality.
 fn check_branch(
     top: &Path,
     base: &str,
@@ -1330,16 +1333,14 @@ fn ahead(path: &str, branch: &str) -> String {
     )
 }
 
-/// Commit the changed files on top of `base` in a temporary worktree,
-/// after checking the commit as the data repository's CI would.
-fn commit_files(
+/// Stage the selected snapshot on `base` and check the resulting repository
+/// in isolation, regardless of who first pushed these files.
+fn validated_candidate(
     repo: &Repo,
     base: &str,
     selected: &[Selected],
     files: &[PublishedFile],
-    title: &str,
-    body: &str,
-) -> Result<String, WriteError> {
+) -> Result<TempWorktree, WriteError> {
     let runtime = WriteError::Runtime;
     let worktree = TempWorktree::add(&repo.top, base)?;
     let inside = real_path(&worktree.path)?;
@@ -1393,15 +1394,7 @@ fn commit_files(
             validation.errors.join("\n- ")
         )));
     }
-    git(
-        &worktree.path,
-        &["commit", "--quiet", "-m", title, "-m", body],
-    )
-    .map_err(runtime)?;
-    Ok(git_text(&worktree.path, &["rev-parse", "HEAD"])
-        .map_err(runtime)?
-        .trim()
-        .to_owned())
+    Ok(worktree)
 }
 
 /// Push `commit` to `branch`. With a `lease` (`Via::Pr`), the branch is
@@ -1504,6 +1497,32 @@ struct TempWorktree {
 }
 
 impl TempWorktree {
+    /// Tree IDs cover every path, entry type, mode and blob, independently
+    /// of commit metadata. A retry needs no new commit or signing key.
+    fn verify_tree(&self, head: &str) -> Result<(), WriteError> {
+        let expected = git_text(&self.path, &["write-tree"]).map_err(WriteError::Runtime)?;
+        let actual = git_text(
+            &self.path,
+            &["rev-parse", "--verify", &format!("{head}^{{tree}}")],
+        )
+        .map_err(WriteError::Runtime)?;
+        if expected.trim() != actual.trim() {
+            return Err(WriteError::Validation(
+                "unit_branch_tree_mismatch".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn commit(&self, title: &str, body: &str) -> Result<String, WriteError> {
+        git(&self.path, &["commit", "--quiet", "-m", title, "-m", body])
+            .map_err(WriteError::Runtime)?;
+        Ok(git_text(&self.path, &["rev-parse", "HEAD"])
+            .map_err(WriteError::Runtime)?
+            .trim()
+            .to_owned())
+    }
+
     fn add(top: &Path, base: &str) -> Result<Self, WriteError> {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)

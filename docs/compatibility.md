@@ -34,8 +34,10 @@ automation. To find such Runs in existing data, use
 [`art publish`](cli-design.md#publication-art-publish) now requires
 `--expect-scope` from a fresh `--dry-run`, including ordinary Runs.
 Read top-level `selection`. Older member confirmations must be renewed.
-Direct pushes also reject push URLs to another repository. Unchanged
-units remain no-ops. Rust callers can preview with `publish` or
+Direct pushes also reject push URLs to another repository. A PR retry
+without a push repeats full candidate validation and can exit with code
+`2` if the branch tree differs (`unit_branch_tree_mismatch`). Units unchanged
+against the baseline remain no-ops. Rust callers can preview with `publish` or
 `publish_watched` and must send changes through `publish_scoped`
 with `Some(&report.selection)`. Add `selection: String` to `Report` literals.
 

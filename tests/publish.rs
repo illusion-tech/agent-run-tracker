@@ -19,6 +19,7 @@ use agent_run_tracker::schema::{
     Completeness, EVENT_SCHEMA_VERSION, EventEnvelope, EventPayload, MetricMode, MetricScope,
     PrSyncRecord, Provenance, RunStatus, TaskClosureRecord,
 };
+use agent_run_tracker::validate::validate_data_repo;
 use agent_run_tracker::write::{WriteError, write_pr_sync_file, write_task_closure_file};
 use support::{append, linked, message, run, run_file, started, task};
 
@@ -138,6 +139,22 @@ impl Repo {
             base_branch: None,
             dry_run: false,
         }
+    }
+
+    /// Another working copy can publish directly to the same remote, without ART.
+    fn collaborator(&self) -> PathBuf {
+        let path = self.dir.join("collaborator");
+        git(
+            &self.data,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                path.to_str().unwrap(),
+                "main",
+            ],
+        );
+        path
     }
 
     /// An ended Run that links `tasks`.
@@ -1208,6 +1225,168 @@ fn every_open_pull_request_of_the_branch_is_checked_before_an_update() {
     assert_ne!(repo.remote_refs(), refs);
     let pr = report.pull_request.unwrap();
     assert_eq!((pr.number, pr.auto_merge), (1, Some(true)));
+}
+
+/// Both copies pass validation separately. The remote baseline already owns
+/// the same request in a different Run when we review the publication.
+#[test]
+fn pr_retry_validates_ownership_even_when_a_collaborator_pushed_the_same_file() {
+    let repo = Repo::new("publish-retry-owner");
+    let other = repo.collaborator();
+    for (root, n) in [(&repo.data, 1), (&other, 2)] {
+        let id = run(n);
+        append(
+            root,
+            "demo",
+            &id,
+            &[
+                started(&id),
+                linked(&id, &task(n.into())),
+                message("shared", 5, 3, 2).request(&id),
+                ended(&id),
+            ],
+        )
+        .unwrap();
+        assert!(validate_data_repo(root).unwrap().errors.is_empty());
+    }
+    git(&other, &["add", "--", "data/v1/repos"]);
+    git(&other, &["commit", "-m", "record the other Run"]);
+    git(&other, &["push", "origin", "HEAD:refs/heads/main"]);
+
+    let request = Request {
+        auto_merge: true,
+        merge_method: Some(MergeMethod::Rebase),
+        ..repo.request(Unit::Task(task(1)), Via::Pr)
+    };
+    let preview = Request {
+        dry_run: true,
+        ..request.clone()
+    };
+    let mut forge = FakeForge::default();
+    let review = publish(&preview, &mut forge).unwrap();
+    let send =
+        |forge: &mut FakeForge| publish_scoped(&request, forge, None, Some(&review.selection));
+    let error = validation(send(&mut forge));
+    assert!(error.contains("record_owned_by_other_run"), "{error}");
+
+    // A collaborator copies the selected file onto the very same baseline.
+    let path = &review.files[0].git_path;
+    fs::copy(repo.data.join(path), other.join(path)).unwrap();
+    git(&other, &["add", "--", path]);
+    git(&other, &["commit", "-m", "copy the selected Run"]);
+    git(
+        &other,
+        &["push", "origin", "HEAD:refs/heads/art/demo/task-1"],
+    );
+    let refs = repo.remote_refs();
+    let before = repo.local_state();
+    forge.calls.clear();
+    let error = validation(send(&mut forge));
+    assert!(error.contains("record_owned_by_other_run"), "{error}");
+    assert!(forge.calls.is_empty());
+    assert_eq!(repo.remote_refs(), refs);
+    assert_eq!(repo.local_state(), before);
+}
+
+#[test]
+fn pr_retry_compares_the_tree_even_when_the_blob_is_identical() {
+    let repo = Repo::new("publish-retry-tree");
+    let id = repo.ended_run(1, &[1]);
+    let request = repo.request(Unit::Task(task(1)), Via::Pr);
+    let preview = Request {
+        dry_run: true,
+        ..request.clone()
+    };
+    let mut forge = FakeForge::default();
+    let review = publish(&preview, &mut forge).unwrap();
+    let send =
+        |forge: &mut FakeForge| publish_scoped(&request, forge, None, Some(&review.selection));
+    let other = repo.collaborator();
+    let path = rel(&repo, &run_file(&repo.data, "demo", &id));
+    fs::create_dir_all(other.join(&path).parent().unwrap()).unwrap();
+    fs::copy(repo.data.join(&path), other.join(&path)).unwrap();
+    git(&other, &["add", "--", &path]);
+    let push = || {
+        git(&other, &["commit", "-m", "collaborator"]);
+        git(
+            &other,
+            &["push", "origin", "HEAD:refs/heads/art/demo/task-1"],
+        );
+    };
+    push();
+    // An independent commit of precisely the reviewed tree is reusable.
+    let refs = repo.remote_refs();
+    let report = send(&mut forge).unwrap();
+    assert!(!report.published);
+    assert_eq!(
+        report.commit.unwrap(),
+        git(&other, &["rev-parse", "HEAD"]).trim()
+    );
+    assert_eq!(report.pull_request.unwrap().created, Some(true));
+    assert_eq!(repo.remote_refs(), refs);
+
+    // Only the mode or type changes. No symlink support is required on disk.
+    let oid = git(&other, &["rev-parse", &format!("HEAD:{path}")]);
+    for (mode, expected) in [
+        ("100755", "unit_branch_tree_mismatch"),
+        // The earlier blob check already rejects non-regular entries.
+        ("120000", "不是普通文件"),
+    ] {
+        git(
+            &other,
+            &[
+                "update-index",
+                "--cacheinfo",
+                &format!("{mode},{},{path}", oid.trim()),
+            ],
+        );
+        push();
+        let refs = repo.remote_refs();
+        forge.calls.clear();
+        let error = validation(send(&mut forge));
+        assert!(error.contains(expected), "{error}");
+        assert!(forge.calls.is_empty());
+        assert_eq!(repo.remote_refs(), refs);
+    }
+}
+
+#[test]
+fn pr_retry_checks_paths_outside_the_selection_and_the_branch_diff() {
+    let repo = Repo::new("publish-retry-path");
+    repo.ended_run(1, &[1]);
+    let request = repo.request(Unit::Task(task(1)), Via::Pr);
+    let mut forge = FakeForge::default();
+    publish(&request, &mut forge).unwrap();
+
+    // The unit branch still has the selected Run, but lacks a new base file.
+    fs::write(repo.data.join("README"), "new baseline").unwrap();
+    git(&repo.data, &["add", "README"]);
+    git(&repo.data, &["commit", "-m", "add unrelated file"]);
+    git(&repo.data, &["push", "origin", "main"]);
+    let refs = repo.remote_refs();
+    forge.calls.clear();
+    let error = validation(publish(&request, &mut forge));
+    assert!(error.contains("unit_branch_tree_mismatch"), "{error}");
+    assert!(forge.calls.is_empty());
+    assert_eq!(repo.remote_refs(), refs);
+}
+
+#[test]
+fn pr_retry_rechecks_the_validated_head_after_forge_preflight() {
+    let repo = Repo::new("publish-retry-race");
+    repo.ended_run(1, &[1]);
+    let request = repo.request(Unit::Task(task(1)), Via::Pr);
+    publish(&request, &mut FakeForge::default()).unwrap();
+    let remote = repo.remote.clone();
+    let mut forge = FakeForge {
+        on_check: Some(Box::new(move || {
+            git(&remote, &["branch", "-f", "art/demo/task-1", "main"]);
+        })),
+        ..FakeForge::default()
+    };
+    let error = validation(publish(&request, &mut forge));
+    assert!(error.contains("publication_scope_changed"), "{error}");
+    assert_eq!(forge.calls, ["check read"]);
 }
 
 /// A retry that pushes nothing only reads back the pull request of the

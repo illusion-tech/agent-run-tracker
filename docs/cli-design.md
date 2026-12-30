@@ -3216,7 +3216,8 @@ change.
    commit and stages them. There, the checks of `art validate` and of `--base`
    run on exactly what will be committed. Any violation exits with code `2`
    before anything is pushed.
-4. It commits and pushes, and with `--via pr` opens or reuses the pull request.
+4. It commits and pushes unless it can reuse a validated branch as described
+   below. With `--via pr` it then opens or reuses the pull request.
 
 **File status.** When every file is `unchanged`, the command reports that there
 is nothing to publish and exits with code `0`.
@@ -3250,10 +3251,14 @@ since the fetch rejects the push; run the command again.
   the data repository lacks, for example pushed from another clone, stops the
   publication with exit code `2` (`unit_branch_ahead`). Bring those records
   into the data repository first.
-- The branch is reused without a push only when it already holds exactly what
-  this publication would commit: every selected file as read now, and every
-  other file it changed as the baseline holds it. Otherwise ART makes the
-  commit again on the baseline, for example when a shared Run reached the
+- If the records match, ART still validates the full candidate on the reviewed
+  baseline, including ownership across Runs. It reuses the branch without a
+  push only if its entire Git tree matches the validated tree, including all
+  paths, file types, modes and contents. A mismatch exits with code `2`
+  (`unit_branch_tree_mismatch`) before opening a PR or enabling auto-merge.
+  Check the full branch diff and reconcile it with the baseline before retrying.
+- If the records need updating, ART makes a new commit on the baseline using
+  the reviewed branch head. This can happen when a shared Run reached the
   baseline through another work item with more records than the branch holds.
 - The new commit replaces the branch only while the branch is still at the head
   fetched before the files were read. If another publication lands in between,
@@ -3374,8 +3379,8 @@ afterwards. When GraphQL cannot be read, `auto_merge` is read through REST and
 
 **Errors after the push.** Such an error still exits with code `1`. With
 `--json`, its object on stderr also holds the fields above as far as they are
-known. Publishing again is safe in every case: it pushes nothing when the branch
-already holds the files, and reuses an open pull request.
+known. A retry that verifies the same candidate tree pushes nothing and
+reuses an open pull request.
 
 ### Reporting & diagnostics (`art report`)
 

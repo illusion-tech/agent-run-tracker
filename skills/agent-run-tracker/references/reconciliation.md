@@ -449,7 +449,7 @@ or replace candidate validation and branch protections.
 The result is a receipt, not a check:
 
 - Compare `base`, `files` and `commit` with what was approved. `published: false`
-  with a `commit` means that the branch of the task already held the records.
+  with a `commit` means that the branch already held the full validated tree.
 - `pull_request.auto_merge` and `in_merge_queue` state what GitHub reports now,
   not what you asked for. If either is `true` without approval, tell the user at
   once. `in_merge_queue: null` with `merge_queue_unknown` means that GraphQL, the
@@ -463,14 +463,16 @@ token.
 
 - **Exit `2`** names the cause: a Run that has not ended, a Run without a work
   item, a published record that was rewritten, or records on the task's branch
-  that the data repository lacks (`unit_branch_ahead`). Fix it instead of
-  retrying.
+  that the data repository lacks (`unit_branch_ahead`). On
+  `unit_branch_tree_mismatch`, compare the entire branch tree with the reviewed
+  baseline and files, including paths, types and modes. Reconcile differences
+  with the other writers and review a new preview before retrying.
 - **Exit `1`**: read the JSON on stderr. `published: true` or a `commit` means
   that the push happened, and `pull_request` holds what is known.
   - If `pull_request` is absent, repeat the checks from
     [where the push goes](#check-where-the-push-goes) on, then publish again.
-    That pushes nothing new while the files are the same, and opens or reuses the
-    pull request.
+    ART validates the candidate again. An identical tree needs no push to
+    open or reuse the pull request.
   - With `pull_request_unknown: true`, first check the open pull requests of the
     branch.
   - A failed push that names the branch means that another publication landed

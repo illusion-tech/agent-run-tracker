@@ -133,6 +133,7 @@ direct-session = Only copilot-otel accepts --session.
 direct-invalid-run-record = The destination Run contains an invalid record. Validate the data repository before reviewing the import.
 publish-review = Review the files and destination with --dry-run, then pass the approved selection to --expect-scope.
 publish-destination = Check that every push URL points to the repository of the fetch URL.
+publish-tree-mismatch = The unit branch differs from the validated tree. Check the full diff against the baseline, including file types and modes, before retrying.
 host-missing-hosted-member = Check that the response belongs to an imported request in this Run and provider instance.
 host-duplicate-hosted-subject = A native response already has a binding. Check its agent and history.
 host-invalid-execution-evidence = Check the fields and allowed values of this observation before retrying.

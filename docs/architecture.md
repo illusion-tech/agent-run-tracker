@@ -2581,7 +2581,8 @@ are not yet published, so publishing never changes its branch, index or files:
    directory, and copy into it only the files that differ.
 4. Run the full validation and the baseline check of section 6.1 in that
    worktree, on exactly what the commit would hold.
-5. Commit there, remove the worktree and push the commit.
+5. For a push, commit there, remove the worktree and push the commit.
+   For reuse, compare the staged tree with the fetched head as described below.
 
 A publication therefore passes the checks that the CI of the data repository
 runs, and a rewritten record stops it before anything is pushed.
@@ -2598,11 +2599,13 @@ branch, and the open pull request of that branch is reused.
   baseline must survive. The files published now must extend its Run files, and
   its other files must already be in the baseline, so records pushed from
   another clone are never dropped.
-- **Reuse without a push.** The branch is reused as it is only when it holds
-  exactly what the commit would: every selected file as read now, and every
-  other file it changed as the baseline holds it. Otherwise the commit is made
-  again on the baseline, so a shared Run that reached the baseline through
-  another work item cannot leave the branch with an older copy that conflicts.
+- **Reuse without a push.** Matching records only identify a possible retry.
+  Another writer could have committed them without checking ownership across
+  Runs. ART repeats the checks above on the reviewed baseline and snapshot,
+  then compares the entire staged Git tree ID with the tree ID of the fetched
+  head. A mismatch stops the retry before any forge call. After checking
+  permissions ART rechecks the destination, baseline and unit head. An earlier
+  confirmation can never authorize replacing a different head.
 
 ### Pull Requests and Credentials
 

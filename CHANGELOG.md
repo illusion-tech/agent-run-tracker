@@ -66,7 +66,9 @@ are described on their GitHub Release pages.
   migration or cache rebuild.
 - **Publishing scripts must change.** Review a fresh `publish --dry-run`
   and pass the top-level `selection` as `--expect-scope` for every change.
-  Direct pushes must go to the same repository as the fetch URL. See
+  Direct pushes must go to the same repository as the fetch URL. PR retries
+  now validate the full candidate even without a push and stop if the branch
+  tree differs (`unit_branch_tree_mismatch`). See
   [compatibility](docs/compatibility.md) for Rust callers. Ordinary imports
   retain their one-step mode. These checks need no data migration.
 
