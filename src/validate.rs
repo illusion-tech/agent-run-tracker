@@ -319,7 +319,7 @@ pub fn validate_data_repo(root: &Path) -> Result<ValidationReport, String> {
     }
 
     // 校验 data/v1 下的 prs/**/*.json 与 tasks/**/*.json
-    for graph in graphs.values() {
+    for graph in graphs.into_values() {
         if let Err(code) = graph.check() {
             report.errors.push(code.into());
         }

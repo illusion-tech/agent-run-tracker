@@ -2344,6 +2344,15 @@ Two walks serve different purposes.
   or altered Run stops the read. A new process can reconstruct this view
   from the receipts and JSONL without a warm SQLite catalog.
 
+An independently linked T3 child can precede or follow its parent's
+disposition. During the same source walk, extract the start fingerprint,
+parent ID, T3 flag, root runtime and thread anchors from each verified
+original prefix in this dataset. Keep them in private `projection_state`
+for delegation and ancestry checks, including incremental replay after
+reopening the cache. Rebuilding replaces these witnesses atomically with
+the rest of the projection. They create no Run, member, usage or link rows
+and cannot satisfy a work result, registration or publication dependency.
+
 The [local draft commands](cli-design.md#local-drafts) preview without
 writing. Confirmation rechecks the exact scope under the worktree lock,
 data repository ingest lock, Run lock and pending lock, in that order.

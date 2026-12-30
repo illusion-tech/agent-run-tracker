@@ -559,6 +559,8 @@ impl Admission {
 const UNAVAILABLE_CONTEXT: &str = "unavailable_context";
 /// `projection_state` key: why a context record was not used.
 const INVALID_CONTEXT: &str = "invalid_context";
+/// Private structural evidence for later incremental graph checks.
+const DRAFT_ENDPOINTS: &str = "draft_delegation_endpoints";
 
 /// Derived tables, cleared when a business repo is loaded again.
 const DERIVED_TABLES: &[&str] = &[
@@ -3905,6 +3907,12 @@ impl TelemetryDb {
         let mut layout = ReadLayout::new(repos);
         let sources =
             report_sources(&mut layout, Some(&repo_data_dir)).map_err(SourceError::into_message)?;
+        if !sources.draft_endpoints.is_empty() {
+            self.set_state(
+                DRAFT_ENDPOINTS,
+                &serde_json::to_string(&sources.draft_endpoints).map_err(|e| e.to_string())?,
+            )?;
+        }
         // Project each Run file as it is read. Only counter readings wait for
         // the end, so memory does not grow with the data repository.
         self.defer_recompute = true;
