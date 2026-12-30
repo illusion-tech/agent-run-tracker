@@ -1,5 +1,9 @@
 # ZCode session store
 
+[Choose a reader](../ingestion.md#choose-a-reader) · [Review the selection](../ingestion.md#inspect-before-writing) · [Finish](../ingestion.md#finish-once)
+
+**Before you begin.** Use the session ID and request window. A wait alone cannot identify a permission prompt.
+
 `art ingest zcode` reads `$store`: the SQLite database in which ZCode keeps
 every session of the user, `<data-dir>/db/db.sqlite`. It opens the file
 read-only. Keep the file private.
@@ -24,7 +28,7 @@ art --json --repo "$repo" --data-repo "$data" ingest inspect zcode \
 
 ```sh
 art --json --repo "$repo" --data-repo "$data" ingest zcode \
-  --run "$run" --year-month "$month" --file "$store" --source-anchor "$session" --since-ms "$start" --until-ms "$end" \
+  --expect-run "$run" --year-month "$month" --file "$store" --source-anchor "$session" --since-ms "$start" --until-ms "$end" \
   --expect-selection "$selection"
 ```
 

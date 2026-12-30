@@ -1,5 +1,9 @@
 # GitHub Copilot session journal
 
+[Copilot OTel import](copilot_otel.md#import) · [Read coverage](../reconciliation.md#read-full-results)
+
+**Before you begin.** Import the matching OTel session first. A successful comparison still leaves delivery unconfirmed.
+
 `art ingest copilot-session` reads `$log`: the journal that GitHub Copilot
 persists for a session, such as
 `~/.copilot/session-state/<session-id>/events.jsonl`.
@@ -10,7 +14,7 @@ of the session first.
 
 ```sh
 art --json ingest inspect copilot-session --file "$log"
-art --json ingest copilot-session --file "$log" --run "$run"
+art --json --repo "$repo" --data-repo "$data" ingest copilot-session --file "$log" --run "$run" --year-month "$month"
 ```
 
 In the preview, read the object `phase0_copilot_session`. The check needs

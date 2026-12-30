@@ -22,7 +22,7 @@ Use `lookup` to find candidates. Verify the actual session before using
 art --json registry lookup --harness "T3 Code" --runtime Codex
 art --json registry check --harness t3tools/t3code/desktop --runtime openai/codex
 art --json registry check --model openai/gpt-6.3-astra
-art --json registry pricelist --model openai/gpt-6.3-astra --date 2026-12-29
+art --json registry pricelist --model openai/gpt-6.3-astra --date 2026-12-30
 ```
 
 Only `exact` is valid for declarations. A case variant, display name, hint,
@@ -30,7 +30,7 @@ alias or short name can produce candidates. ART lists all strict candidates
 in ID order. If a model alias also matches a short name, the result reports
 `alias` and includes both sets. With no strict suggestions, `lookup` can
 search fragments. It never chooses a candidate. See the
-[CLI response and exit codes](cli-design.md#registry-discovery-and-checks).
+[CLI response and exit codes](cli/configuration.md#registry-discovery-and-checks).
 
 Use `art --json describe registry check` to inspect the accepted arguments
 offline. When a supplied ID fails an exact check, the final stderr diagnostic
@@ -38,6 +38,11 @@ has `code: "unregistered_id"` and retains the registry version and the results
 for **all** supplied fields. Read those results before correcting an ID.
 Do not automatically substitute a candidate. A syntax error has
 `phase: "parse"` and runs no registry check.
+
+A valid ID can have no price. For example, `aleph-alpha/bienenelfe-1`
+passes `registry check --model` in 0.13.0. The catalog lists a hosting
+provider's rates, so ART leaves the first-party price unknown. See
+[price sources](#43-adding-or-updating-prices) before adding a rate.
 
 ### Declarations and observations
 
@@ -52,11 +57,11 @@ Do not automatically substitute a candidate. A syntax error has
 - **Hosted requests.** A registration, file path, inventory or tool result
   cannot prove a provider model. Resolve matched OpenAI and Gemini receipts
   separately. Conflicting provider identities withhold attribution and
-  reference pricing. See [request evidence](cli-design.md#independent-request-evidence).
+  reference pricing. See [request evidence](cli/evidence.md#independent-request-evidence).
 - **Readers.** `harness.adapters` lists candidate readers. A registered
   surface may have none. Query [engine capabilities](adapters.md#hosting-a-native-engine)
   for the source file, selectors and proof needed for a particular import.
-  Check the [workflow rows](cli-design.md#check-a-workflow-offline) of
+  Check the [workflow rows](cli/discovery.md#check-a-workflow-offline) of
   that source separately. A registry entry cannot establish support for
   a delegation or a particular native version.
 
@@ -88,23 +93,17 @@ registered on its own:
 
 ### 2.2 Choosing the ID
 
-Name the surface of the main session that provides the task interaction and
-context integration, not the process that runs a command or the terminal
-that runs `git commit`.
+Use the main session's interaction surface for both the Run and its
+commits. Record one ID, even when several tools participate.
 
-- An IDE extension that provides context integration or session control is
-  `ide-extension`, even when it shows a TUI. Using an IDE's terminal only as a
-  terminal is `cli`.
-- A desktop agent that drives a browser tool does not become `web`, and a
-  desktop application that uses a CLI service internally does not become
-  `cli`.
-- Local, remote and cloud execution are where a session runs, independent of
-  its surface.
+| Session | Surface |
+| --- | --- |
+| An extension supplies IDE context or controls the session | `ide-extension`, even if it displays a TUI |
+| An agent runs in a terminal, including an IDE terminal | `cli` |
+| A desktop application calls a CLI service or drives a browser | `desktop` |
 
-A Run, like a commit, names one harness: the main session it belongs to.
-Several IDs are never joined into one value, and the value is not a trace of
-every participant. A registry checks names and registrations; it does not
-prove which session, model or tool was actually used.
+Where the session executes (local, remote or cloud) is independent of
+the surface. Verify which session actually ran before declaring an ID.
 
 ### 2.3 Fields
 
@@ -160,7 +159,7 @@ with its actual runtime. The [adapter guide](adapters.md#hosting-a-native-engine
 lists supported combinations and the capabilities each needs. Adding a
 registry entry alone does not add a reader.
 
-For [T3 host pages](cli-design.md#plan-from-host-pages), a named
+For [T3 host pages](cli/t3.md#plan-from-host-pages), a named
 provider instance needs an independently verified driver. The CLI
 checks that driver against the native source. A model label cannot
 select a runtime or split a continuing session.
@@ -171,7 +170,7 @@ for each T3 root turn, including after a disconnect. A native child
 sharing the same host and engine needs its own [delegation and history
 checks](sources/codex_desktop_jsonl.md#inherited-native-child-history).
 
-In [metric coverage](cli-design.md#effective-coverage), `harness` counts
+In [metric coverage](cli/coverage.md#effective-coverage), `harness` counts
 Runs with an identified entry point. `runtime` and `model` count attributable
 measurements. Use `provider_model` to check provider-reported evidence
 on hosted requests.

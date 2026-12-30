@@ -1,5 +1,16 @@
 # `claude_code_transcript` (`src/adapters/claude_transcript.rs`, `adapter_version = "claude-code-transcript-0.1"`)
 
+[Source index](../adapters.md#sources) · [Collection steps](../../skills/agent-run-tracker/references/sources/claude_code_transcript.md) · [Identity](identity.md) · [Range rules](ranges.md)
+
+**Claude Code transcript** · Main transcript, child transcripts and compaction log. Separate request completeness from pending tool results. A closed file alone cannot prove coverage of a whole session.
+
+[Recognition and engine](#recognition-and-engine) ·
+[Session and anchor](#session-and-anchor) ·
+[Mapping](#mapping) ·
+[Compaction calls](#compaction-calls) ·
+[Range import](#range-import) ·
+[Retired sources](#retired-sources)
+
 The source is `claude_code_transcript`: the session transcript that Claude Code
 writes on the local machine. The Desktop app, the interactive CLI and `-p` write
 it in the same format, with no setup.
@@ -10,7 +21,7 @@ it in the same format, with no setup.
 | `<project>/<session>/subagents/agent-*.jsonl` | One subagent per file | `claude-code-transcript-0.1` |
 | `<project>/<session>/subagents/model-calls/calls.jsonl.record` | The [compaction log](#compaction-calls), first observed on engine 2.1.340 | `claude-code-transcript-0.2` |
 
-For a [T3 task interval](../cli-design.md#collect-a-t3-task-across-engines)
+For a [T3 task interval](../cli/t3.md#collect-a-t3-task-across-engines)
 use `ingest t3` and the explicitly authorized main file. With `--pages`,
 bind that file by name and include all local activity references for
 the launch. Name a separately authorized compaction log with
@@ -28,10 +39,10 @@ corresponding direct claims. Never import the same message through both
 paths. Later guarded snapshots can supply missing usage fields on
 the same verified message. Zero is evidence. Conflicting amounts remain
 disputed. The session's compaction log can join the same import as a second
-authorized file, [bound to the launch by its boundary](../cli-design.md#collect-a-t3-task-across-engines).
-Check the [workflow rows](../cli-design.md#check-a-workflow-offline) for
+authorized file, [bound to the launch by its boundary](../cli/t3.md#collect-a-t3-task-across-engines).
+Check the [workflow rows](../cli/discovery.md#check-a-workflow-offline) for
 `host-delegation`, `native-child`, `compaction` and `defer` separately.
-A [delegated T3 thread](../cli-design.md#delegated-claude-code-threads)
+A [delegated T3 thread](../cli/t3.md#delegated-claude-code-threads)
 uses its own Run with a registered parent. A Claude native subagent
 transcript alone qualifies only for a file preview in T3.
 The remaining instructions describe direct imports.
@@ -134,7 +145,7 @@ or `sdk-cli` (`-p`).
 ### Session lookup
 
 For `anthropic/claude-code/desktop`,
-[session lookup](../cli-design.md#locating-a-session) considers only main
+[session lookup](../cli/discovery.md#locating-a-session) considers only main
 transcripts at `projects/<project>/*.jsonl`. The file must contain a `user` or
 `assistant` record of the main chain that names the session; sidechain records
 alone are not enough. For a fork that also names another session ID, pass the
@@ -157,7 +168,7 @@ continuation has replaced their session IDs.
 `request_id` and `tool_call_id` are `{run_id}:` plus the record's
 `ingest_event_id`, which carries the source and record kind. The source claims
 its own messages, as every source does ([architecture section
-6.2](../architecture.md#62-source-anchor-and-record-identity)).
+6.2](../architecture/identity.md#62-source-anchor-and-record-identity)).
 
 Ordinary records with `isSidechain = true` belong to a subagent that has no
 session of its own. They are `run_tree` records of the Run they are imported
@@ -281,25 +292,21 @@ file beside the main transcript and the subagent files, and preview and import
 it with `--file` and the same session's Run bounds. The file name plays no part
 in parsing or identity, and session lookup finds only the main transcript.
 
-The [observations in
-#119](https://github.com/illusion-tech/agent-run-tracker/issues/119) cover 62
-calls in ten sessions on engines 2.1.340, 2.1.341, 2.1.345 and 2.1.347. The
-earliest observed version is 2.1.340. Sessions compacted only on 2.1.337 or
-earlier had no such file. Availability on other versions is not verified. A
-later count in [#179](https://github.com/illusion-tech/agent-run-tracker/issues/179)
-covers 133 ended calls in 24 sessions, up to engine 2.1.355.
+The earliest verified engine with this log is 2.1.340.
+[Earlier sessions](https://github.com/illusion-tech/agent-run-tracker/issues/119)
+through 2.1.337 lacked it. [Later observations](https://github.com/illusion-tech/agent-run-tracker/issues/179)
+extend through 2.1.355. Check the files directly on each installation.
 
 - **Pairing**: each `attachment` with `attachment.type = model_call` and
   `attachment.source = compact` carries either `sent` or `came`. `parentUuid`
   leads from `came` to an earlier `sent` of the same `sessionId`, directly or
   through any number of `user` records. Interleaved calls can finish in any
   order. The two timestamps give the start, the end and the elapsed time.
-- **Record order**: in every log counted in #179 each record follows its parent;
-  4 calls had no `user` record in between, 128 had one and 1 had two. ART needs
-  less: the `sent` and the `user` records come before the `came`, and a `user`
-  record comes after the `user` record it names as its parent. The `sent` can
-  follow its `user` records: `U1` with parent `S`, `U2` with parent `U1`, the
-  `sent` `S`, then a `came` with parent `U2` is a pair.
+- **Record order.** The `sent` and any `user` records must precede `came`.
+  A `user` must follow the `user` it names as parent, but may precede `sent`.
+  For example, `U1` naming `S`, `U2` naming `U1`, then `sent` `S` and
+  `came` naming `U2` form one pair.
+
 - **Selection**: the `sent` timestamp selects the whole call, including a `came`
   beyond the upper bound. A paired call is published immediately, even at the
   end of the file. Until `came` arrives, a selected `sent` counts toward
@@ -338,7 +345,7 @@ and subagent records keep `claude-code-transcript-0.1` and need no migration.
 [Range import](ranges.md). A range whose `--since-ms` is after its `--until-ms`
 fails with `inverted_range`.
 
-[Preview](../cli-design.md#preview-identity-and-selection) reports its request
+[Preview](../cli/preview.md#preview-identity-and-selection) reports its request
 bounds by the start points below. It checks `version` across the attempt and
 message records of each published request, or on both records of a compaction
 call, and conflicting versions give a null engine version. Requests that are
@@ -398,7 +405,7 @@ reported:
 | All ranges confirmed, only tools pending | `--completeness partial --gap-reason pending_tool_result` |
 | Other pending requests, stale or unconfirmed records | `--completeness partial --gap-reason missing_response_records` |
 
-[`art run end`](../cli-design.md#run-lifecycle-art-run) checks the end against
+[`art run end`](../cli/runs.md#run-lifecycle-art-run) checks the end against
 the imports recorded in the worktree. It refuses `uncollected_tail` unless they
 show the tail pending and nothing else. Use separate codes for missing
 requests and missing tool results when both occur.
@@ -430,7 +437,7 @@ requests and missing tool results when both occur.
 ### Ending after the session stops
 
 A Run can defer its end instead with
-[`art run defer`](../cli-design.md#run-lifecycle-art-run), which closes each
+[`art run defer`](../cli/runs.md#run-lifecycle-art-run), which closes each
 recorded range at a cutoff, by default that moment. Once the session has stopped
 writing, `art run finalize` imports each range again with `--finalize`. The
 request that ran the deferral has its response by then, so the range leaves
@@ -463,7 +470,7 @@ proof, for each session the file names, beside the records it publishes. A proof
 states, in counts and digests only, what the import selected and what it found
 there. It states no usage. A report reads the proofs of a Run to decide whether
 its records hold every Agent work call of the Run
-([architecture section 3.6](../architecture.md#36-what-a-runs-usage-counts)).
+([architecture section 3.6](../architecture/requests.md#36-what-a-runs-usage-counts)).
 
 - A proof carries `adapter_version = "claude-code-transcript-0.3"`, the anchor
   of its session, `scope = run_self` and no gap.
@@ -476,7 +483,7 @@ its records hold every Agent work call of the Run
   that only leaves units pending still writes one.
 
 ART releases before 0.9.1 reject `transcript_coverage` records. Move the
-[pinned release](../cli-design.md#pinned-release) of the data repository to
+[pinned release](../cli/setup.md#pinned-release) of the data repository to
 0.9.1 or later before you publish a Run that holds one.
 
 ### Fields of every proof
@@ -786,58 +793,17 @@ release can verify more engines.
 
 ### Requests in OTel and in the transcript
 
-Three measurements for
-[#145](https://github.com/illusion-tech/agent-run-tracker/issues/145) captured
-OTel log events through a local receiver, with every content gate off, beside
-the transcript files. They matched each OTel `api_request` with the transcript
-by `request_id`. Every session ran Haiku as its main model. The per-request data
-stays outside the repository.
+Matched request IDs on the SDK CLI, interactive CLI and Desktop show
+why a transcript alone can miss auxiliary work. Compactions may arrive
+in a separate log. A CLI launched in a Desktop terminal still has the CLI
+entry point. Check the adapter's `VERIFIED_ENTRIES` for the measured
+engine floor. Later versions extrapolate from that evidence.
 
-| Entry | Engine | Sessions |
-| --- | --- | --- |
-| `-p` (`sdk-cli`) | 2.1.352 | One session with the main loop and a built-in subagent, resumed twice and compacted by hand; two sessions that ran shell commands in automatic mode |
-| Desktop (`claude-desktop`) | 2.1.353 | One session in automatic mode with shell commands and a built-in subagent, compacted by hand; one session that compacted automatically twice, both precomputed |
-| Interactive CLI (`cli`) | 2.1.353 | One session in an ordinary terminal with a built-in subagent that compacted automatically twice; two sessions started from the Desktop app's terminal panel, compared by their records only |
+All measured sessions used Haiku as the main model. The comparisons
+did not establish billing for unanswered attempts, repeated precomputation
+or auxiliary shares for larger models.
 
-| `query_source` | OTel requests | In the transcript files | Where |
-| --- | ---: | ---: | --- |
-| `sdk` | 52 | 52 | Main transcript |
-| `repl_main_thread` | 5 | 5 | Main transcript |
-| `agent:builtin:general-purpose` | 6 | 6 | Subagent files |
-| `compact` | 6 | 6 | Compaction log |
-| `agent_classifier` | 4 | 0 | None |
-| `prompt_suggestion` | 3 | 0 | None |
-| `generate_session_title` | 1 | 0 | None |
-| `quota_check` | 1 | 0 | None |
-
-- The transcript files hold the Agent work calls. What they leave out are
-  auxiliary calls, which are no part of a Run's usage: about 2 to 4% of the cost
-  of a Desktop session and about 1% of the CLI session. `-p` sent none.
-- Every matched request carries the same `request_id` and the same four usage
-  counts in both. The exception is the two precomputed compactions: two OTel
-  `compact` requests and two answered calls with request IDs in the compaction
-  log, whose usage was not compared. No transcript request is missing from OTel.
-- Every compaction boundary of the automatic sessions paired with its call by
-  segment root. The CLI compacts while it waits: its boundaries state no
-  `precomputed` and follow their calls by 9 and 13 seconds, and the usage of
-  both calls matched OTel.
-- A CLI started from the Desktop app's terminal panel writes `cli` in every
-  record, as in any other terminal, and only OTel's `terminal.type` tells the
-  two apart. Against the Desktop app's own sessions it differs in `entrypoint`
-  and in some record types and keys, each seen in one or two sessions.
-
-A measurement covers its entry point from the engine it ran on. That a later
-engine of the same entry point writes the same records is an extrapolation,
-which ART accepts until a measurement shows otherwise (`VERIFIED_ENTRIES` in the
-adapter).
-
-Not measured:
-
-- whether an unanswered attempt is billed: no `api_error` and no unanswered
-  attempt occurred;
-- a precomputed compaction sent long before its boundary, or computed again;
-  recomputed calls of earlier sessions are in their compaction logs;
-- sessions whose main model is larger, where the auxiliary share may differ.
+[Measurement details](https://github.com/illusion-tech/agent-run-tracker/blob/f7610b34a617fa64bf7b5f6515202c27dec15fd5ff3f613a3f8d9f931e9c64ea/docs/sources/claude_code_transcript.md#measured-coverage)
 
 ### Observations behind the proofs
 
@@ -900,116 +866,27 @@ as unknown, never as a complete zero.
 
 ## Acceptance
 
-`tests/transcript.rs`, `tests/transcript_compact.rs`,
-`tests/transcript_range.rs`, `tests/transcript_coverage.rs`, `tests/retired.rs`
-and `tests/cli_workflow/claude_range.rs` check this contract. They must require
-at least the following.
+Run the transcript and replay suites with synthetic inputs.
+
+```sh
+cargo test --locked --test transcript --test transcript_compact --test transcript_range --test transcript_coverage --test retired
+cargo test --locked --test cli_workflow -- claude_range::
+```
 
 ### Adapter
 
-- **Cuts**: a message with two blocks gives the same request count, tokens, end
-  and latency when the log is imported whole, cut after the first block and then
-  imported whole, and rebuilt into SQLite.
-- **Snapshots**: a message whose first block is a snapshot, followed by another
-  record and then its terminal block, publishes nothing when the log is cut
-  before the terminal block. Once a record outside the message follows, or with
-  `--finalize`, it publishes one request with the terminal usage and end, the
-  same as a whole import and a rebuild.
-- **End of the file**: when the last line is a terminal block, an import without
-  `--finalize` publishes nothing for that message. With it, the import publishes
-  one request with the usage of the last terminal record, the end of the last
-  block and the start that [Request times](#request-times) gives. A stopped file
-  that holds only snapshots of the message gives, with `--finalize`, one partial
-  request that keeps the observed usage as a lower bound.
-- **Engine**: a file that names an engine older than 2.1.335 fails before writes
-  with `unsupported_engine_version`, also when an `api-request` is its only
-  record, with or without `--finalize`, and when the record is outside the
-  range. An `api-request` of 2.1.335 alone gives one unanswered attempt with
-  `--finalize`.
-- **Unanswered attempts**: an attempt, an `api_error` record that names no
-  attempt and a retry that succeeds give one `incomplete` attempt and one
-  succeeded request. An unanswered attempt of a subagent is a request attempt,
-  not a usage summary of the tree.
-- **Completed attempts**: an attempt that a later `api-request` of its session
-  names as `base`, with the same `requestDigest`, another one or none, is
-  published without `--finalize` as the record that `--finalize` gives, and its
-  range holds it even when the later request falls in the next range. So is an
-  attempt whose line goes on with a request without `base`. In a chain of
-  unanswered attempts, only the last stays pending. A later request whose `base`
-  names another attempt, one of another agent or query source without `base`,
-  and any of another session leave the attempt pending.
-- **Recognition**: a transcript with or without `api-request` records is read as
-  one. A stream-json log and a Codex CLI, Codex Desktop or Antigravity log fail
-  with `unsupported_claude_code_log`, in preview and import alike. Appended to a
-  transcript, each fails with `mixed_transcript_records`, as does one `user` or
-  `assistant` record that lacks `sessionId`, `uuid` or `parentUuid`, or one
-  record with a `uuid` and no `sessionId`.
-- **File history**: a file of file history entries only publishes nothing. An
-  entry after the last block of a message is accepted and, without `--finalize`,
-  publishes nothing for that message.
-- **Tools**: at every cut of a message with a tool, including one right after
-  its tool result, a written tool has its request.
-- **Lower bound**: a Run with transcript records and no coverage proof reports
-  their usage as observed, while its exact totals and request count stay
-  unknown, whether imported whole, replayed while growing or rebuilt.
-- **Retired records**: a Run of an earlier version with a
-  `claude_code_stream_json` tool record, and one with OTel records, their anchor
-  evidence and a cumulative reading, active or ended, pass `art validate` with a
-  `retired_source` notice. Each reports no usage, no complete Run and the
-  `retired_source` warning, in a load and in batches alike. Importing the
-  transcript into the same Run writes its request and its tool and reports only
-  them; a replay skips both. A transcript of 2.1.334 fails and leaves the Run
-  file and its report unchanged. A retired reading in another business
-  repository, whatever its shape, changes no report.
+Check that a prefix followed by replay and a rebuild produce the same
+request identities, token amounts, tool results and coverage as a complete
+import. Include duplicate message blocks, unfinished snapshots, errors,
+late results, compactions and child files. Reject conflicting evidence
+without changing the Run.
 
 ### Ranges
 
-- **Equivalence**: one log imported whole, imported in adjacent ranges into one
-  Run, and imported range by range after each append gives the same request and
-  tool records, the same counts in SQLite and the same reports. Each import adds
-  its own [coverage proof](#coverage-proof). Adjacent ranges imported into two
-  Runs give each Run exactly the units whose start point its range holds. For
-  the same range, `inspect` and import give the same records and pending counts.
-- **Bounds**: request A starts at 09:59:58 UTC with its `api-request`, holds a
-  tool and ends at 10:00:02; request B starts at 10:00:03. An `--until-ms` one
-  millisecond before 10:00:00 selects A with its tool and result, and
-  `--since-ms` at 10:00:00 selects B only.
-- **Pending request**: while A's reply is not yet written, importing A's range
-  publishes nothing for A and reports it pending, and importing B's range never
-  publishes A. Importing A's range again with `--run` after A completes
-  publishes A once, the same as a whole import of the stopped file with
-  `--finalize`. While B's Run is the active one, that import leaves its file
-  byte for byte unchanged.
-- **Pending tool**: with A's request complete and its tool result not yet
-  written, importing A's range publishes the request and reports one pending
-  tool. Once the result is written, importing B's range does not publish the
-  tool. Importing A's range again publishes only the tool, with A's request
-  count still 1, and a replay writes nothing.
-- **Result before its message**: when a tool result is written while its message
-  is not complete, preview and import publish neither and report one pending
-  request and one pending tool. Once a record outside the message follows, both
-  are published together.
-- **Declared gap**: a pending unit still counts when a later import of another
-  file, or of another range of the same file, reports nothing pending, and the
-  Run ends as `missing_response_records`. Beside a Run of the same work item
-  with complete usage, the exact totals and request count of the work item stay
-  unknown before and after the unit is published, while the observed totals grow
-  by its usage, in a report and in a rebuild alike. Only importing the unit's
-  own range again clears its count. A range that selects nothing, in a Run ended
-  without a declaration, leaves the totals of the work item exact.
-- **Tail**: with A complete and B, the last unit of the file, in flight, preview
-  and import report one pending request with `pending_tail_only: true`, and the
-  Run ends as `uncollected_tail`; `art report doctor` lists it in
-  `lower_bound_runs`. After the file grows with C, a range that stops before C
-  leaves B's tool pending with `pending_tail_only: false`. The reason is refused
-  while the whole-file record holds the earlier content, and again once the
-  whole file, imported again, shows B's tool in the middle, until both ranges
-  are imported again with only the tail pending. Pending units in two requests
-  are no tail, and pending units in the middle refuse `complete`.
-- **Derived session**: a file that holds the parent's A and its own B fails as a
-  whole import into the child's Run with `record_owned_by_other_run` when the
-  parent's Run holds A, and writes nothing. A range that selects only B
-  succeeds.
-- **Continued session**: a file whose carried block states zero output beside
-  its reasoning fails as a whole import with `contradicted_usage`. A range that
-  starts at the file's own first prompt imports its own requests.
+Check both sides of every boundary, pending units and resumed sessions.
+Verify the original request owns a late result. Test an active tail and a
+finalized file separately, including empty, continued and derived sessions.
+Verify [closure](#ending-a-run) against the saved evidence.
+
+The [detailed regression matrix](https://github.com/illusion-tech/agent-run-tracker/blob/f7610b34a617fa64bf7b5f6515202c27dec15fd5ff3f613a3f8d9f931e9c64ea/docs/sources/claude_code_transcript.md#acceptance)
+records the individual fixture cases.

@@ -1,10 +1,14 @@
 # Claude Code session transcript
 
+[Choose a reader](../ingestion.md#choose-a-reader) · [Review the selection](../ingestion.md#inspect-before-writing) · [Finish](../ingestion.md#finish-once)
+
+**Before you begin.** Identify each authorized file and its bounds. Reconcile child and compaction work before closing the parent.
+
 `art ingest claude-code` reads `$log`, one file of a Claude Code session at a
 time. A session can have several files, each previewed and imported on its own.
 Files written by an engine older than 2.1.335 are refused.
 
-For T3 Code Desktop use [the T3 task procedure](../ingestion.md#collect-a-t3-task-across-engines)
+For T3 Code Desktop use [the T3 task procedure](../t3.md#collect-a-t3-task-across-engines)
 on the main file. Include tool and thinking items, even if a response
 has no visible text. Include server web search IDs. Check the selected
 message counts, token fields and `pending_requests`. Recheck a pending
@@ -33,10 +37,8 @@ under `~/.claude/projects` when that variable is not set:
 - Import a session either from these files or from its
   [OTel logs](claude_code_otlp.md), never from both.
 
-Before you share the records, move the ART version that the data repository
-checks with to 0.11.0 or later. Validators before 0.9.1 reject the coverage proofs
-(`transcript_coverage`) that every import writes, and those before 0.11.0 a proof
-with `earlier_compaction_calls`, a compaction call sent before the Run.
+Before sharing, verify the data repository pin supports transcript
+coverage proofs, including earlier compaction calls.
 
 ## Set the bounds
 
@@ -83,7 +85,7 @@ of the Run.
 
 ```sh
 art --json --repo "$repo" --data-repo "$data" ingest claude-code \
-  --run "$run" --year-month "$month" --file "$log" --since-ms "$start" --until-ms "$end" \
+  --expect-run "$run" --year-month "$month" --file "$log" --since-ms "$start" --until-ms "$end" \
   --expect-selection "$selection"
 ```
 
@@ -92,8 +94,10 @@ art --json --repo "$repo" --data-repo "$data" ingest claude-code \
    file selects nothing. Without bounds, drop both options from both commands.
 2. Import each file with one set of bounds per Run. An overlapping range adds
    nothing.
-3. For a Run that has ended, add `--run "$run"` to the import, and
-   `--year-month "$month"` when its month is not the current one.
+3. For an ended Run, **replace** `--expect-run "$run"` on the write with
+   `--run "$run"`. Keep the original `--year-month "$month"`, bounds and
+   fresh selection.
+
 4. Add `--finalize` to both commands only after the session has stopped writing
    the file, and for a subagent file only after the subagent has handed its
    result back.
@@ -120,7 +124,10 @@ again once the pending records are written.
 
 To [end the Run](../ingestion.md#finish-once), use the last counts:
 
-- Every file and range reports zero: declare complete coverage.
+- With zero pending records, [check the coverage proofs](#reach-exact-totals).
+  Declare `complete` only when `run readiness` permits it and you verified
+  the full session. If the missing proof is the only gap, use
+  `--completeness partial --gap-reason transcript_unrecorded_calls`.
 - The only pending records are the request that runs the import in this session,
   so every such count shows `pending_tail_only: true`: end with
   `uncollected_tail`, or [defer the end](../ingestion.md#defer-the-end) and

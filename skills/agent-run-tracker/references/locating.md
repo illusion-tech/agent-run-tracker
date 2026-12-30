@@ -1,7 +1,9 @@
 # Locate a verified desktop session
 
-Use this page when you know the native ID of a desktop session but not its file.
-Lookup only finds and checks the file. It starts no Run and imports nothing.
+Use a verified native session ID only within the approved search scope.
+Locating a file reads candidate metadata. It does not start a Run or
+authorize importing the contents. Return only the needed result and
+keep file paths and native identifiers local.
 
 Run `art --json ingest capabilities --harness "$harness"` first and check
 `sources[].locate.supported` for the exact main surface and source. If the field

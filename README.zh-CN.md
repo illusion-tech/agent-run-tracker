@@ -98,15 +98,15 @@ PR 返工         0 个无返工  ·  1 个有返工  ·  0 个未知  ·  已�
 
 | 想了解什么 | 查询 |
 | --- | --- |
-| 每次 Run 花了多久？ | 使用 [`report runs`](docs/cli-design.md#run-details-within-a-work-item)，在 ID 后加 `--incomplete` |
-| Token 和费用分布在哪些环节？ | 使用 [`report breakdown`](docs/cli-design.md#work-item-breakdown)，按角色、模型、入口、引擎或执行者分组 |
-| 每条请求和工具调用由谁执行？ | 使用 [`report task`](docs/cli-design.md#member-attribution-and-corrections)，在 ID 后加 `--members` |
+| 哪些 Run 覆盖不完整？ | 使用 [`report runs`](docs/cli/details.md#run-details-within-a-work-item)，在 ID 后加 `--incomplete` |
+| Token 和费用分布在哪些环节？ | 使用 [`report breakdown`](docs/cli/coverage.md#work-item-breakdown)，按角色、模型、入口、引擎或执行者分组 |
+| 每条请求和工具调用由谁执行？ | 使用 [`report task`](docs/cli/members.md#member-attribution-and-corrections)，在 ID 后加 `--members` |
 
-脚本可用 `art --json` 并检查[退出码][exit]和 [`metric_coverage`](docs/cli-design.md#effective-coverage)。
-查询成功时，未知总量仍可能是 `null`。加 `--compact` 可查看[简报][reports]，也可以[比较同类工作项](docs/cli-design.md#comparing-work-items)。
+脚本可用 `art --json` 并检查[退出码][exit]和 [`metric_coverage`](docs/cli/coverage.md#effective-coverage)。
+查询成功时，未知总量仍可能是 `null`。加 `--compact` 可查看[简报][reports]，也可以[比较同类工作项](docs/cli/compare.md#comparing-work-items)。
 
-用 [`art --json describe run end`](docs/cli-design.md#offline-command-description) 离线查看当前版本的命令说明，也可以换成其他命令路径。
-写入失败时，先从标准错误的[诊断](docs/cli-design.md#json-streams-and-failures)中核对已完成的步骤和重试建议。
+用 [`art --json describe run end`](docs/cli/preflight.md#offline-command-description) 离线查看当前版本的命令说明，也可以换成其他命令路径。
+写入失败时，先从标准错误的[诊断](docs/cli/diagnostics.md#json-streams-and-failures)中核对已完成的步骤和重试建议。
 
 ## 用到自己的项目
 
@@ -129,48 +129,60 @@ PR 返工         0 个无返工  ·  1 个有返工  ·  0 个未知  ·  已�
 }
 ```
 
-ART 不会代你创建这个文件；没有它，`art run start` 会报 `dataset_undeclared`。
-
-接着把这个目录设为默认数据仓。路径请写绝对路径，已有的默认设置会被替换：
-
-```sh
-art init --data-repo /path/to/agent-runs --repo widget
-```
-
 ### 记录一次 Run
 
-以下命令都在项目的 Git 工作树中运行。一个工作树同时只能有一个活动的 Run，并行工作请使用不同的工作树。
+在项目工作树打开 POSIX shell，指定已获准使用的数据目录。示例保留已有默认配置，以下步骤在同一窗口运行。
 
-1. 开始 Run，然后**新开**一个 Claude Code 会话来完成这项工作：
+```sh
+data=/path/to/agent-runs
+task='gh:example/widget#42'
+widget_art() { art --json --data-repo "$data" --repo widget "$@"; }
+widget_art preflight --task "$task" --harness anthropic/claude-code/cli
+```
 
-   ```sh
-   art run start --task 'gh:example/widget#42' --harness anthropic/claude-code/cli
-   ```
+**只有在获准跟踪且 `decision` 为 `start` 时才开始。** 核对数据集、工作项、版本锁定和读取器。退出码 0 也可能表示 `stop`。遇到其他结果，请先[检查工作树][recovery]。
 
-2. 每次提交后，把当前提交关联到这个 Run：
+```sh
+widget_art run start --task "$task" --harness anthropic/claude-code/cli
+```
 
-   ```sh
-   art run link-commit
-   ```
+从回执保存 `run_id` 和 `year_month`，为本次任务新开 Claude Code 会话。每次提交后核对并关联提交 ID。没有提交时跳过最后一行。
 
-3. 工作完成并退出会话后，找到会话日志，通常是 `~/.claude/projects/<项目>/<会话 ID>.jsonl`。先预览，这一步不写入数据：
+```sh
+run='REPLACE_WITH_RUN_ID'
+month='REPLACE_WITH_YEAR_MONTH'
+widget_art run link-commit --expect-run "$run" --oid "$(git rev-parse HEAD)"
+```
 
-   ```sh
-   art ingest inspect claude-code --file /path/to/session.jsonl --finalize
-   ```
+**预览会话日志。** 会话结束且获准读取日志后，在 `~/.claude/projects/` 下找到正确的文件。仅在文件不再追加时使用 `--finalize`。
 
-4. 确认请求数和模型无误后导入。`--finalize` 表示日志不会再增长，会话还在进行时不要使用：
+```sh
+log=/path/to/session.jsonl
+widget_art ingest inspect claude-code --file "$log" --finalize --run "$run" --year-month "$month"
+```
 
-   ```sh
-   art ingest claude-code --file /path/to/session.jsonl --finalize
-   ```
+核对来源、范围、模型和请求数，确认 `redaction_violations` 为空。获准导入后使用本次预览返回的 `selection`。证据变化时重新预览。
 
-5. 每个文件的导入结果都显示“待处理请求”和“待处理工具”为 0 时，结束 Run，查看报告：
+```sh
+selection='REPLACE_WITH_SELECTION'
+widget_art ingest claude-code --file "$log" --finalize --expect-run "$run" --year-month "$month" --expect-selection "$selection"
+widget_art run readiness --run "$run" --year-month "$month"
+```
 
-   ```sh
-   art run end --status succeeded
-   art report task 'gh:example/widget#42'
-   ```
+**收尾并查看报告。** 先看 `can_end` 和 `suggested_declaration`。即使没有待处理的请求，转录也可能缺少完整性证据。如果任务成功，且唯一缺口为 `transcript_unrecorded_calls`，按已知下界记录。
+
+```sh
+widget_art run end --expect-run "$run" --status succeeded --require-ready \
+  --completeness partial --gap-reason transcript_unrecorded_calls
+```
+
+若 `can_declare_complete` 为真且已核对全部工作，去掉第一行末尾的续行符和第二行的两个选项。其他情况先[核对缺口](#记录不完整时怎么办)。重试时沿用原 Run ID。
+
+```sh
+widget_art report task "$task" --fields total_runs,total_tokens,metric_coverage.total_tokens
+```
+
+若 `total_tokens` 为 `null`，查看 `metric_coverage.total_tokens`。状态为 `lower_bound` 时，`value` 表示已核实的 Token 数下界。
 
 ### 记录不完整时怎么办
 
@@ -180,7 +192,7 @@ art init --data-repo /path/to/agent-runs --repo widget
 | 请求或工具仍在等待结果 | 日志补齐后重新导入原区间。Claude Code 转录需要提前收尾时，使用真实工作状态和 `--completeness partial`。区间均已确认且只有工具待定时用 `--gap-reason pending_tool_result`。缺少模型响应时用 `missing_response_records`。 |
 | 没有用量，也没有待处理项 | 用 `--completeness partial --gap-reason missing_usage`。其他情况见[结束 Run][finish]。 |
 | 报告显示 `partial` | 运行 `art report doctor`。仅缺工具结果时，Token 总量仍可能是精确值。 |
-| 上次 Run 仍处于活动状态 | 按[恢复流程][recovery]处理。原执行者已交出控制权时，可[交接工作树](docs/cli-design.md#hand-off-a-worktree)。 |
+| 上次 Run 仍处于活动状态 | 按[恢复流程][recovery]处理。原执行者已交出控制权时，可[交接工作树](docs/cli/runs.md#hand-off-a-worktree)。 |
 
 经授权的编程助手可以按照 [Agent Skill][skill] 执行上述步骤。
 
@@ -188,11 +200,11 @@ art init --data-repo /path/to/agent-runs --repo widget
 
 | 工具 | 读取的日志 | 导入命令 |
 | --- | --- | --- |
-| T3 Code 桌面端 | 工作项时间线和已授权的 Codex、Claude Code 或 Antigravity 原生日志 | [`art ingest t3`](docs/cli-design.md#collect-a-t3-task-across-engines) |
+| T3 Code 桌面端 | 工作项时间线和已授权的 Codex、Claude Code 或 Antigravity 原生日志 | [`art ingest t3`](docs/cli/t3.md#collect-a-t3-task-across-engines) |
 | Claude Code | 会话记录 | [`art ingest claude-code`](docs/sources/claude_code_transcript.md) |
 | Claude Code | OpenTelemetry 日志，与会话记录二选一 | [`art ingest claude-code-otel`](docs/sources/claude_code_otlp.md) |
 | Claude Code 云端会话，例如 Claude 项目线程 | 会话事件，在会话内读取 | [`art ingest claude-code-events`](docs/sources/claude_code_session_events.md) |
-| Codex CLI | 事件日志或[经核验的进程及原生响应明细](docs/cli-design.md#verified-codex-process-metering) | [`art ingest codex`](docs/sources/codex_cli_jsonl.md) |
+| Codex CLI | 事件日志或[经核验的进程及原生响应明细](docs/cli/meter.md#verified-codex-process-metering) | [`art ingest codex`](docs/sources/codex_cli_jsonl.md) |
 | Codex Desktop | 会话日志 | [`art ingest codex`](docs/sources/codex_desktop_jsonl.md) |
 | GitHub Copilot CLI、App | OpenTelemetry 文件，需在会话开始前启用 | [`art ingest copilot-otel`](docs/sources/copilot_otel.md) |
 | Antigravity | 本地会话记录 | [`art ingest antigravity`](docs/sources/antigravity_transcript.md) |
@@ -210,23 +222,11 @@ art registry lookup --harness "Codex"
 
 ### 在 T3 中跨引擎跟踪同一工作项
 
-例如，先用 Codex，切到 Claude Code，再切回 Codex。**同一工作项关联三次 Run**。
-引擎、提供方实例或原生会话变化时，新建 Run。仅在同一会话中切换模型时，可以沿用原 Run。
+从 Codex 切到 Claude Code 再回到 Codex，需在同一工作项上记录三次 Run。引擎、提供方实例或原生会话变化时新开 Run。同一连续会话内只切换模型可沿用当前 Run。
 
-1. 先[核对入口和引擎](docs/adapters.md#hosting-a-native-engine)。下面的查询不读取日志。
-
-   ```sh
-   art --json ingest capabilities --harness t3tools/t3code/desktop --runtime openai/codex
-   ```
-
-2. 用 `art ingest t3` 和已授权的原生日志预览[工作项时间线](docs/cli-design.md#collect-a-t3-task-across-engines)，核对选定范围后再确认导入。
-   Agent 可以在启动记录移出历史窗口前[分批采集](skills/agent-run-tracker/references/ingestion.md#long-t3-threads)。ART 不会在后台自动读取日志。
-3. 原执行者交出控制权后，可[交接工作树](docs/cli-design.md#hand-off-a-worktree)。晚到的结果仍归原 Run。
-   漏记的工作可先[回填历史区间](docs/cli-design.md#register-missed-work)，再单独导入用量。
-
-对正在进行的 Codex 轮次，可以先[采集到已完成的条目](docs/cli-design.md#select-a-codex-turn-from-t3)，稍后再补齐。
-Antigravity 缺少工具 ID 时，可借助 [ACP 回执](docs/sources/antigravity_transcript.md#steps)匹配响应。
-对比不同引擎的表现前，请先核对[执行结果和重试](docs/cli-design.md#request-outcomes-and-retries)。
+1. 用 `art --json ingest capabilities --harness t3tools/t3code/desktop --runtime openai/codex` [核对宿主与引擎](docs/adapters.md#hosting-a-native-engine)。
+2. 用 `art ingest t3 --pages --plan` [规划分段](docs/cli/t3.md#plan-from-host-pages)。核对缺口和所需 Run，再导入已获授权的原生证据。
+3. 长任务在启动记录仍可查时[保存检查点](docs/cli/checkpoints.md#resume-a-checkpointed-collection)，用 `art run checkpoints` 查看剩余范围。晚到的结果归原 Run。
 
 ## 数据与隐私
 
@@ -247,12 +247,14 @@ Antigravity 缺少工具 ID 时，可借助 [ACP 回执](docs/sources/antigravit
 
 ## 文档与求助
 
+[按任务查找文档](docs/README.md) · [Agent 工作流程](skills/agent-run-tracker/SKILL.md) · [参与开发](AGENTS.md)
+
 | 目标 | 英文指南 |
 | --- | --- |
 | 安装或升级 | [从审阅过的提交构建][build] · [发行说明][releases] · [兼容性与升级](docs/compatibility.md) |
 | 配置命令行 | [命令][cli] · [配置][config] · [显示语言][language]（`--lang zh-CN` 或 `ART_LANG=zh-CN`） |
 | 接入工具 | [适配器指南](docs/adapters.md) · [入口、引擎与模型标识符](docs/registry.md) |
-| 核实结果 | [独立证据](docs/cli-design.md#independent-request-evidence) · [交付与审阅](docs/cli-design.md#work-results-and-handoffs) · [架构与提交映射](docs/architecture.md) |
+| 核实结果 | [独立证据](docs/cli/evidence.md#independent-request-evidence) · [交付与审阅](docs/cli/members.md#work-results-and-handoffs) · [架构与提交映射](docs/architecture.md) |
 
 遇到问题时，请用最小示例[提交 Issue][issues]，避免附上私有日志或凭据。
 
@@ -267,14 +269,14 @@ Antigravity 缺少工具 ID 时，可借助 [ACP 回执](docs/sources/antigravit
 [release]: https://github.com/illusion-tech/agent-run-tracker/releases/tag/v0.13.0
 [releases]: https://github.com/illusion-tech/agent-run-tracker/releases
 [claude]: skills/agent-run-tracker/references/sources/claude_code_transcript.md
-[recovery]: docs/cli-design.md#startup-and-failure-recovery
+[recovery]: docs/cli/worktrees.md#startup-and-failure-recovery
 [skill]: skills/agent-run-tracker/references/installation.md
-[publish]: docs/cli-design.md#publication-art-publish
+[publish]: docs/cli/publish.md#publication-art-publish
 [contract]: https://github.com/illusion-tech/laneflow/blob/main/docs/design/agent-run-telemetry.md
-[exit]: docs/cli-design.md#5-exit-code-contract
-[reports]: docs/cli-design.md#reporting--diagnostics-art-report
-[language]: docs/cli-design.md#display-language
+[exit]: docs/cli/diagnostics.md#5-exit-code-contract
+[reports]: docs/cli/reports.md#reporting--diagnostics-art-report
+[language]: docs/cli/configuration.md#display-language
 [cli]: docs/cli-design.md#4-command-tree
-[config]: docs/cli-design.md#2-global-options--configuration-precedence
+[config]: docs/cli/configuration.md#2-global-options--configuration-precedence
 [build]: skills/agent-run-tracker/SKILL.md#check-or-install-the-cli
 [issues]: https://github.com/illusion-tech/agent-run-tracker/issues

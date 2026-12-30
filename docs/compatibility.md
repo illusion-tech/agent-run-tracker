@@ -1,186 +1,74 @@
 # Compatibility and upgrades
 
-Use the [release notes](../CHANGELOG.md) for the changes in each version.
-This guide covers ART 0.13.0 and upgrades from ART 0.12.1, 0.11.0
-and early T3 builds. ART 0.12.1 lets you select
-[later Codex turns after a T3 disconnect](sources/codex_desktop_jsonl.md#earlier-disconnects).
-It keeps the same record formats and cache layouts.
-
-ART 0.13.0 supports [private checkpoints](cli-design.md#resume-a-checkpointed-collection)
-for reviewed Codex Desktop and T3 timeline imports. Check
-`sources[].checkpoint.schema_version = 1` before opting in. Use a supporting
-CLI and the same local data repository for every subsequent batch and end.
-Older binaries and other clones cannot see this local guard. A checkpointed
-Run needs verified sources and readiness for a new complete end. The
-unavailable Desktop latency remains unknown, even when the collection
-itself is verified. Uncheckpointed Runs keep the existing end rules.
-An ended T3 owner may replay its recorded segment. A previous partial
-declaration and its gap reasons remain in the public records even
-after a late import resolves a local checkpoint gap.
-Check `steps.intent` on a failed checkpointed write. A saved intent
-can require recovery even when the Run file is unchanged. Handle
-`partial` and `unknown` with `verify_target`. Event totals may be absent
-when ART cannot verify an append.
-
-Check `sources[].checkpoint.verified_prefix_replay` before resuming
-with only the remaining T3 segments. Check
-`sources[].checkpoint.resume_after_interruption` before previewing a
-window beyond an interrupted batch. The local reader accepts earlier
-journals without deferred segments. After deferring a write, keep using
-a CLI that understands those segments. Keep the local journal and owner
-index together. They need no public schema change or cache rebuild.
-
-ART 0.13.0 supports [local drafts](cli-design.md#local-drafts)
-for existing open, unlinked CLI Runs and new ones. Drafts require no
-public record migration or additional change to layout 56. Upgrade **all** readers and
-writers sharing the checkout first. Older builds ignore private receipts,
-can count drafts and can write to them. A draft keeps its original JSONL
-in the dataset. Preserve the ignored `.art/drafts/` receipts and the
-original worktree's pending state together with the data. Copying only
-the dataset loses the local disposition. Do not discard the worktree
-or change the data root while a receipt is outstanding. Resolve any
-`draft_pending` operation with the same build and reviewed inputs.
-Rebuilding the cache preserves local T3 parent checks for linked children
-while excluding draft usage and links. Publication still requires a
-publishable parent or an existing endpoint at the pinned base.
-Rust callers must refresh a projection with `TelemetryDb::load_repo_dir`
-or `rebuild_repo_dir` after a local disposition or resume. Reopening the
-SQLite file retains its last snapshot. `ingest_events` rejects an entire
-batch containing a draft owner in that snapshot with `run_is_draft`,
-including a replay of the original start. Verified drafts also retain
-their native positions and record, message and turn claims across the
-data repository. A conflicting batch under another Run fails before
-projection. If a development cache has only draft endpoints and returns
-`draft_admission_missing`, reload it from the original files and receipts.
-On a [draft confirmation failure](cli-design.md#local-drafts), check
-`outcome`, `steps` and `retry` even when the process exits without a
-success receipt. A partial resume may already be bound to its first task.
-
-ART 0.13.0 can [plan from T3 pages](cli-design.md#plan-from-host-pages).
-Check `sources[].timeline.pages.schema_version = 1`. ART 0.12.1
-understands existing v4 and v5 projections but cannot read this new
-private input. Retain an unverified gap if no checked projection is
-available. Refresh contradictory page snapshots before retrying. The
-page reader checks each launch against its own page before merging
-overlaps and checks native planner identities before registration.
-Planning changes no public records, validators or caches.
-
-ART 0.13.0 adds a schema v3 outcome for
-[native Codex children with inherited history](sources/codex_desktop_jsonl.md#inherited-native-child-history).
-ART 0.12.1 cannot validate or rebuild a Run containing
-`codex_child_history`. Upgrade readers, validators and the data
-repository pin before sharing such Runs. Existing files require no edits.
-Rebuilding a report cannot recover requests that a previous import
-refused. Verify the delegation and preview the original file again.
-
-It also adds [`art run readiness`](cli-design.md#check-before-the-end) and
-`art run end --require-ready`. Record formats, `art validate` and the defaults
-of `art run end` do not change: an end without `--completeness` still declares
-`complete`, even for a Run without any usage. Pass `--require-ready` in new
-automation. To find such Runs in existing data, use
-`art report runs <TASK_ID> --unmeasured`.
-
-**Update publishing scripts before upgrading.** Every changed
-[`art publish`](cli-design.md#publication-art-publish) now requires
-`--expect-scope` from a fresh `--dry-run`, including ordinary Runs.
-Read top-level `selection`. Older member confirmations must be renewed.
-Direct pushes also reject push URLs to another repository. A PR retry
-without a push repeats full candidate validation and can exit with code
-`2` if the branch tree differs (`unit_branch_tree_mismatch`). Units unchanged
-against the baseline remain no-ops. Rust callers can preview with `publish` or
-`publish_watched` and must send changes through `publish_scoped`
-with `Some(&report.selection)`. Add `selection: String` to `Report` literals.
-
-Ordinary imports can opt into [confirmation](cli-design.md#confirm-a-direct-import)
-with `--expect-selection`. An explicit file preview naming the data root,
-dataset and Run now reads that destination, so counts can include coverage
-and usage revisions. Omit the Run for a standalone source preview.
-Historical records, validation, reporting and caches need no changes for
-either confirmation feature.
-
-ART 0.13.0 also adds [`--expect-run`](cli-design.md#guard-a-write-to-the-active-run)
-for writes to the active Run. It requires no record, pointer or cache
-migration. Existing commands keep their targeting rules. A conflicting
-status on an implicit end adds `code: "run_status_mismatch"` to the JSON
-error. Scripts that retry a write should save the start receipt and
-pass the same ID on every attempt. Check the command's help before use.
-With ART 0.12.1 or earlier, use the original explicit destination, Run
-and month where supported.
-Verify any end before clearing its matching pointer. Avoid an unguarded
-retry if another executor could have taken over.
-
-### Worktree preflight
-
-The [workflow preflight](cli-design.md#workflow-preflight) adds a read-only
-command with its own `preflight_schema_version`. Existing commands retain
-their destination rules, pin policy and validation behavior. No event, cache
-or config migration is needed. A historical Run may be readable yet lack
-the runtime or task evidence needed to recommend a continuation.
-
-Probe `art --json describe preflight` on the installed binary. ART 0.12.1
-lacks this command. On older builds verify the pointer's destination locally
-before using `run status`, which can follow that pointer even with explicit
-global flags. Check the dataset declaration, work item, build, readers and
-deferred records separately. Pause tracking when any binding is uncertain.
-
-### Offline workflow discovery
-
-[Workflow queries](cli-design.md#check-a-workflow-offline) add
-`workflow_schema_version`, `input_checked`, optional `native_version` and
-`sources[].workflows` to `ingest capabilities`. Allow those fields in
-closed JSON readers. This change needs no record migration or cache rebuild.
-The existing `supported` flag still means a reader is present.
-Match each workflow by source, `via` and evidence version. Codex CLI
-replay has separate direct and process meter rows. Only the latter
-checks the process version.
-
-T3 JSON preview and timeline guidance now use the same fixed Chinese
-text under both display languages. Use structured fields for decisions.
-Terminal output continues to follow `--lang`.
-
-For mixed installations, first run the original command without
-`--workflow` or `--native-version`. ART 0.12.1 has neither option.
-Treat an absent or unrecognized workflow declaration as `undeclared`,
-even if the source supports other guarded imports. Older builds with
-`guarded_import.native_child_history` retain that specific declaration.
-Its absence leaves copied Codex history unverified. Never substitute
-`history_versions`, which applies to reverts.
+ART 0.13.0 adds reviewed publication, optional guards for active writes
+and imports, private drafts and resumable collection. Existing valid
+public records need no edits. A cache rebuild cannot recover evidence
+that never reached a Run.
 
 ## Upgrades move forward
 
-1. **Finish interrupted transfers.** Use the same build and private evidence
-   to resume a [handoff](cli-design.md#hand-off-a-worktree). An older writer
-   can miss a pending ticket. Check `art run status` in each worktree.
-2. **Upgrade readers and validators first.** Check `art --json version` and
-   the [data repository pin](cli-design.md#pinned-release). After verifying
-   the published release, update `art-version.json` in a separate reviewed
-   change. Upgrade all writers before sharing new evidence. A reader that
-   understands schema v3 can still reject a new event or ignore a new field.
-3. **Rebuild local reports.** Select the same dataset and data directory as
-   before. Run `art sync rebuild` for SQLite layout 56, which adds
-   [rewrite diagnostics](cli-design.md#diagnose-a-rewrite-chain) from existing
-   PR records. ART 0.12.1 uses layout 55. Writers refresh
-   the claim catalog to version 21 in 0.12.1. ART 0.13.0 rebuilds it
-   at version 22 to reserve compaction request digests across direct and
-   hosted imports. Replay needs only the published records.
-   Keep any authorized originals you need to [recover missing evidence](#when-to-return-to-the-source).
-4. **Check the result.** Run `art validate` and `art report doctor`. Compare
-   the same work items before and after the upgrade. For a proposed data
-   change also run [baseline validation](cli-design.md#validation) against
-   the published base. Review the full scope with `art publish --dry-run`
-   before confirming `--expect-scope`.
+1. **Finish pending operations.** Check the original worktree and data
+   root for a [handoff](cli/runs.md#hand-off-a-worktree), draft operation,
+   deferred end or checkpoint. Use the original evidence and a supporting
+   build for recovery. Keep the private files with the checkout.
+2. **Update scripts before switching writers.** In particular, publication
+   now requires confirmation for every changed candidate. Update strict
+   [JSON readers and Rust callers](#rust-and-json-consumers).
+3. **Upgrade readers and validators first.** Verify the released CLI and
+   registry. Update `art-version.json` in a separate reviewed change.
+   Use the matching release locally and in CI. Upgrade every reader and
+   writer sharing a data checkout before enabling drafts.
+4. **Rebuild local reports.** Keep the same data directory and dataset.
+   Validate the combined inputs and resolve duplicate claims. Run
+   `art sync rebuild` for SQLite layout 56. Writers rebuild the local
+   claim catalog at version 22. Keep original JSONL files and private
+   receipts intact.
+5. **Check the result.** Run `art validate` and `art report doctor`.
+   Compare the same tasks across versions. For changes to shared records,
+   [validate against the published base](cli/setup.md#validation) and
+   review the complete candidate before publication.
 
-## Releases may break
+### Releases may break
 
-A release can change the CLI, identifiers, public Rust types, record formats
-and cache layouts. A repository that has moved forward has no supported
-downgrade path. Rebuilding a cache never converts the source files.
+The CLI, public Rust types, cache layouts and accepted evidence can
+change together. There is no supported downgrade after moving forward.
+Schema v3 alone cannot establish reader compatibility.
 
 ### The data repository pin
 
-`art report doctor`, `art run start` and `art publish` warn about a mismatch
-and continue. CI uses the pinned release. A locally successful command
-can still produce records that an older validator rejects.
+[Check the pinned release](cli/setup.md#pinned-release) even after a
+successful local command. `report doctor`, `run start` and `publish` can
+warn and continue when the pin differs. CI validates with the pinned
+release. An absent pin, an unverified origin and a mismatch are distinct.
+
+### Moving from 0.12.1
+
+| Area | What to change |
+| --- | --- |
+| [Publication](cli/publish.md) | Preview with the intended options. Pass the top-level `selection` to `--expect-scope` for every changed publication. Renew older member confirmations. Direct pushes need matching fetch and push repositories. A PR retry validates the branch tree even without a push. |
+| [Active writes](cli/worktrees.md#guard-a-write-to-the-active-run) | Save the start receipt. Pass `--expect-run` on the first attempt and retries. Explicit `--run` targets a saved Run independently and leaves the active pointer intact. |
+| [Import](cli/preview.md#confirm-a-direct-import) | For optional confirmation, preview with the same data root, dataset, Run, month, file and bounds. Pass the returned `selection` to `--expect-selection`. A standalone preview cannot authorize a write. |
+| [End](cli/end.md#check-before-the-end) | Use `run readiness` and `run end --require-ready`. The default still declares `complete` without usage. Find those Runs with `report runs <TASK_ID> --unmeasured`. |
+| [Drafts](cli/runs.md#local-drafts) | Preserve `.art/drafts/`, the original JSONL and pending worktree state. Older clients can count or mutate drafts. Resolve `draft_pending` before new work. |
+| [Checkpoints](cli/checkpoints.md) | Keep the original local repository, journal and owner index. Recheck the source before a complete end. Older clients and other clones cannot enforce a private checkpoint. |
+| [T3 plans](cli/t3.md#plan-from-host-pages) | Require `timeline.pages.schema_version = 1` for page input. Existing v4 and v5 projections remain usable. Never invent a missing launch. |
+| [New observations](#hosted-execution-declarations) | Upgrade before sharing `codex_child_history`, delegated Claude Code Runs or hosted compactions. The old validator rejects them. Resolve conflicting direct and hosted compaction claims before rebuilding. |
+
+### Worktree preflight
+
+Read the [decision and prerequisites](cli/preflight.md#workflow-preflight)
+even after exit 0. Without `preflight`, check the pointer's destination
+locally before `run status`, which can follow the pointer even with explicit
+global flags. Verify the declaration, pin, reader, original month, task,
+ownership and deferred work separately. Pause tracking on any uncertainty.
+
+### Offline workflow discovery
+
+Check `workflow_schema_version` and the source's declared workflows.
+An older build can report `supported: true` while a particular route is
+undeclared. Check source, engine, evidence version and native version
+separately. See [workflow discovery](cli/discovery.md#check-a-workflow-offline)
+for the distinction between capability and evidence from the actual file.
 
 ## What changes in historical reports
 
@@ -198,7 +86,7 @@ coverage, cost, timing or independent review.
 | A Run shows additional gaps | Repeated reasons appear once per Run. Earlier tool defaults can be unknown. A missing Antigravity result cannot prove cancellation. A missing agent or assignment does not imply lost usage. |
 | Counts or times change | Timing includes Claude Code transcript requests and reconciled Codex process requests. A Desktop metadata revision still counts once. Requests without timestamps contribute no timed observation or duration. Missing Run API readings can leave `run_api_duration_ms` null while `observed_run_api_duration_ms` remains available. |
 
-Use [`metric_coverage`](cli-design.md#effective-coverage) for each metric.
+Use [`metric_coverage`](cli/coverage.md#effective-coverage) for each metric.
 A tool can lack a result even when the token count is exact. Check the
 observed sample before comparing success rates. Older numeric timing
 fields can still contain zero when no timing was measured.
@@ -221,15 +109,12 @@ fields can still contain zero when no timing was measured.
   a self-check. Unknown ordering cannot establish independence.
 - Native tool times count towards the comparison window. A result at or
   beyond the exclusive cutoff can invalidate a snapshot. See
-  [work item comparisons](cli-design.md#comparing-work-items).
+  [work item comparisons](cli/compare.md#comparing-work-items).
 
 ## When to return to the source
 
-The [projection changes](architecture.md#64-write-and-projection-transactions)
-in #222 preserve the event and cache formats. When upgrading from ART 0.12.1
-(layout 55), [run `art sync rebuild`](#upgrades-move-forward) to build SQLite
-layout 56 for the rewrite diagnostics in #220. ART uses existing public Run
-and PR records. You do not need to import private logs again.
+Rebuild to recompute from existing records. Reopen private sources only
+with authorization and only when the original evidence is missing.
 
 | Situation | Action |
 | --- | --- |
@@ -242,9 +127,9 @@ and PR records. You do not need to import private logs again.
 
 ### Run handoff and retrospective registration
 
-[Handoff](cli-design.md#hand-off-a-worktree) keeps late results with the
+[Handoff](cli/runs.md#hand-off-a-worktree) keeps late results with the
 outgoing Run. Publish the predecessor first or include both Runs together.
-[Backfill](cli-design.md#register-missed-work) creates a fresh registration
+[Backfill](cli/runs.md#register-missed-work) creates a fresh registration
 for missed work. A published Run cannot acquire a new registration by
 editing its start. Use `run restore` for an existing Run.
 
@@ -265,7 +150,7 @@ attempts in `tool_gaps`. A matching late result can close the current gap
 for that attempt. The original end declaration stays in the file.
 Unscoped `pending_tool_result` and `unresolved_tool_results` gaps survive.
 Tool results cannot clear `missing_response_records`.
-See [ending a Run](cli-design.md#end-a-run).
+See [ending a Run](cli/end.md#end-a-run).
 
 A `codex-desktop-0.4` usage revision replaces the set of
 `missing_compaction_responses` even when the token reading stays the same.
@@ -307,7 +192,7 @@ ART 0.11.0 cannot validate T3 Code Desktop or read the new
 before import. Earlier Runs keep any missing root declaration or agent
 identity. A model or file format cannot establish either one.
 
-- **T3 timelines.** Use [timeline version 5](cli-design.md#collect-a-t3-task-across-engines)
+- **T3 timelines.** Use [timeline version 5](cli/t3.md#collect-a-t3-task-across-engines)
   for a task. The single-turn and timeline routes both write `t3_run`.
   Keep the same targets on replay, including after filling a gap. Shared
   Codex prefixes must agree on response identity and usage. A shorter
@@ -315,9 +200,9 @@ identity. A model or file format cannot establish either one.
   `prefix` witnesses. Revert suffixes keep separate response keys and
   `hosted_member.history`. Existing ordinal keys remain valid.
   Both automatic routes reject `thread:delegated-task:` threads as
-  independent roots. Use a [verified launch](cli-design.md#import-a-verified-launch)
+  independent roots. Use a [verified launch](cli/launches.md#import-a-verified-launch)
   for Codex and Antigravity delegates. A Claude Code delegate requires
-  [timeline delegation evidence](cli-design.md#delegated-claude-code-threads).
+  [timeline delegation evidence](cli/t3.md#delegated-claude-code-threads).
 - **Claude Code delegates and compactions.** ART 0.12.1 and earlier reject a
   `hosted_member` whose `root` agent carries a delegation, and one that binds
   a compaction request. Upgrade every reader and the validator of the data
@@ -345,11 +230,11 @@ identity. A model or file format cannot establish either one.
   [source capabilities](adapters.md#hosting-a-native-engine) before replay.
 - **Corrections and deliveries.** `member_change` and `work_result` can
   follow closure. They preserve the original Run and task links. Check
-  [publication scope](cli-design.md#publication-art-publish) for every
+  [publication scope](cli/publish.md#publication-art-publish) for every
   affected file. Missing delegated endpoints or conflicting successors
   block publication.
 
-The [Codex process meter](cli-design.md#verified-codex-process-metering)
+The [Codex process meter](cli/meter.md#verified-codex-process-metering)
 needs a dedicated direct CLI Run with verified launch and continuity
 evidence. An old counter reading or absent resume flag cannot establish
 a fresh process. Overlap with an existing thread claim fails in either
@@ -359,54 +244,29 @@ import order.
 
 ### CLI diagnostics and command descriptions
 
-The [JSON process contract](cli-design.md#5-exit-code-contract) keeps the
-exit codes, `kind`, `error`, successful output shapes and command-specific
-failure fields. Update strict readers to accept additional fields, including
-`diagnostic_version`, `phase`, `code`, `retry`, `outcome` and `steps`.
-Read stderr line by line for JSON warnings followed by the final failure
-object. Keep stdout for completed checks and earlier watch receipts even
-on failure. Text-only warning consumers should use `warning` in JSON mode.
+Use [`art --json describe`](cli/preflight.md#offline-command-description)
+to inspect the installed command, matching result variants, inherited
+options and possible side effects. Check its schema version first.
+When a command may fetch missing Git objects, the local clone matters.
+Publication previews use local objects only. Obtain missing baseline
+objects with authorization before retrying.
 
-Probe with `art --json describe` and check `schema_version` before relying
-on the command description. Older binaries can reject the command and emit
-unversioned diagnostics. Preserve their existing exit-code handling and
-stop automated retries when the effect of a write is unclear. In particular,
-absence of `published` does not prove that a push failed to reach the remote.
-In a description, combine common result fields with all matching variants.
-Use `selected_by` for projected reports. Check the full set of constraints
-before assembling a command. For instance, the event names accepted by
-`copilot install-hooks` are now listed by the parser. An unknown event still
-exits with code 2 and is classified as `invalid_value` at parse time.
-
-Treat [command effects](cli-design.md#offline-command-description) as
-possible even when a previous run was offline. A partial clone can populate
-its Git object store during `sync pr`, `validate --base`, `run start`,
-`run link-commit --oid` or `report doctor`. Apply the `without_base`,
-`without_oid` and `without_db` overrides when appropriate. Publication
-previews now enforce local-only object reads.
-An unreadable pin can report `unconfirmed` with reason `pin_unavailable`.
-If the baseline comparison needs missing objects, obtain them before
-retrying the preview. No historical records need migration.
-
-Use `scope` to place inherited options. A script that supplies `--minify`
-before `report` must omit it from the report arguments. Older builds could
-accept both copies for some reports. Repeated copies now consistently fail
-with exit code 2 and `argument_conflict`. A single copy still works in either
-position. The `values` of `--primary-source` describe the existing meter
-check, including its private execution-time error for unknown sources.
-
-Check `retry` even when an unfamiliar `code` replaces a generic
-`validation_failed` or `runtime_error`. For example, a missing Run and a
-member publication destination mismatch both require target verification.
-No additional retry happens inside ART.
-
-Rust callers can use `publish_with_progress` for step details. Existing
-publication entry points and receipt types remain available. These CLI
-changes require no record migration or changes to historical validation.
+- Keep stdout for completed checks and earlier watch receipts. Read
+  stderr one JSON object per line for warnings and a final failure.
+- Keep existing exit code and `kind` handling. Allow `diagnostic_version`,
+  `phase`, `code`, `retry`, `outcome` and `steps`. Use the
+  [stream contract](cli/diagnostics.md#json-streams-and-failures) to
+  distinguish a confirmed failure from uncertain remote state.
+- Pass `--minify` only once. Duplicates fail with `argument_conflict`.
+  Invalid hook events now fail during argument parsing.
+- For changed publications use `publish_scoped` with
+  `Some(&report.selection)`. Add `selection: String` to `Report` literals.
+  Use `publish_with_progress` for step details. A PR branch tree mismatch
+  can return `unit_branch_tree_mismatch` even on a retry with no push.
 
 ### Report and record types
 
-[Task field selection](cli-design.md#select-task-fields) is opt-in.
+[Task field selection](cli/reports.md#select-task-fields) is opt-in.
 ART 0.12.1 has no `--fields` option. Check `art report task --help`
 before using it. Existing report commands keep their output. A selected
 object can omit required fields of the full report and include `page`
@@ -431,6 +291,12 @@ and exhaustive matches as applicable.
 | Member `Analysis`, `DoctorReport` | Supply `model_quality`. USD estimates make `DoctorReport` implement `PartialEq` only. |
 
 ### Incremental writes
+
+After shelving, abandoning or resuming, refresh a Rust projection with
+`TelemetryDb::load_repo_dir` or `rebuild_repo_dir`. Reopening a database
+retains its previous snapshot. An incremental batch with a draft owner
+fails with `run_is_draft`. If draft admission is missing, reload the
+original records and receipts before replaying.
 
 `TelemetryDb::ingest_events` checks the entire batch against committed
 records. A conflict or orphan rolls back the batch. Previously accepted
@@ -471,7 +337,7 @@ incomplete batches can fail. Rebuild from complete Run files.
 ## Published records keep their meaning
 
 Run files are append-only. `art validate --base` rejects changes to
-published lines. A [merged PR](cli-design.md#merged-pull-requests) can gain
+published lines. A [merged PR](cli/sync.md#merged-pull-requests) can gain
 `commit_rewrites` after a rebase without changing a Run. Earlier PRs
 retain direct and short-ID matching. Validators through 0.10.0 reject
 the new field.

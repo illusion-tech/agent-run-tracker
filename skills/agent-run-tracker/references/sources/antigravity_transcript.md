@@ -1,13 +1,17 @@
 # Antigravity transcript JSONL
 
+[Choose a reader](../ingestion.md#choose-a-reader) · [Review the selection](../ingestion.md#inspect-before-writing) · [Finish](../ingestion.md#finish-once)
+
+**Before you begin.** Match the conversation and step IDs. For T3, check the launch and any required ACP evidence before joining tool results.
+
 `art ingest antigravity` reads `$log`: the transcript of one conversation,
 `<app-data-dir>/brain/<conversation-id>/.system_generated/logs/transcript_full.jsonl`
 or `transcript.jsonl`. Pass a transcript that was copied elsewhere with
 `--source-anchor "$conversation"`; only the digest of the ID is published. A
 subagent writes a transcript of its own.
 
-For T3 Code Desktop follow the [hosted procedure](../ingestion.md#hosted-t3-requests).
-For [host pages or a v5 timeline](../ingestion.md#collect-a-t3-task-across-engines)
+For T3 Code Desktop follow the [hosted procedure](../t3.md#hosted-t3-requests).
+For [host pages or a v5 timeline](../t3.md#collect-a-t3-task-across-engines)
 keep the original path, confirm the session and use unique matching tool
 IDs or independent step witnesses. Without the transcript leave the
 launch unmeasured. For earlier versions use verified planner positions
@@ -42,7 +46,7 @@ version.
 
 ```sh
 art --json --repo "$repo" --data-repo "$data" ingest antigravity \
-  --run "$run" --year-month "$month" --file "$log" --from-step "$first" --to-step "$last" \
+  --expect-run "$run" --year-month "$month" --file "$log" --from-step "$first" --to-step "$last" \
   --expect-selection "$selection"
 ```
 

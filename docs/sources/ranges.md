@@ -1,9 +1,9 @@
 # Range import
 
-A range selects part of a source for one Run. This page states what the sources
-that take `--since-ms` and `--until-ms` share. The page of each source states
-what its unit is, where a unit starts, when a unit is pending and what a Run
-declares at `art run end` when it still has pending units:
+Choose the selector for the actual source before dividing a session
+between Runs. For time ranges, select whole units by their start time.
+The linked contracts define pending units and what to declare at
+`art run end` if collection is incomplete.
 
 | Source | Unit |
 | --- | --- |
@@ -13,16 +13,16 @@ declares at `art run end` when it still has pending units:
 | [MiniMax Code](minimax_code_session_jsonl.md#range-import) | A request with the tool calls it announced |
 | [ZCode](zcode_session_store.md#ranges) | A turn |
 
-Three sources state rules of their own: [Antigravity](antigravity_transcript.md)
-selects request groups by step bounds or by time,
-[Codex Desktop](codex_desktop_jsonl.md) selects by ordinal, and
-[OpenCode](opencode_session_store.md#ranges) by the `seq` of a message.
+Other readers use their own boundaries. [Antigravity](antigravity_transcript.md)
+accepts request groups by step or time. [Codex Desktop](codex_desktop_jsonl.md)
+uses ordinals. [OpenCode](opencode_session_store.md#ranges) uses message
+`seq`. Keep the original selector and bounds for replay.
 
 ## Bounds
 
 `--since-ms` and `--until-ms` are times in milliseconds since the Unix epoch,
 both inclusive and each optional. A file can grow between preview and import.
-Use a [target-bound preview](../cli-design.md#confirm-a-direct-import)
+Use a [target-bound preview](../cli/preview.md#confirm-a-direct-import)
 and `--expect-selection` to detect changes to the selected evidence,
 including results outside the interval that belong to calls inside it.
 

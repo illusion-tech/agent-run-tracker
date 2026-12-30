@@ -1,5 +1,16 @@
 # `claude_code_otlp` (`src/adapters/claude_otlp.rs`, `adapter_version = "claude-code-otlp-0.1"`)
 
+[Source index](../adapters.md#sources) · [Collection steps](../../skills/agent-run-tracker/references/sources/claude_code_otlp.md) · [Identity](identity.md) · [Range rules](ranges.md)
+
+**Claude Code OTLP** · Local OTLP JSON lines, one session and request time range. Missing delivery cannot be disproved from an export. Keep `otel_delivery_unconfirmed`.
+
+[Capture](#capture) ·
+[Recognition and engine](#recognition-and-engine) ·
+[Anchor](#anchor) ·
+[Mapping](#mapping) ·
+[Delivery and coverage](#delivery-and-coverage) ·
+[Ranges](#ranges)
+
 The source is `claude_code_otlp`: the log events that Claude Code exports
 through OpenTelemetry, imported with `art ingest claude-code-otel`. It is not
 the [retired source](claude_code_transcript.md#retired-sources)
@@ -90,7 +101,7 @@ The anchor's digest is taken in the namespace of `claude_code_transcript`, so
 the OTel logs and the transcript of one session have the same public anchor. A
 session is imported through one of the two sources in the whole data repository
 ([architecture section
-6.2](../architecture.md#62-source-anchor-and-record-identity), one source per
+6.2](../architecture/identity.md#62-source-anchor-and-record-identity), one source per
 anchor).
 
 ## Mapping
@@ -120,7 +131,7 @@ Usage is exact as stated:
 - **Query source**: `query_source` is not mapped. Every request counts, whether
   the main loop, a subagent, a compaction or an auxiliary call sent it, so the
   observed totals of a Run can include calls outside its usage
-  ([architecture section 3.6](../architecture.md#36-what-a-runs-usage-counts)).
+  ([architecture section 3.6](../architecture/requests.md#36-what-a-runs-usage-counts)).
   The values seen so far are listed in the [measurements of the
   transcript](claude_code_transcript.md#requests-in-otel-and-in-the-transcript).
   The metrics group the same requests as `main`, `subagent` and `auxiliary`, so
@@ -182,38 +193,16 @@ totals in any case, as it stays out of the engine's own `cost-state`.
 
 ## Measured coverage
 
-The contract rests on two sessions, each captured through a local receiver
-together with its transcript and the `cost-state` that the engine wrote when its
-process ended:
+Two controlled sessions (SDK CLI 2.1.340 and Desktop 2.1.337) matched
+the engine's final cost state. Their transcripts missed a compaction
+request and, on Desktop, a prompt suggestion. Neither comparison used
+the separate [compaction log](claude_code_transcript.md#compaction-calls).
 
-| Session | Entry | Engine | Work |
-| --- | --- | --- | --- |
-| `-p` | `sdk-cli` | 2.1.340 | Read two files in parallel, ran a built-in subagent, was resumed four times and compacted once by hand, in five processes |
-| Desktop | `claude-desktop` | 2.1.337 | The same work in one new session and one process, compacted once by hand |
+The interactive CLI comparison on 2.1.353 covered transcripts only.
+The adapter does not check the entry point. Keep the delivery gap even
+for an export that appears complete.
 
-All processes of a session wrote one `session.id`, and `event.sequence` had no
-gap in any of them.
-
-| Session | Source | Requests | Uncached input | Cache read | Cache write | Output | Cost (USD) |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `-p` | OTel `api_request` | 11 | 2,180 | 265,587 | 51,875 | 3,403 | 0.013110 |
-| `-p` | `cost-state` (last) | | 2,180 | 265,587 | 51,875 | 3,403 | 0.013110 |
-| `-p` | Transcript messages | 10 | 20 | 233,891 | 51,872 | 1,886 | none |
-| Desktop | OTel `api_request` | 12 | 2,688 | 916,050 | 84,485 | 5,128 | 0.027354 |
-| Desktop | `cost-state` | | 2,688 | 916,050 | 84,485 | 5,128 | 0.027354 |
-| Desktop | Transcript messages | 10 | 22 | 726,101 | 84,460 | 2,842 | none |
-
-In both sessions the OTel totals equal `cost-state` in every field and in cost.
-The transcript messages omit the compaction request and, on Desktop, a prompt
-suggestion. Every other request carries the same request ID and usage in both
-sources. The comparison did not include a separate
-[compaction log](claude_code_transcript.md#compaction-calls).
-
-The interactive CLI (entry `cli`) has not been compared with `cost-state`, and
-it must show the same agreement before the source supports it. A later
-measurement on engine 2.1.353 matched its OTel requests with its
-[transcript files](claude_code_transcript.md#measured-coverage) only. The
-adapter does not check the entry point.
+[Measurement details](https://github.com/illusion-tech/agent-run-tracker/blob/f7610b34a617fa64bf7b5f6515202c27dec15fd5ff3f613a3f8d9f931e9c64ea/docs/sources/claude_code_otlp.md#measured-coverage)
 
 ## Ranges
 
@@ -239,7 +228,7 @@ a tool without its request are kept apart:
   publishes every selected unit in full but does not select such a tool: it
   stays unpublished, and the diagnostics count it (`orphan_tools`).
 
-[Preview](../cli-design.md#preview-identity-and-selection) takes `app.version`
+[Preview](../cli/preview.md#preview-identity-and-selection) takes `app.version`
 and the request bounds from the selected `api_request` and `api_error` events.
 Tools contribute no model, version or request time.
 

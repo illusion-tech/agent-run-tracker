@@ -1,5 +1,9 @@
 # `minimax_code_session_jsonl` (`src/adapters/mcode.rs`, `adapter_version = "minimax-code-session-0.3"`)
 
+[Source index](../adapters.md#sources) · [Collection steps](../../skills/agent-run-tracker/references/sources/minimax_code_session_jsonl.md) · [Identity](identity.md) · [Range rules](ranges.md)
+
+**MiniMax Code** · One session manifest and its messages, bounded by time. The reader distinguishes owned requests from inherited messages. Usage remains a lower bound.
+
 Reads the session log of MiniMax Code (MCode): the `messages.jsonl` of a session
 directory `<data-dir>/v2/sessions/<YYYY>/<MM>/<DD>/<timestamp>-session_<id>/`,
 one JSON message per line. The sibling `manifest.json` names the session.
@@ -7,7 +11,7 @@ one JSON message per line. The sibling `manifest.json` names the session.
 ## Session
 
 - **Lookup.** For `minimax/minimax-code/desktop`,
-  [session lookup](../cli-design.md#locating-a-session) checks every candidate
+  [session lookup](../cli/discovery.md#locating-a-session) checks every candidate
   manifest under the authorized `v2/sessions` root. Only a unique manifest with
   the exact `sessionId` permits reading the adjacent `messages.jsonl`. Paths in
   a manifest are ignored. An ID from the caller cannot replace a missing or
@@ -212,7 +216,7 @@ arguments, stdout and stderr never reach a record.
 - **Missing time**: with a bound, a request or a result without an announcement
   that has no timestamp fails the import with `missing_range_timestamp`.
 
-[Preview](../cli-design.md#preview-identity-and-selection) reports the first and
+[Preview](../cli/preview.md#preview-identity-and-selection) reports the first and
 last selected creation times as `range.first_request_at_ms` and
 `range.last_request_at_ms`. A later tool result does not extend them.
 `identity.observed_models` shows `message.model`; `MiniMax-M4`, for example,

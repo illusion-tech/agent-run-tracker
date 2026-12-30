@@ -6,6 +6,11 @@ version of [ART](https://github.com/illusion-tech/agent-run-tracker).
 All lookups work offline. For consistent results, pin the same version
 in the CLI and the consumer.
 
+```toml
+[dependencies]
+agent-run-registry = "=0.13.0"
+```
+
 ## Check an identity
 
 A T3 session can run several engines and models. Check each identifier
@@ -40,12 +45,13 @@ hint can suggest candidates. Verify the intended ID before using it.
 The price list uses USD per million tokens. The date is in UTC. Each
 entry gives the effective date, source and separate rates for input,
 cache reads, cache writes and output. A missing entry or rate leaves
-the relevant cost unknown.
+the relevant cost unknown. For example, this release recognizes
+`aleph-alpha/bienenelfe-1` but has no first-party rate for it.
 
 ```rust
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let prices = agent_run_registry::pricelist()?;
-    let price = prices.lookup("tencent/hy4.1-flash", "2026-12-29");
+    let price = prices.lookup("tencent/hy4.1-flash", "2026-12-30");
     match price.and_then(|p| p.entry.output) {
         Some(rate) => println!("{rate} USD per million output tokens"),
         None => println!("Output price unknown"),
@@ -56,7 +62,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Update the data
 
-Follow the [registration and pricing rules](https://github.com/illusion-tech/agent-run-tracker/blob/main/docs/registry.md)
+Follow the [registration and pricing rules](https://github.com/illusion-tech/agent-run-tracker/blob/v0.13.0/docs/registry.md)
 and open a pull request. New entries become available in the release
 that includes them. A registry that fails its integrity checks returns
 a load error.

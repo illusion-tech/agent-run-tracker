@@ -1,14 +1,21 @@
 # `antigravity_transcript` (`src/adapters/antigravity.rs`, `adapter_version = "antigravity-transcript-0.2"`)
 
+[Source index](../adapters.md#sources) · [Collection steps](../../skills/agent-run-tracker/references/sources/antigravity_transcript.md) · [Identity](identity.md) · [Range rules](ranges.md)
+
+**Antigravity** · One conversation, inclusive step numbers. A planner step can receive usage later. Keep the same step identity on replay.
+
+[Steps](#steps) ·
+[Identity](#identity) ·
+[Requests](#requests) ·
+[Tool calls](#tool-calls) ·
+[Later planner usage](#later-planner-usage) ·
+[Provider model evidence](#provider-model-evidence) ·
+[Ranges](#ranges)
+
 Reads the local JSONL transcripts of Google Antigravity Desktop, CLI and IDE:
 `transcript_full.jsonl` or `transcript.jsonl` in
 `<app-data-dir>/brain/<conversation-id>/.system_generated/logs/`. A transcript
 covers one conversation, and a subagent writes a transcript of its own.
-
-```sh
-art --json ingest inspect antigravity --file "$log" --from-step "$first" --to-step "$last"
-art --json ingest antigravity --file "$log" --from-step "$first" --to-step "$last"
-```
 
 ## Steps
 
@@ -33,7 +40,7 @@ directory. The reader selects whole request groups, including their tools.
 An ACP turn does not establish request count. The preview cannot locate
 other sessions or authorize a write.
 
-For [guarded T3 imports](../cli-design.md#guarded-t3-imports), use inclusive
+For [guarded T3 imports](../cli/t3.md#guarded-t3-imports), use inclusive
 step bounds and independently observed planner positions and creation
 times. Check that a supplied `source` says `MODEL`. Count a failed
 request's observed usage too. Version 1 supports request-only selections
@@ -41,7 +48,7 @@ with explicit terminal status. For pending work and tool groups,
 use [launch version 2](#guarded-planner-outcomes) when available.
 Keep the group intact during preview and import.
 
-For a [T3 timeline](../cli-design.md#collect-a-t3-task-across-engines),
+For a [T3 timeline](../cli/t3.md#collect-a-t3-task-across-engines),
 keep the original layout so the reader can verify the ACP session.
 A provider-scoped tool ID must occur in exactly one planner slot in the
 whole transcript. Distinct calls on the same step select it once.
@@ -126,7 +133,7 @@ latency, and has the gap `missing_response_end_timestamp`. A response without
   from a known suffix of an unregistered name: `gemini-4-neon-medium` is
   reported as `google/gemini-4-neon[medium]`. A registered name that ends in
   such a word, such as `vispark/vision-medium`, is never split
-  ([architecture section 3.4](../architecture.md#34-model-ids-modelrs)).
+  ([architecture section 3.4](../architecture/measurements.md#34-model-ids-modelrs)).
 
 ## Tool calls
 
@@ -171,7 +178,7 @@ An explicit cancelled result counts as a verified outcome.
 ### Guarded planner outcomes
 
 The direct reader above retains its historical wire format. In a
-[guarded T3 launch](../cli-design.md#request-outcomes-and-retries) with
+[guarded T3 launch](../cli/evidence.md#request-outcomes-and-retries) with
 private schema version 2, the planner step owns a request and one
 initiation per tool slot. Import these even if the tail is incomplete.
 The immutable measurement carries a neutral incomplete status. Read the
@@ -238,13 +245,13 @@ measurement fields against the first record, including its model and
 start time. A changed agent or delegation cannot reuse the binding.
 An explicit zero is a known value. Disagreeing counters stay disputed
 until the source identifies the earlier reading it corrects. Follow
-[the revision procedure](../cli-design.md#request-outcomes-and-retries).
+[the revision procedure](../cli/evidence.md#request-outcomes-and-retries).
 The transcript alone supplies no ordering guarantee for corrections.
 
 ## Provider model evidence
 
 The transcript alone cannot establish the provider model. Use the separate
-[evidence reader](../cli-design.md#work-results-and-handoffs) only when an
+[evidence reader](../cli/members.md#work-results-and-handoffs) only when an
 independent source ties a planner step to a specific response. In Google's
 [GenerateContentResponse](https://aistudio.google.com/api-reference/generate-content),
 `responseId` identifies the response and `modelVersion` identifies the model
@@ -260,6 +267,6 @@ and `--until-ms` by `created_at`. All bounds are inclusive and can be combined.
 A selected response brings all its tool calls, even when they lie beyond the
 upper bound. With a time bound, a response without `created_at` is not selected.
 
-[Preview](../cli-design.md#preview-identity-and-selection) reports the first and
+[Preview](../cli/preview.md#preview-identity-and-selection) reports the first and
 last selected response by step and by creation time. Deferred responses and
 later tool results do not extend these bounds.

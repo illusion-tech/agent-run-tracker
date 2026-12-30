@@ -1,5 +1,9 @@
 # MiniMax Code session log
 
+[Choose a reader](../ingestion.md#choose-a-reader) · [Review the selection](../ingestion.md#inspect-before-writing) · [Finish](../ingestion.md#finish-once)
+
+**Before you begin.** Keep the manifest beside the messages file. Verify the requested time window and inspect unfinished lines.
+
 `art ingest mcode` reads `$log`: the log of one MiniMax Code session,
 `<data-dir>/v2/sessions/<YYYY>/<MM>/<DD>/<session>/messages.jsonl`.
 
@@ -37,7 +41,7 @@ art --json --repo "$repo" --data-repo "$data" ingest inspect mcode \
 
 ```sh
 art --json --repo "$repo" --data-repo "$data" ingest mcode \
-  --run "$run" --year-month "$month" --file "$log" --since-ms "$start" --until-ms "$end" \
+  --expect-run "$run" --year-month "$month" --file "$log" --since-ms "$start" --until-ms "$end" \
   --expect-selection "$selection"
 ```
 

@@ -1,15 +1,26 @@
 # `copilot_otel` (`src/adapters/copilot_otel.rs`, `adapter_version = "copilot-otel-0.1"`)
 
+[Source index](../adapters.md#sources) · [Collection steps](../../skills/agent-run-tracker/references/sources/copilot_otel.md) · [Identity](identity.md) · [Range rules](ranges.md)
+
+**Copilot OpenTelemetry** · Local JSON lines and a selected session. A growing export can contain overlapping sessions. An OTel file alone cannot prove delivery.
+
+[Capture](#capture) ·
+[Recognition](#recognition) ·
+[Session and ownership](#session-and-ownership) ·
+[Pending units](#pending-units) ·
+[Request mapping](#request-mapping) ·
+[Tool mapping](#tool-mapping) ·
+[Records and identity](#records-and-identity) ·
+[Refusals](#refusals) ·
+[Inspect](#inspect) ·
+[Following a growing file](#following-a-growing-file) ·
+[Privacy](#privacy)
+
 Reads the JSON-lines file that the local OpenTelemetry file exporter of GitHub
 Copilot writes, one flattened `span` or `metric` object per line. It is the only
 Copilot source that writes requests and tool calls. The
 [session journal](copilot_session_journal.md) only checks what this source
 wrote.
-
-```sh
-art --json ingest inspect copilot-otel --file <copilot-otel.jsonl>
-art --json ingest copilot-otel --file <copilot-otel.jsonl> --run <RUN_ID> --session <SESSION_ID>
-```
 
 ## Capture
 
@@ -68,7 +79,7 @@ are no bounds and no `--finalize`.
 - `--session` selects one `gen_ai.conversation.id` and drops the spans of every
   other session. Without it, a file with finished `chat` spans of several
   sessions is refused.
-- For a [retrospective Run](../cli-design.md#register-missed-work), the
+- For a [retrospective Run](../cli/runs.md#register-missed-work), the
   retained spans must identify exactly the registered conversation. A
   shared export may contain other sessions within the verified lines.
   Select the registered one with `--session`, including when another
@@ -142,7 +153,7 @@ calls and never identifies one.
 Every request is `partial` with the gap `otel_delivery_unconfirmed`: the file
 does not prove that it received every call. With this gap the totals of the Run
 are lower bounds
-([what a Run's usage counts](../architecture.md#36-what-a-runs-usage-counts)).
+([what a Run's usage counts](../architecture/requests.md#36-what-a-runs-usage-counts)).
 
 ### Status of a chat
 
@@ -265,7 +276,7 @@ A refused import writes nothing.
 It rejects range bounds and `--finalize`. A standalone probe builds no
 records. Its `events`, `requests` and `tools` are 0, and empty
 `redaction_violations` alone cannot establish that an import is safe.
-A [target-bound preview](../cli-design.md#confirm-a-direct-import) builds
+A [target-bound preview](../cli/preview.md#confirm-a-direct-import) builds
 events, checks redaction and supplies a local selection. Use the same
 `--session` and `--expect-selection` when confirming. File diagnostics
 are in `phase0_copilot_otel`:
@@ -296,7 +307,7 @@ when it has [something to import](#pending-units), and then saves its state.
 With `--json`, each completed import writes one stdout line. Recovery
 warnings on stderr include a `warning` code and a `count`. If the watcher
 fails after an import, retain the earlier receipts. The final
-[diagnostic](../cli-design.md#json-streams-and-failures) gives
+[diagnostic](../cli/diagnostics.md#json-streams-and-failures) gives
 `outcome: "partial"` and `imports_completed`, including imports that only
 found duplicates. For `watch_state_failed`, check the Run and the private
 state before resuming. Saving the state happens after the records commit.
@@ -464,7 +475,7 @@ The reader takes only the attributes it knows: identifiers, models, token
 counts, times and the evidence of a status. Prompts, responses, system
 instructions, tool definitions, tool arguments and results, error messages,
 paths and unknown attributes reach no record, diagnostic or error message. The
-[redaction gate](../architecture.md#4-redaction-gate-redactionrs) checks every
+[redaction gate](../architecture/redaction.md#4-redaction-gate-redactionrs) checks every
 record before it is written.
 
 An import refuses the whole file when a Copilot span or one of its events

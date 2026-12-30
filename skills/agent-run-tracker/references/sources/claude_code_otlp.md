@@ -1,5 +1,9 @@
 # Claude Code OTel logs
 
+[Choose a reader](../ingestion.md#choose-a-reader) · [Review the selection](../ingestion.md#inspect-before-writing) · [Finish](../ingestion.md#finish-once)
+
+**Before you begin.** Check the session ID and delivery gaps. Choose one primary source for the session.
+
 `art ingest claude-code-otel` reads `$log`: OTLP JSON lines of the log events
 that Claude Code exported through OpenTelemetry, as a local OTLP receiver wrote
 them.
@@ -27,7 +31,7 @@ engine version comes from the event attribute `app.version`. A resource's
 
 ```sh
 art --json --repo "$repo" --data-repo "$data" ingest claude-code-otel \
-  --run "$run" --year-month "$month" --file "$log" --source-anchor "$session" --since-ms "$start" --until-ms "$end" \
+  --expect-run "$run" --year-month "$month" --file "$log" --source-anchor "$session" --since-ms "$start" --until-ms "$end" \
   --expect-selection "$selection"
 ```
 

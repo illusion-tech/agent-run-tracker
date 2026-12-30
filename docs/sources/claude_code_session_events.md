@@ -1,5 +1,9 @@
 # `claude_code_session_events` (`src/adapters/claude_events.rs`, `adapter_version = "claude-code-session-events-0.1"`)
 
+[Source index](../adapters.md#sources) · [Collection steps](../../skills/agent-run-tracker/references/sources/claude_code_session_events.md) · [Identity](identity.md) · [Range rules](ranges.md)
+
+**Claude Code cloud** · Ordered session pages and turn boundaries. Growth in cumulative model totals requires a verified baseline. A turn can include auxiliary work.
+
 Reads the events that the platform keeps of a Claude Code cloud session, such as
 the thread of a Claude project. Such a session leaves no transcript on the disk
 of its machine, and its machine is discarded, so neither the
@@ -143,7 +147,7 @@ of `modelUsage` since the `result` before it:
   the main loop, such as one that only compacted the context, it is the model of
   `init`. The engine also calls models for auxiliary work, such as the summary
   of a fetched page. Their growth is no part of the usage of a Run
-  ([architecture section 3.6](../architecture.md#36-what-a-runs-usage-counts))
+  ([architecture section 3.6](../architecture/requests.md#36-what-a-runs-usage-counts))
   and is counted in `auxiliary_totals`.
 - **Requests.** The file must hold every message that the turn lists, and their
   input and cache counts must add up to those of `result.usage`. A turn that
@@ -224,7 +228,7 @@ permission.
 A usage record is keyed by the `uuid` of its `result` and by its model, a tool
 call by its `tool_use` ID. A record of a turn also claims the turn, so one turn
 belongs to one Run file whatever models its records name
-([Claims](../architecture.md#claims)). Which Run that is does not depend on the
+([Claims](../architecture/identity.md#claims)). Which Run that is does not depend on the
 order of the imports ([Ranges](#ranges)).
 
 What a turn publishes depends on its own events and the readings before it, not
@@ -259,28 +263,13 @@ a report:
 
 ## Measured coverage
 
-Measured from 2026-12-21 to 2026-12-23 on five threads of one Claude project,
-with sessions from 2026-10-02 on and engines 2.1.287 to 2.1.357.
+Samples from engines 2.1.287–2.1.357 show that overlapping pages can
+repeat events and that a turn's model totals can include work absent
+from its final usage. Preserve the original order and baseline. The
+sample contained no subagents. The SDK contract supplies the rules for
+subagents, resets and missing totals after a crash.
 
-| Measure | Result |
-| --- | --- |
-| Turns whose messages add up to the input and cache counts of `result.usage` | 20 of 20 |
-| Complete turns with exactly one `init`, before every other event of the engine | 16 of 16 |
-| Ended turns whose `result` lists their messages, by the engine of their `init` | 2.1.288: 0 of 2; 2.1.357: 3 of 3, each with exactly the messages of the file |
-| Pages whose events are in the order of `created_at`, which has microseconds | 3 of 3 |
-| Pages that share an event with the page before them after a `before_id` of their second event | 10 of 10 |
-| Sessions whose newest 100 events begin within a turn that has ended | 2 of 3 |
-| Restarts of a worker after which the totals continued | 4 of 4 |
-| Last totals of a thread and the usage that the platform states for it | equal |
-| Turn with a compaction | its totals grew by 20,316 / 7,252,640 / 257,872 / 53,082 tokens (input, cache reads, cache writes, output), `result.usage` states 67 / 6,893,670 / 257,872 / 45,350 |
-| Turn before one whose compaction took 0.3 seconds | its totals grew by 2,157 / 373,786 / 441 / 5,723 tokens more than `result.usage` states |
-| Usage of a model that no reply names | seen in a turn that fetched five web pages |
-| Tool calls with a result in their own turn, in three of the threads | 193 of 193 |
-| Threads with a subagent | 0 |
-
-That `modelUsage` includes subagents, that `/clear` resets it and that a crash
-can leave it empty is stated by the documentation of the Agent SDK and was not
-observed.
+[Measurement details](https://github.com/illusion-tech/agent-run-tracker/blob/f7610b34a617fa64bf7b5f6515202c27dec15fd5ff3f613a3f8d9f931e9c64ea/docs/sources/claude_code_session_events.md#measured-coverage)
 
 ## Ranges
 

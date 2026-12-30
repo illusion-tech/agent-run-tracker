@@ -1,9 +1,10 @@
 # Adding a source
 
-A source is one upstream record of runs: a log format, an export or a store. An
-adapter reads one source and writes records. A harness can have several sources,
-as Codex, Claude Code and Copilot do. The sections below list what a new source
-touches, in the usual order of work.
+An adapter reads one format, export or store. One harness may have
+several adapters. Start from the [source index](../adapters.md) and
+follow the five steps below. Finish with
+`cargo test --locked --test source_pages` to check the contract title
+and version, then run the workspace suite to verify actual behavior.
 
 ## 1. Register the harness
 
@@ -119,7 +120,7 @@ one sample holds. A path that the sample never took needs a rule too.
   and a different native session under the same registration declaration.
 - Build keys with `identity::RecordKey` and never format them by hand, because
   free-text segments are escaped and numbers are canonical ([architecture
-  section 6](../architecture.md#6-identity-and-write-model-schema-v3)).
+  section 6](../architecture/execution.md#6-identity-and-write-model-schema-v3)).
 - Derive `request_id` and `tool_call_id` from the record key:
   `RecordKey::entity(run_id)`, which is `{run_id}:` plus the key of the record.
 - Read one upstream record through one source. Two sources of one harness share
@@ -132,7 +133,7 @@ one sample holds. A path that the sample never took needs a rule too.
 - Keep the model name as upstream wrote it in `raw_model_id`. Never add a
   provider or rewrite the name: the harness does not decide the provider, and
   reports derive the canonical model
-  ([architecture section 3.4](../architecture.md#34-model-ids-modelrs)).
+  ([architecture section 3.4](../architecture/measurements.md#34-model-ids-modelrs)).
 - Validate the token subsets: `cache_read_input_tokens <= input_tokens`,
   `cache_write_input_tokens <= input_tokens` and
   `reasoning_output_tokens <= output_tokens`.

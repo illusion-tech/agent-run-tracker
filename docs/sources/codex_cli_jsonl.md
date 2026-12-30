@@ -1,19 +1,18 @@
 # `codex_cli_jsonl` (`src/adapters/codex.rs`, `adapter_version = "codex-jsonl-0.3"`)
 
+[Source index](../adapters.md#sources) · [Collection steps](../../skills/agent-run-tracker/references/sources/codex_cli_jsonl.md) · [Identity](identity.md)
+
+**Codex CLI** · One complete execution of the CLI event stream. Use an execution ID for the invocation. A resumed thread can have several executions.
+
 Reads the JSONL events that Codex CLI writes to standard output:
 `thread.started`, `turn.started`, `turn.completed`, `item.started` and
 `item.completed`. It recognizes `turn.failed`, `item.updated` and `error` but
 takes nothing from them. It shares the command `art ingest codex` with
 [`codex_desktop_jsonl`](codex_desktop_jsonl.md).
 
-```sh
-art --json ingest inspect codex --file "$log" --execution-id "$exec"
-art --json ingest codex --file "$log" --execution-id "$exec"
-```
-
 An import takes the whole log. `--from-ordinal`, `--to-ordinal` and `--finalize`
 apply only to Desktop logs and are refused.
-[Preview](../cli-design.md#preview-identity-and-selection) counts the models of
+[Preview](../cli/preview.md#preview-identity-and-selection) counts the models of
 all `turn.completed` events. The format states no engine version.
 
 ## Execution and identity
@@ -44,7 +43,7 @@ for readings that predate the alias.
 
 ### Verified processes
 
-The optional [process meter](../cli-design.md#verified-codex-process-metering)
+The optional [process meter](../cli/meter.md#verified-codex-process-metering)
 reads a whole, closed `exec --json` output with a leading `thread.started`,
 one or more completed turns and a separate launch observation.
 Only the verified root-thread contract of 0.179.0 is supported. The
@@ -94,7 +93,7 @@ Without a verified meter, ART treats the usage of `turn.completed` in each `exec
 output as a reading of the thread counter. It need not cover every model call.
 The record has `metric_mode = cumulative_snapshot`, `scope = session_total` and
 a `CounterStreamKey` of `(source, source_anchor, counter_start_time)`.
-[Counter attribution](../architecture.md#63-counter-identity-and-attribution)
+[Counter attribution](../architecture/counters.md#63-counter-identity-and-attribution)
 derives the usage of a Run from these readings.
 
 A plain import preserves the reading even when its origin is unknown.
