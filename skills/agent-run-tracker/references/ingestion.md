@@ -275,6 +275,44 @@ interval requires a Run already verified on that thread. Another task
 can explain a gap between imports but cannot fill an explicitly selected
 interval.
 
+#### Resume a long collection
+
+1. Ask which task, sources, Runs and inclusive bounds the owner has
+   authorized. Query `ingest capabilities --workflow checkpoint` with the
+   actual harness and runtime. Verify the route and
+   `sources[].checkpoint.schema_version = 1`. A `progress_only` route
+   cannot prove a complete end. A different data clone, older CLI or missing
+   journal cannot establish prior progress. Keep unresolved gaps visible.
+2. In the original local data repository, look up the collection without
+   opening any logs. Omit `--run` to list the dataset. Check the work
+   items, month and owners before reading a file.
+
+   ```sh
+   art --json --repo "$repo" --data-repo "$data" run checkpoints --run "$run"
+   ```
+
+3. For a new checkpoint, use the same `--checkpoint FIRST LAST` on each
+   preview and its authorized `--expect-selection` write. Use a target-bound
+   `ingest inspect codex` and `ingest codex` for Desktop records. Give both
+   explicit record ordinals. For T3 use `ingest t3` with pages or a v5
+   timeline. For example, keep `--checkpoint 1 60` while selecting 1–35
+   and then 31–60. Keep the host projection private. The plan alone
+   cannot create progress.
+4. After an interruption, check that the previous writer has stopped.
+   If `in_flight` is present, preview **all** its segments in order,
+   including those already committed. Reuse the verified Runs. Check
+   `unconfirmed` and the gaps on each confirmed interval. Replay a
+   pending tool's selection after its result arrives. Recheck a running
+   T3 turn after it closes. Never fill a missing launch from another task.
+5. Only with renewed access to the same files, pass one
+   `--checkpoint-source FILE` per native file to both `run readiness` and
+   `run end --require-ready`. Confirm the actual work boundary. A changed
+   prefix, inaccessible source, unsupported reader or unverified turn
+   requires investigation. Check each closed Desktop turn for usage.
+   For `checkpoint_run_changed`, recover the original committed records
+   for all owners before retrying. Keep the earlier evidence and report
+   any unresolved gap. Recovery grants no permission to publish.
+
 ### Collect a delegated Claude Code thread
 
 Check for `timeline.delegation = "own_run_with_parent"`. If it is absent,

@@ -360,6 +360,19 @@ even when the native item carries an ID. Importing a copy at another
 position through T3 can count the same tool twice. Keep these records
 on one import path.
 
+### Checkpoint boundaries
+
+[Checkpointed collection](../cli-design.md#resume-a-checkpointed-collection)
+requires explicit inclusive record bounds on each direct import.
+Sparse ordinals and an incomplete last record leave a gap. The final
+window checks the authorized interval for matching `task_started` and
+`task_complete` markers by turn ID. Each closed turn needs its own
+usage record. Aborted or still-open turns, an unmatched completion
+and usage without a matching open turn prevent
+a complete declaration. A record with no turn ID needs exactly one
+open turn. A late tool outcome may still settle a selected
+call when its range is replayed. T3 uses its own verified launch boundaries.
+
 ### Requests
 
 - **Tokens**: input includes cache reads and writes, and output includes

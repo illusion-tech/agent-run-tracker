@@ -34,6 +34,7 @@ enum Workflow {
     EngineSwitch,
     Compaction,
     IncrementalReplay,
+    Checkpoint,
     Defer,
 }
 
@@ -105,6 +106,32 @@ impl Query {
             use Method::*;
             use Workflow::*;
             match (workflow, harness == T3, source.source) {
+                (Checkpoint, false, CODEX_DESKTOP) => add(
+                    Direct,
+                    &[
+                        "checkpoint_scope",
+                        "same_range",
+                        "fresh_selection",
+                        "verify_sources",
+                    ],
+                    &["closed_turns"],
+                ),
+                (Checkpoint, true, CODEX_DESKTOP | ANTIGRAVITY | CLAUDE_TRANSCRIPT) => add(
+                    Timeline,
+                    &[
+                        "checkpoint_scope",
+                        "launch_items",
+                        "same_targets",
+                        "fresh_selection",
+                        "verify_sources",
+                    ],
+                    if source.source == CODEX_DESKTOP {
+                        &["closed_turns"]
+                    } else {
+                        &["progress_only"]
+                    },
+                ),
+                (Checkpoint, _, _) => add(Unsupported, &[], &["no_checkpoint"]),
                 (Defer, false, CLAUDE_TRANSCRIPT) if source.adapter == run_defer::READER => {
                     add(
                         Deferred,

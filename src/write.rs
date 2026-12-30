@@ -739,7 +739,9 @@ fn replay(
     Ok((to_write, skipped))
 }
 
-/// Local state outside Git. Draft receipts must survive catalog rebuilds.
+/// Private state outside Git includes the ingest lock and the rebuildable
+/// catalog. Preserve draft receipts and collection checkpoints across
+/// catalog rebuilds. Dataset readers and `validate` only traverse `data/`.
 pub(crate) fn local_state_dir(data_root: &Path) -> Result<PathBuf, String> {
     let dir = data_root.join(".art");
     fs::create_dir_all(&dir).map_err(|err| format!("创建 {} 失败: {err}", dir.display()))?;

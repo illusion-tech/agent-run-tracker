@@ -315,6 +315,9 @@ pub(super) fn defer(
     let _deferred = deferred::lock(&common, &id).map_err(CliError::Runtime)?;
     let existing = deferred::load(&common, &id).map_err(|err| invalid_record(&id, &err))?;
     let _records = pending_state::lock(&git_dir, &id).map_err(CliError::Runtime)?;
+    if crate::checkpoint::check(&root, &active.repo, &id, &[], cli)?.is_some() {
+        return Err(crate::checkpoint::unsupported(cli));
+    }
     let recorded = pending_state::load(&git_dir, &id).map_err(CliError::Runtime)?;
     let starts = starts_of(
         &id,
@@ -705,6 +708,7 @@ pub(super) fn finalize(
         counts.push((staged.written, staged.skipped_duplicates));
     }
     let outcome = run_end::Outcome {
+        checkpoint_source: Vec::new(),
         status: record.status,
         completeness,
         gap_reason: gap_reason.clone(),

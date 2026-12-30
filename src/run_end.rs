@@ -28,6 +28,7 @@ use super::{
 
 #[derive(Clone)]
 pub(super) struct Outcome {
+    pub checkpoint_source: Vec<std::path::PathBuf>,
     pub status: RunStatus,
     pub completeness: Completeness,
     pub gap_reason: Option<String>,
@@ -382,18 +383,35 @@ fn finish(
                 Some(dir) => pending_state::load(dir, id).map_err(CliError::Runtime)?,
                 None => Vec::new(),
             };
+            let checkpoint =
+                crate::checkpoint::check(root, repo, id, &outcome.checkpoint_source, cli)?;
             let facts = run_readiness::Facts {
+                checkpoint: checkpoint.as_ref(),
                 tools: &unresolved,
                 imports: &imports,
                 deferred: deferred_lock.is_some(),
             };
             let outcome = facts.admit(cli, id, outcome)?;
-            if require_ready {
+            if require_ready
+                || (checkpoint.is_some() && outcome.completeness == Completeness::Complete)
+            {
                 // The locks held above keep imports of this Run out, so the
                 // projection reads exactly the records that the end closes.
                 let state = run_readiness::project(root, repo, id)?;
                 run_readiness::Readiness::new(id, &facts, &state, started_at_ms)
                     .require(id, &outcome)?;
+                // Projection can take time. The Run lock does not keep the
+                // native writer from appending while we check coverage.
+                if checkpoint.is_some() && outcome.completeness == Completeness::Complete {
+                    let current =
+                        crate::checkpoint::check(root, repo, id, &outcome.checkpoint_source, cli)?;
+                    if current != checkpoint {
+                        let reason = current
+                            .and_then(|c| c.blocker)
+                            .unwrap_or("checkpoint_unavailable");
+                        return Err(crate::checkpoint::error(cli, reason));
+                    }
+                }
             }
             let (terminal, event) = outcome.event(cli, id, started_at_ms, unresolved)?;
             txn.stage(&[event])?;

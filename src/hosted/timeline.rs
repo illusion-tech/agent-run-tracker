@@ -12,7 +12,7 @@ use super::{
 };
 use crate::{
     CliAdapterKind, CliError, CopilotScope, GlobalOpts, RunTarget, Selection, SourceLog,
-    UserConfig, describe::Relations, resolve_run_target,
+    UserConfig, checkpoint, describe::Relations, resolve_run_target,
 };
 use agent_run_tracker::{
     execution::{self, ANTIGRAVITY_RUNTIME, CLAUDE, CODEX, HostedMember, T3Run},
@@ -33,6 +33,8 @@ use std::{
 
 #[derive(clap::Args)]
 pub(crate) struct Input {
+    #[command(flatten)]
+    progress: checkpoint::Options,
     #[arg(long, unless = "plan")]
     run: Vec<String>,
     #[arg(long)]
@@ -41,7 +43,7 @@ pub(crate) struct Input {
     evidence_file: Option<PathBuf>,
     #[arg(long)]
     pages: bool,
-    #[arg(long, needs = &["pages"], conflicts_with_all = ["run", "year_month", "expect_selection"])]
+    #[arg(long, needs = &["pages"], conflicts_with_all = ["run", "year_month", "expect_selection", "checkpoint"])]
     plan: bool,
     #[arg(long, needs = &["pages"], num_args = 2, value_names = ["NAME", "PATH"])]
     source: Vec<PathBuf>,
@@ -565,6 +567,7 @@ impl Plan {
 
 #[derive(Default)]
 struct Checked {
+    sources: checkpoint::Sources,
     held: HashMap<String, EventEnvelope>,
     tasks: std::collections::BTreeSet<String>,
     events: Vec<EventEnvelope>,
@@ -577,6 +580,7 @@ struct Checked {
 }
 
 struct Reader<'a> {
+    checkpoint: bool,
     cli: &'a GlobalOpts,
     held: &'a str,
     target: &'a RunTarget,
@@ -847,6 +851,14 @@ impl Reader<'_> {
         checked
             .verify(self.target, self.held, proof, runs.is_empty())
             .map_err(|r| r.error(self.cli))?;
+        if self.checkpoint {
+            if crate::run_has_ended(self.held) {
+                return Err(checkpoint::unsupported(self.cli));
+            }
+            for (i, raw) in logs {
+                checkpoint::observe(&mut checked.sources, &files[i], &raw, self.cli)?;
+            }
+        }
         Ok(checked)
     }
 }
@@ -1016,6 +1028,7 @@ impl Input {
     }
 
     fn execute_inner(self, cli: &GlobalOpts, cwd: &Path, cfg: &UserConfig) -> Result<(), CliError> {
+        let bounds = self.progress.bounds(cli)?;
         if !self.plan && (cli.repo.is_none() || cli.data_repo.is_none()) {
             return Err(Reason::Context.error(cli));
         }
@@ -1072,6 +1085,16 @@ impl Input {
             let plan = serde_json::from_str(&input).map_err(|_| Reason::Format.error(cli))?;
             (plan, self.file, input)
         };
+        if let Some(bounds) = bounds
+            && (bounds.first == 0
+                || bounds.last > i64::MAX as u64
+                || !bounds.contains(checkpoint::Bounds {
+                    first: plan.from_ordinal,
+                    last: plan.to_ordinal,
+                }))
+        {
+            return Err(checkpoint::error(cli, "checkpoint_scope_changed"));
+        }
         let segments = plan.partition(&targets, &files, cli)?;
         if self.plan {
             pages::show_plan(&segments, cli);
@@ -1079,6 +1102,7 @@ impl Input {
         }
         let collect = |i: usize, held: &str| {
             Reader {
+                checkpoint: bounds.is_some(),
                 cli,
                 held,
                 target: &targets[i],
@@ -1129,16 +1153,52 @@ impl Input {
                 }
             }
         }
-        for checked in planned {
-            choices.push(checked.selection);
-            turns.extend(checked.turns);
+        for checked in &planned {
+            choices.push(&checked.selection);
+            turns.extend(&checked.turns);
         }
-        let selection = format!(
+        let mut selection = format!(
             "sel_{}",
             crate::bytes_digest(
                 &serde_json::to_vec(&choices).map_err(|_| Reason::Projection.error(cli))?
             )
         );
+        let checkpoint = if let Some(bounds) = bounds {
+            let scope = checkpoint::Scope {
+                adapter: checkpoint::Adapter::T3,
+                source_id: crate::content_digest(&segments[0].thread.thread_id),
+                task_ids: tasks.unwrap_or_default(),
+                bounds,
+            };
+            let mut window = checkpoint::Window {
+                segments: Vec::new(),
+                sources: checkpoint::Sources::new(),
+            };
+            for ((p, checked), target) in segments.iter().zip(&planned).zip(&targets) {
+                let range = checkpoint::Bounds {
+                    first: p.from_ordinal,
+                    last: p.to_ordinal,
+                };
+                window.sources.extend(checked.sources.clone());
+                let gaps = checked.turns.iter().filter_map(checkpoint_gap).collect();
+                window.segments.push(checkpoint::Segment::new(
+                    target,
+                    range,
+                    &checked.sources,
+                    gaps,
+                ));
+            }
+            Some(checkpoint::Batch::review(
+                cli,
+                &targets[0],
+                scope,
+                window,
+                files.clone(),
+                &mut selection,
+            )?)
+        } else {
+            None
+        };
         let mut result = json!({"ok":true,"run_id":targets[0].id,"turns":turns,
             "dry_run":self.expect_selection.is_none(),"selection":selection});
         if self.pages {
@@ -1156,48 +1216,62 @@ impl Input {
             // Every segment has passed read-only validation. Each file now
             // gets its own normal transaction, rechecked against its preview.
             for (i, target) in targets.iter().enumerate() {
+                let data = crate::DataRepo::new(&target.root);
                 let stats = target
-                    .append_with(
-                        |txn| {
-                            if !crate::run_has_ended(txn.contents())
-                                && let Some(dir) = &common
-                                && crate::deferred::exists(dir, &target.id)
-                                    .map_err(CliError::Validation)?
-                            {
-                                return Err(Reason::Deferred.error(cli));
-                            }
-                            if let Some(path) = evidence_file
-                                && read(path, cli)? != proof
-                            {
-                                return Err(stale(cli));
-                            }
-                            let locked = collect(i, txn.contents())?;
-                            execution::check_other_claims(
-                                &target.root,
-                                &target.id,
-                                locked.events.iter(),
-                            )
-                            .map_err(|e| Reason::claim(e).error(cli))?;
-                            if locked.selection != choices[i] {
-                                return Err(stale(cli));
-                            }
-                            for (range, diag) in &locked.codex {
-                                if let Some(anchor) = &diag.source_anchor {
-                                    let others = txn.records_with_anchor(
-                                        agent_run_tracker::identity::CODEX_DESKTOP,
-                                        anchor,
-                                    )?;
-                                    for other in others {
-                                        diag.check_other_desktop_usage(&range.desktop(), &other)
+                    .begin(&data)
+                    .and_then(|txn| {
+                        RunTarget::commit_with(
+                            txn,
+                            checkpoint.as_ref().map(|batch| (batch, i)),
+                            |txn| {
+                                if checkpoint.is_none() {
+                                    checkpoint::guard(target, txn.contents(), cli)?;
+                                }
+                                if !crate::run_has_ended(txn.contents())
+                                    && let Some(dir) = &common
+                                    && crate::deferred::exists(dir, &target.id)
+                                        .map_err(CliError::Validation)?
+                                {
+                                    return Err(Reason::Deferred.error(cli));
+                                }
+                                if let Some(path) = evidence_file
+                                    && read(path, cli)? != proof
+                                {
+                                    return Err(stale(cli));
+                                }
+                                let locked = collect(i, txn.contents())?;
+                                execution::check_other_claims(
+                                    &target.root,
+                                    &target.id,
+                                    locked.events.iter(),
+                                )
+                                .map_err(|e| Reason::claim(e).error(cli))?;
+                                if &locked.selection != choices[i]
+                                    || locked.sources != planned[i].sources
+                                {
+                                    return Err(stale(cli));
+                                }
+                                for (range, diag) in &locked.codex {
+                                    if let Some(anchor) = &diag.source_anchor {
+                                        let others = txn.records_with_anchor(
+                                            agent_run_tracker::identity::CODEX_DESKTOP,
+                                            anchor,
+                                        )?;
+                                        for other in others {
+                                            diag.check_other_desktop_usage(
+                                                &range.desktop(),
+                                                &other,
+                                            )
                                             .map_err(|_| Reason::Overlap.error(cli))?;
+                                        }
                                     }
                                 }
-                            }
-                            Ok(Cow::Owned(locked.events))
-                        },
-                        || Ok(()),
-                        || {},
-                    )
+                                Ok(Cow::Owned(locked.events))
+                            },
+                            || Ok(()),
+                            || {},
+                        )
+                    })
                     .map_err(|e| {
                         let err = diagnostic::write_error(e, cli);
                         let err = if self.pages {
@@ -1238,4 +1312,30 @@ impl Input {
         }
         Ok(())
     }
+}
+
+fn checkpoint_gap(turn: &Value) -> Option<checkpoint::Gap> {
+    let tools = &turn["native_tools"];
+    let pending_tools = tools["pending"].as_u64().unwrap_or_default();
+    let reason = if turn["coverage"] == "missing" {
+        "missing_t3_turn"
+    } else if turn["runtime_id"] != CODEX {
+        "checkpoint_unsupported"
+    } else if turn["coverage"] != "turn" {
+        "partial_t3_turn"
+    } else if pending_tools != 0 || tools["attempts"] != tools["confirmed"] {
+        "pending_tool_result"
+    } else if turn["gap_reasons"]
+        .as_array()
+        .is_some_and(|gaps| gaps.iter().any(|g| g != "missing_request_latency"))
+    {
+        "incomplete_usage"
+    } else {
+        return None;
+    };
+    Some(checkpoint::Gap {
+        ordinal: turn["ordinal"].as_u64().expect("turn ordinal"),
+        reason: reason.to_owned(),
+        pending_tools,
+    })
 }

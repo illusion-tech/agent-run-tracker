@@ -19,6 +19,7 @@ unclear, pause tracking and continue the underlying task.
 | Inspect a command offline | `art --json describe run end` or supply another command path |
 | Read a report | [Read a report](#read-a-report); no Run is needed |
 | Track a Run | [Discover a source](#discover-a-source-before-recording) and [start or resume](#start-or-resume) |
+| Resume a long collection across sessions | [Check local progress](references/ingestion.md#resume-a-long-collection) before requesting any log access |
 | Track a T3 task | [Check the host and engine](#check-identity-offline), then [select the timeline](references/ingestion.md#collect-a-t3-task-across-engines) |
 | No issue or PR resulted | [Release an unlinked Run locally](references/reconciliation.md#release-an-unlinked-run-locally) |
 | Change executor or recover missed work | [Handoff and backfill](references/ingestion.md#transfer-control-or-register-missed-work) |

@@ -2316,6 +2316,26 @@ ignores itself through its own `.gitignore`, and nothing in it is published.
   all datasets ([Lock files](#lock-files)).
 - **`catalog.sqlite`** is a rebuildable cache of which Run file holds each
   claim, each source anchor and each counter stream.
+- **`checkpoints/`** holds private, versioned progress for opted-in
+  [incremental imports](cli-design.md#resume-a-checkpointed-collection).
+  Each dataset has a separate journal. The writer records hashed source
+  identities and content fingerprints, task and Run IDs, a prefix digest
+  for each committed Run, bounds, pending counts and gap codes.
+  Raw paths, pages, tool arguments, selection tokens
+  and conversation text stay out. Deleting the catalog leaves progress
+  intact. Publishing or rebuilding JSONL does not transfer the journal.
+
+The ingest lock protects both journal updates. After staging, the writer
+atomically records the batch intent before appending any events. It advances
+the committed segment count under the same lock after each Run commits.
+The last update promotes the batch to confirmed ranges. A failed update
+leaves the earlier state available. Replaying the interrupted batch uses
+the original owners and normal event deduplication, including when a Run
+committed just before the process exited. Before resuming or declaring a
+complete end, ART checks that each owner's JSONL still contains its
+committed prefix and that later task links stay within scope. Other
+owners can link commits or finish independently. The journal checksum detects
+accidental damage. It provides no authorization.
 
 #### Local draft receipts
 

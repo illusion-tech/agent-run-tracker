@@ -40,6 +40,8 @@ pub(super) enum Access {
     ReadConfig,
     Config,
     ReadRun,
+    Readiness,
+    Checkpoints,
     Drafts,
     Release,
     Resume,
@@ -83,6 +85,11 @@ impl Access {
             ReadConfig => (&["config"], &[]),
             Config => (&["config", "records"], &["config"]),
             ReadRun | Drafts => (&["config", "worktree", "records", "local_state"], &[]),
+            Readiness => (
+                &["config", "worktree", "records", "local_state", "sources"],
+                &[],
+            ),
+            Checkpoints => (&["config", "records", "local_state"], &[]),
             Preflight => (
                 &["config", "worktree", "records", "local_state", "git"],
                 &[],
@@ -100,7 +107,11 @@ impl Access {
                 &["config", "worktree", "records", "git"],
                 &["records", "pointer", "local_state", "git_objects"],
             ),
-            End | Resume => (
+            End => (
+                &["config", "worktree", "records", "local_state", "sources"],
+                &["records", "pointer", "local_state"],
+            ),
+            Resume => (
                 &["config", "worktree", "records", "local_state"],
                 &["records", "pointer", "local_state"],
             ),
@@ -132,15 +143,15 @@ impl Access {
                 &["records", "pointer", "local_state"],
             ),
             Source => (&["sources"], &[]),
-            Inspect => (&["sources", "records", "worktree"], &[]),
+            Inspect => (&["sources", "records", "worktree", "local_state"], &[]),
             Reconcile => (&["config", "records", "sources"], &["local_state"]),
             Import | Watch => (
-                &["config", "worktree", "records", "sources"],
+                &["config", "worktree", "records", "sources", "local_state"],
                 &["records", "local_state"],
             ),
             Evidence => (&["records", "sources"], &["records", "local_state"]),
             Timeline => (
-                &["records", "sources", "worktree"],
+                &["records", "sources", "worktree", "local_state"],
                 &["records", "local_state"],
             ),
             Hooks => (&["config", "worktree"], &["hooks"]),

@@ -9,6 +9,12 @@ are described on their GitHub Release pages.
 
 ### Highlights
 
+- **Resume an interrupted collection** (#206). Use `--checkpoint FIRST LAST`
+  with reviewed Codex Desktop and T3 timeline imports. `art run checkpoints`
+  shows the confirmed ranges, missing tail and interrupted batches in the
+  local data repository. [Recheck the sources](docs/cli-design.md#resume-a-checkpointed-collection)
+  before ending a Run as complete.
+
 - **Release a Run without inventing a task** (#207). Preview and confirm
   `run shelve` or `run abandon`, verify private receipts with `run drafts`
   and use `run resume` when a real task exists. Drafts retain their
@@ -106,6 +112,11 @@ are described on their GitHub Release pages.
   --unmeasured` lists them even if they declared `complete`.
 
 ### Upgrading
+
+- Keep a checkpointed collection on a supporting CLI and the original
+  local data repository. Older versions cannot enforce the private
+  checkpoint. Existing records and uncheckpointed workflows need no
+  migration.
 
 - Before using drafts, upgrade readers and writers sharing the checkout.
   Preserve [private receipts and pending records](docs/compatibility.md)
