@@ -92,6 +92,10 @@ are described on their GitHub Release pages.
   Use the command description's `scope` to place inherited options. Check
   `retry` when a specific source, Run or publication code replaces a generic
   failure (#204).
+- **Platform support** (#225). ART officially supports Linux and Windows.
+  Routine CI no longer runs the CLI language tests on macOS. You can still
+  try building from source on macOS, without a compatibility guarantee.
+  The set of prebuilt binaries is unchanged.
 - Check `timeline.pages.schema_version = 1` before using `--pages`.
   Existing v4 and v5 evidence still works. Planning requires no data
   migration or cache rebuild.

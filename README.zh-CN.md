@@ -17,6 +17,8 @@ ART 是一个命令行工具。它把编程助手的本地日志、Git 提交和
 
 ## 安装
 
+ART 官方支持 Linux 和 Windows。macOS 用户可自行尝试从源码构建。项目不提供 macOS 预编译包、常规 CI 验证或兼容性保证。
+
 **下载可执行文件。** [v0.12.1 发布页][release]提供 Windows（`x86_64`）和 Linux（`x86_64`、`aarch64`，glibc 2.35 或更高版本）的程序，解压后放到 `PATH` 中的目录即可。发行说明介绍了如何验证下载的文件。
 
 **用 cargo-binstall 安装同一份程序：**
@@ -25,7 +27,7 @@ ART 是一个命令行工具。它把编程助手的本地日志、Git 提交和
 cargo binstall --strategies crate-meta-data agent-run-tracker@0.12.1
 ```
 
-**从源码安装，适用于 macOS 和其他系统。** 需要 Rust 1.100.0 或更高版本，以及 C 编译器和链接器：
+**从源码安装。** 需要 Rust 1.100.0 或更高版本，以及 C 编译器和链接器。
 
 ```sh
 cargo install agent-run-tracker --version 0.12.1 --locked
