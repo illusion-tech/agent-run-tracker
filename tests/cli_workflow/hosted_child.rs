@@ -328,15 +328,55 @@ fn a03_replay_and_copied_responses_must_agree_with_stored_evidence() {
     put(&w, &root, &cx(&id));
     rejection(take(&w, &cx(&id), None));
     assert_eq!(fs::read(&file).unwrap(), before);
+
+    // Once the parent is bound, replays can emit a native usage
+    // observation instead of replacing the original request envelope.
+    let parent_proof = cx(&id);
+    let parent_dry = import(&w, &parent(), &parent_proof);
+    let bound = fs::read(&file).unwrap();
+    put(&w, &root, &parent_proof);
+    for token in [None, parent_dry["selection"].as_str()] {
+        rejection(take(&w, &parent_proof, token));
+        assert_eq!(fs::read(&file).unwrap(), bound);
+    }
+
+    // Disclosing a previously unknown subset need not revise any count.
+    let mut supplemented = parent();
+    supplemented[1]["payload"]["usage"]["cached_input_tokens"] = json!(60);
+    import(&w, &supplemented, &parent_proof);
+    success(command(&w, &["validate"]));
+    let report = success(command(&w, &["report", "task", &work_item("one")]));
+    assert_eq!(report["observed_input_tokens"], 335);
+    assert_eq!(report["total_tokens"], 446);
+}
+
+#[test]
+fn a03_late_history_checks_all_native_readings_of_the_parent() {
+    let (w, id) = started("child-after-parent-update");
+    let proof = cx(&id);
+    import(&w, &parent(), &proof);
+    let mut changed = parent();
+    changed[1]["payload"]["usage"]["input_tokens"] = json!(500);
+    // The root alone can retain competing readings as a usage gap.
+    import(&w, &changed, &proof);
+    let file = w.runs().join(format!("{id}.jsonl"));
+    let before = fs::read(&file).unwrap();
+    let (rows, proof) = child(&id, "child-1");
+    put(&w, &rows, &proof);
+    rejection(take(&w, &proof, None));
+    assert_eq!(fs::read(&file).unwrap(), before);
+    success(command(&w, &["validate"]));
 }
 
 #[test]
 fn a03_child_history_survives_incremental_projection_without_tools() {
     use agent_run_tracker::{
         identity::PublicAnchor,
+        observations::planner::PlannerUsage,
         outcomes::{Fact, fact},
-        schema::{EventEnvelope, ExecutionFact},
+        schema::{EventEnvelope, EventPayload, ExecutionFact},
         store::TelemetryDb,
+        usage,
     };
 
     let (w, id) = started("child-incremental");
@@ -385,6 +425,46 @@ fn a03_child_history_survives_incremental_projection_without_tools() {
         db.task_summary(&work_item("one")).unwrap(),
         cold.task_summary(&work_item("one")).unwrap()
     );
+
+    // The same native reading appended to an existing projection or
+    // delivered with its whole Run must fail without changing the report.
+    let before = db.task_summary(&work_item("one")).unwrap();
+    for agent in ["root", "child-1"] {
+        let member = combined
+            .iter()
+            .find_map(|event| match &event.payload {
+                EventPayload::ExecutionEvidence {
+                    fact: ExecutionFact::HostedMember(member),
+                } if member.agent_ref == agent => Some(member),
+                _ => None,
+            })
+            .unwrap();
+        let mut fields = [None; usage::FIELDS];
+        fields[usage::INPUT] = Some(500);
+        let update = ExecutionFact::PlannerUsage(Box::new(PlannerUsage {
+            subject: member.subject(),
+            fields,
+            observed: None,
+            revision: None,
+        }))
+        .event(&id, 0);
+        assert!(
+            db.ingest_events(std::slice::from_ref(&update))
+                .unwrap_err()
+                .contains("conflicting_history")
+        );
+        assert_eq!(before, db.task_summary(&work_item("one")).unwrap());
+        let mut batch = combined.clone();
+        batch.push(update);
+        let mut fresh = TelemetryDb::open_in_memory().unwrap();
+        assert!(
+            fresh
+                .ingest_events(&batch)
+                .unwrap_err()
+                .contains("conflicting_history")
+        );
+        assert_eq!(fresh.task_summary(&work_item("one")).unwrap().total_runs, 0);
+    }
 
     let mut changed = history;
     for (_, digest) in &mut changed.inherited {

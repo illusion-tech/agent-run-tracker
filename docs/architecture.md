@@ -1188,6 +1188,11 @@ binding. All of that child's request and tool positions must be at or
 after `first`. Snapshots must agree on the boundary and inherited
 responses. Within the Run, compare each copied response against its
 siblings' copies and the original parent measurement when available.
+Reconcile all native `planner_usage` readings of that parent response
+before accepting either the copy or another reading. Reject conflicting
+counts. A child request bound to this history cannot acquire a different
+native reading through a single-header replay. Independent provider
+receipts retain their usual reconciliation rules.
 Resolve compaction gaps against admitted responses on that thread.
 
 For Codex, reserve the corresponding CLI thread anchor for the native
