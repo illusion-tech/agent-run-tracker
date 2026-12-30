@@ -1718,7 +1718,7 @@ in `checkpoints` has these fields.
 | Field | Meaning |
 | --- | --- |
 | `scope` | Adapter, opaque source identity, work items and fixed bounds |
-| `confirmed` | Committed intervals with Run ID, storage month, source keys and outstanding gaps. `reassigned` lists former placeholders resolved by another Run |
+| `confirmed` | Committed intervals with Run ID, storage month, primary `sources`, optional `auxiliary_sources` and outstanding gaps. `reassigned` lists former placeholders resolved by another Run |
 | `unconfirmed` | Holes and tail of the authorized interval, excluding committed ranges even when they still have gaps |
 | `in_flight` | Interrupted or ongoing batch. The first `committed` segments committed. The next may also have committed. Re-preview the whole batch |
 | `sources` | Local file identities and verified byte lengths and digests |
@@ -1759,6 +1759,32 @@ no checkpoint mode. Use the existing Claude transcript
 [deferral](#defer-the-end) when applicable. Detect support via
 `sources[].checkpoint.schema_version` in `ingest capabilities`.
 
+Start a checkpoint on linked, open Runs. Look for
+`sources[].checkpoint.ended_owner_replay` and
+`sources[].checkpoint.batch_auxiliary_logs` in the capability response
+before relying on either feature. If one T3 owner ends before
+the collection finishes, preview its original segment again with the
+same bounds, thread, tasks and owner. An interrupted batch still needs
+all segments, including ended owners. For a late turn, replay the
+affected range within a recorded segment. An ordinary late import alone
+cannot clear the private gap. Replaying can settle another owner's
+readiness. It cannot change an existing end or give an ended Run a
+new launch. A Code Mode wait that returned a running status counts as
+a resolved poll. The script itself still needs a terminal result.
+
+Keep the primary transcript for each Run. A later batch may explicitly
+bind an authorized Claude compaction log or Antigravity ACP log, or
+omit a diagnostic file it does not use. Preview the new selection.
+Earlier file fingerprints remain in the collection. A changed prefix
+still fails when that file is supplied again. For an interrupted batch,
+preserve the original primary and auxiliary bindings.
+
+For a separately verified T3 or native Codex child, use its own
+`--agent-ref child-N`, delegation evidence and reviewed selection
+against the same T3 root. This import does not change the root's
+checkpoint. A root import on an open checkpointed Run still requires
+the checkpoint, and all measured work remains subject to readiness.
+
 A checkpoint only covers the named local data repository and dataset.
 Preserve its private `.art/` directory. An empty list in another copy
 gives no evidence of completion. Confirm the identity, access and task
@@ -1792,7 +1818,7 @@ Explicit `--run` preserves the pointer.
 | `checkpoint_source_grew` | Re-preview the affected range. Only append-only growth may advance a prior snapshot |
 | `checkpoint_source_changed`, `checkpoint_scope_changed` | Recover the verified source, owners and bounds. A replacement file or changed permission needs separate review |
 | `checkpoint_run_changed` | Check every owner's Run file for lost or replaced records. Restore the original committed data before retrying |
-| `checkpoint_unsupported`, `checkpoint_unavailable`, `checkpoint_missing` | Verify the adapter and private data root. Preserve committed evidence and report any unresolved gap |
+| `checkpoint_unsupported`, `checkpoint_unavailable`, `checkpoint_missing` | Verify the adapter and private data root. For an ended T3 owner, check the recorded segment. Preserve committed evidence and report any unresolved gap |
 
 A new complete end on a checkpointed Run enforces readiness even
 without `--require-ready`. The Desktop reader always lacks request

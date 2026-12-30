@@ -120,6 +120,7 @@ impl Query {
                     Timeline,
                     &[
                         "checkpoint_scope",
+                        "checkpoint_owners",
                         "launch_items",
                         "same_targets",
                         "fresh_selection",

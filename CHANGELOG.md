@@ -13,7 +13,10 @@ are described on their GitHub Release pages.
   with reviewed Codex Desktop and T3 timeline imports. `art run checkpoints`
   shows the confirmed ranges, missing tail and interrupted batches in the
   local data repository. [Recheck the sources](docs/cli-design.md#resume-a-checkpointed-collection)
-  before ending a Run as complete.
+  before ending a Run as complete. A T3 owner that already ended can
+  replay its recorded launches to unblock the remaining Runs. Later
+  batches can supply authorized diagnostic logs. Separately reviewed
+  child imports leave the root's progress unchanged.
 
 - **Release a Run without inventing a task** (#207). Preview and confirm
   `run shelve` or `run abandon`, verify private receipts with `run drafts`

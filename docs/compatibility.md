@@ -14,6 +14,9 @@ Older binaries and other clones cannot see this local guard. A checkpointed
 Run needs verified sources and readiness for a new complete end. The
 unavailable Desktop latency remains unknown, even when the collection
 itself is verified. Uncheckpointed Runs keep the existing end rules.
+An ended T3 owner may replay its recorded segment. A previous partial
+declaration and its gap reasons remain in the public records even
+after a late import resolves a local checkpoint gap.
 The local journal needs no public schema change or cache rebuild.
 
 The next release supports [local drafts](cli-design.md#local-drafts)

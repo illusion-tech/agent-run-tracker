@@ -1,0 +1,486 @@
+//! Combinations of lifecycle events, launch evidence and local checkpoints.
+use super::*;
+
+fn import(w: &Workspace, runs: &[String], plan: &Value, files: &[&str], last: &str) -> Value {
+    let submit = |token: Option<&str>| t3(w, runs, plan, files, Some(("1", last)), token);
+    let preview = success(submit(None));
+    success(submit(preview["selection"].as_str()))
+}
+
+fn partial_end(w: &Workspace) {
+    success(w.run(
+        &w.tree,
+        &[
+            "end",
+            "--status",
+            "succeeded",
+            "--completeness",
+            "partial",
+            "--gap-reason",
+            "missing_response_records",
+        ],
+    ));
+}
+
+fn end_other(w: &Workspace, second: &str) {
+    success(w.run(
+        &w.tree,
+        &[
+            "end",
+            "--run",
+            second,
+            "--year-month",
+            MONTH,
+            "--status",
+            "succeeded",
+            "--checkpoint-source",
+            FILES[0],
+            "--checkpoint-source",
+            FILES[1],
+        ],
+    ));
+}
+
+// A declared missing response stays on the ended Run. Check every observed
+// request against a single import with the same declarations, including the
+// unknown task total. Replaying the journal must never revise the end.
+fn compare_partial_pair(w: &Workspace) {
+    let (control, first) = started("checkpoint-control-partial");
+    let (tree, second) = another(&control, "second", "one");
+    let runs = [first, second];
+    let mut p = window(&runs[0], 1, 2);
+    p["recentRuns"][1]["fileIndex"] = json!(1);
+    for (i, path) in FILES[..2].iter().enumerate() {
+        fs::write(control.tree.join(path), timed(i + 1)).unwrap();
+    }
+    let submit = |key: Option<&str>| ingest(&control, &runs, &p, &FILES[..2], key);
+    let dry = success(submit(None));
+    success(submit(dry["selection"].as_str()));
+    partial_end(&control);
+    success(control.run(&tree, &["end", "--status", "succeeded"]));
+    let report = compare(w);
+    assert_eq!(report, compare(&control));
+    assert_eq!(report["requests"], 2);
+    assert_eq!(report["input"], 600);
+    assert_eq!(report["output"], 200);
+    assert!(report["total"].is_null());
+}
+
+#[test]
+fn an_interrupted_batch_can_replay_an_owner_that_ended_partial() {
+    let (w, first) = started("checkpoint-partial-owner");
+    let (_, second) = another(&w, "second", "one");
+    let ids = [first, second];
+    let files = &FILES[..2];
+    for (i, path) in files.iter().enumerate() {
+        fs::write(w.tree.join(path), timed(i + 1)).unwrap();
+    }
+    let mut p = window(&ids[0], 1, 2);
+    p["recentRuns"][1]["fileIndex"] = json!(1);
+    let dry = success(t3(&w, &ids, &p, files, Some(("1", "2")), None));
+    let lock = w.runs().join(format!(".{}.jsonl.lock", ids[1]));
+    fs::write(&lock, "").unwrap();
+    let err = failure(t3(
+        &w,
+        &ids,
+        &p,
+        files,
+        Some(("1", "2")),
+        dry["selection"].as_str(),
+    ));
+    assert_eq!(err["steps"]["targets"]["completed"], 1, "{err}");
+    fs::remove_file(lock).unwrap();
+    let state = progress(&w, &ids[1]);
+    assert_eq!(state["in_flight"]["committed"], 1);
+    let stale = success(t3(&w, &ids, &p, files, Some(("1", "2")), None));
+    partial_end(&w);
+    let stored = snapshot(&w, &ids);
+    let refused = failure(t3(
+        &w,
+        &ids,
+        &p,
+        files,
+        Some(("1", "2")),
+        stale["selection"].as_str(),
+    ));
+    assert_eq!(refused["code"], "stale_selection", "{refused}");
+    assert_eq!(progress(&w, &ids[1]), state);
+    assert_eq!(snapshot(&w, &ids), stored);
+    import(&w, &ids, &p, files, "2");
+    assert_eq!(snapshot(&w, &ids)[0], stored[0]);
+    assert_eq!(progress(&w, &ids[1])["next"], "verify_sources");
+    assert_eq!(import(&w, &ids, &p, files, "2")["events_written"], 0);
+    end_other(&w, &ids[1]);
+    compare_partial_pair(&w);
+}
+
+#[test]
+fn a_closed_owner_can_settle_its_pending_turn_but_cannot_expand() {
+    let (w, first) = started("checkpoint-handoff");
+    let (_, second) = another(&w, "second", "one");
+    let ids = [first, second];
+    let full = timed(1);
+    fs::write(
+        w.tree.join(FILES[0]),
+        full.lines()
+            .take(4)
+            .map(|l| format!("{l}\n"))
+            .collect::<String>(),
+    )
+    .unwrap();
+    let mut p = window(&ids[0], 1, 1);
+    p["thread"]["activeRunId"] = json!(host(1));
+    p["recentRuns"][0]["status"] = json!("running");
+    import(&w, &ids[..1], &p, &FILES[..1], "2");
+    partial_end(&w);
+    let prior = snapshot(&w, &ids)[0].clone();
+    fs::write(w.tree.join(FILES[0]), full).unwrap();
+    // A late import may refresh an existing launch only.
+    fs::write(w.tree.join(FILES[1]), timed(2)).unwrap();
+    let next = window(&ids[1], 2, 2);
+    import(&w, &ids[1..], &next, &FILES[1..2], "2");
+    let closed = window(&ids[0], 1, 1);
+    let ordinary = success(ingest(&w, &ids[..1], &closed, &FILES[..1], None));
+    success(ingest(
+        &w,
+        &ids[..1],
+        &closed,
+        &FILES[..1],
+        ordinary["selection"].as_str(),
+    ));
+    assert_eq!(progress(&w, &ids[1])["next"], "checkpoint_pending");
+    assert_eq!(
+        import(&w, &ids[..1], &closed, &FILES[..1], "2")["events_written"],
+        0
+    );
+    assert!(snapshot(&w, &ids)[0].starts_with(&prior));
+    assert_eq!(progress(&w, &ids[0])["next"], "verify_sources");
+    end_other(&w, &ids[1]);
+    compare_partial_pair(&w);
+}
+
+#[test]
+fn an_ended_run_cannot_start_a_checkpoint_or_claim_an_unseen_launch() {
+    for existing in [false, true] {
+        let (w, id) = started("checkpoint-closed-bounds");
+        let ids = [id.clone()];
+        fs::write(w.tree.join(FILES[0]), history(2)).unwrap();
+        let first = window(&id, 1, 1);
+        if existing {
+            import(&w, &ids, &first, &FILES[..1], "2");
+        }
+        partial_end(&w);
+        let before = snapshot(&w, &ids);
+        let state = progress(&w, &id);
+        let plan = if existing { window(&id, 2, 2) } else { first };
+        let err = failure(t3(&w, &ids, &plan, &FILES[..1], Some(("1", "2")), None));
+        assert_eq!(err["code"], "checkpoint_unsupported", "{err}");
+        assert_eq!(snapshot(&w, &ids), before);
+        assert_eq!(progress(&w, &id), state);
+    }
+}
+
+#[test]
+fn verified_children_can_be_imported_between_root_batches() {
+    let run = |checkpoint: bool, engine: &str| {
+        let (w, id) = started("checkpoint-child");
+        if engine == CX {
+            let session = "private-session-shared";
+            let child = "private-alpha";
+            let mut raw: Vec<Value> = CODEX
+                .lines()
+                .map(|s| serde_json::from_str(s).unwrap())
+                .collect();
+            raw[0]["payload"] = json!({"session_id":session,"id":child,"parent_thread_id":session,"cli_version":"0.180.0"});
+            raw[1]["payload"]["session_id"] = json!(session);
+            raw[1]["payload"]["thread_id"] = json!(child);
+            raw[1]["timestamp_ms"] = json!(1796351970000_i64);
+            log(&w, "cx.jsonl", &raw);
+            let mut proof = cx(&id);
+            proof["instance_id"] = json!("codex");
+            proof["agent_ref"] = json!("child-1");
+            proof["session_id"] = json!(session);
+            proof["thread_id"] = json!(child);
+            proof["native_delegation"] = json!({"parent_thread_id":session,"child_thread_id":child,"delegation_id":"private-delegate"});
+            fs::write(w.tree.join("cx.json"), proof.to_string()).unwrap();
+        }
+        let ids = [id.clone()];
+        fs::write(w.tree.join(FILES[0]), history(2)).unwrap();
+        for n in 1..=2 {
+            let plan = window(&id, n, n);
+            let submit = |token: Option<&str>| {
+                t3(
+                    &w,
+                    &ids,
+                    &plan,
+                    &FILES[..1],
+                    checkpoint.then_some(("1", "2")),
+                    token,
+                )
+            };
+            let dry = success(submit(None));
+            success(submit(dry["selection"].as_str()));
+            if n == 1 {
+                let prior = progress(&w, &id);
+                let child = |key: Option<&str>| {
+                    collect_for(&w, &id, engine, key, (engine == CX).then_some("child-1"))
+                };
+                for replay in [false, true] {
+                    let dry = success(child(None));
+                    assert_eq!(dry["binding"]["agent_ref"], "child-1");
+                    let imported = success(child(dry["selection"].as_str()));
+                    assert_eq!(imported["events_written"] == 0, replay);
+                }
+                assert_eq!(progress(&w, &id), prior);
+                if checkpoint {
+                    let root = success(ingest(&w, &ids, &plan, &FILES[..1], None));
+                    let err = failure(ingest(
+                        &w,
+                        &ids,
+                        &plan,
+                        &FILES[..1],
+                        root["selection"].as_str(),
+                    ));
+                    assert_eq!(err["code"], "checkpoint_scope_changed");
+                }
+            }
+        }
+        let mut args = vec!["end", "--status", "succeeded"];
+        if checkpoint {
+            args.extend(["--checkpoint-source", FILES[0]]);
+            let check = success(w.run(&w.tree, &["readiness", "--checkpoint-source", FILES[0]]));
+            assert_eq!(check["checkpoint"]["verification"], "verified");
+            assert_eq!(check["can_declare_complete"], engine == CX);
+        }
+        // This Antigravity child has no response end timestamp. Its
+        // independent gap must still block a complete checkpointed end.
+        if engine == AG {
+            if checkpoint {
+                failure(w.run(&w.tree, &args));
+            }
+            args.extend([
+                "--completeness",
+                "partial",
+                "--gap-reason",
+                "missing_response_end_timestamp",
+            ]);
+        }
+        success(w.run(&w.tree, &args));
+        compare(&w)
+    };
+    for engine in [CX, AG] {
+        let baseline = run(false, engine);
+        assert_eq!(baseline["requests"], 3);
+        assert_eq!(baseline["input"], if engine == CX { 900 } else { 1100 });
+        assert_eq!(baseline["output"], 300);
+        assert_eq!(run(true, engine), baseline);
+    }
+}
+
+#[test]
+fn a_returned_poll_does_not_reopen_a_script_that_finished() {
+    let (w, id) = started("checkpoint-poll");
+    let mut lines: Vec<Value> = timed(1)
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    let mut tail = lines.split_off(3);
+    for (n, name, status) in [
+        (3, "exec", "running with cell ID g1:17"),
+        (5, "wait", "running with cell ID g1:17"),
+        (7, "wait", "completed"),
+    ] {
+        let (kind, prefix, cell) = if name == "exec" {
+            ("custom_tool_call", "ctc", None)
+        } else {
+            ("function_call", "fc", Some("g1:17"))
+        };
+        let call = format!("call_private-{n}");
+        lines.push(json!({"ordinal":n,"timestamp_ms":n*10,"type":"response_item",
+            "payload":{"type":kind,"id":format!("{prefix}_private-{n}"),"name":name,
+            "status":"completed","call_id":call,"input":"private-input","arguments":json!({"cell_id":cell}).to_string()}}));
+        lines.push(json!({"ordinal":n+1,"timestamp_ms":(n+1)*10,"type":"response_item",
+            "payload":{"type":format!("{kind}_output"),"id":format!("{prefix}o_private-{n}"),"call_id":call,
+            "output":[{"type":"input_text","text":format!("Script {status}\nWall time 0.1 seconds\nOutput:\n")}]}}));
+    }
+    let mut last = lines[2].clone();
+    last["payload"]["response_id"] = json!("private-final");
+    tail.insert(1, last);
+    for mut v in tail {
+        v["ordinal"] = json!(lines.len());
+        lines.push(v);
+    }
+    fs::write(
+        w.tree.join(FILES[0]),
+        lines.iter().map(|v| format!("{v}\n")).collect::<String>(),
+    )
+    .unwrap();
+    let plan = window(&id, 1, 1);
+    let ids = [id.clone()];
+    let result = import(&w, &ids, &plan, &FILES[..1], "1");
+    assert_eq!(
+        result["turns"][0]["native_tools"],
+        json!({"attempts":3,"confirmed":2,"pending":0,"nonterminal_polls":1,"unknown":0,"conflicts":0})
+    );
+    assert_eq!(
+        import(&w, &ids, &plan, &FILES[..1], "1")["events_written"],
+        0
+    );
+    assert_eq!(progress(&w, &id)["confirmed"][0]["gaps"], json!([]));
+    success(w.run(
+        &w.tree,
+        &[
+            "end",
+            "--status",
+            "succeeded",
+            "--checkpoint-source",
+            FILES[0],
+        ],
+    ));
+    assert_eq!(compare(&w)["tools"], 3);
+}
+
+fn auxiliary_run(label: &str, runtime: &str) -> (Workspace, String) {
+    let w = Workspace::new(label);
+    w.declare(&w.tree);
+    let start = success(w.run(
+        &w.tree,
+        &[
+            "start",
+            "--harness",
+            T3,
+            "--runtime",
+            runtime,
+            "--task",
+            &work_item("one"),
+            "--year-month",
+            MONTH,
+        ],
+    ));
+    (w, start["run_id"].as_str().unwrap().to_owned())
+}
+
+fn log(w: &Workspace, file: &str, rows: &[Value]) {
+    let path = w.tree.join(file);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(
+        path,
+        rows.iter().map(|v| format!("{v}\n")).collect::<String>(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_later_planner_batch_can_bind_an_acp_log_without_replacing_the_transcript() {
+    let (w, id) = auxiliary_run("checkpoint-acp", AG);
+    let ids = [id.clone()];
+    let files = [FILES[2], "acp.log"];
+    let mut raw = Vec::new();
+    let mut acp = String::new();
+    for n in 1..=2 {
+        let mut response: Value = serde_json::from_str(ANTI).unwrap();
+        response["step_index"] = json!(2 * n);
+        response["response_id"] = json!(format!("private-receipt-{n}"));
+        raw.push(json!({"type":"USER_INPUT","step_index":2*n-1}));
+        raw.push(response);
+        acp.push_str(&format!("I0101 01:02:03.000000 1 server.go:10] Sending user message to conversation private-ag (items=1)\nI0101 01:02:04.000000 2 http_helpers.go:11] URL: https://test.invalid/v1internal:streamGenerateContent?alt=sse Trace: hidden ResponseID: private-receipt-{n}\n"));
+    }
+    log(&w, files[0], &raw);
+    let plan = |n| {
+        let mut p = window(&id, n, n);
+        p["thread"]["runCount"] = json!(2);
+        p["recentRuns"][0]["providerInstanceId"] = json!("antigravity");
+        p["items"] = json!([item(
+            n,
+            "antigravity",
+            "assistant_message",
+            &format!(
+                "provider-instance%3Aantigravity%3Aprivate-ag%3Aturn%3A{n}%3Aassistant%3Amessage%3Astep-{}",
+                2 * n
+            )
+        )]);
+        p
+    };
+    let mut first = plan(1);
+    first["recentRuns"][0]["steps"] = json!([{"position":2,"created_at_ms":1796351970000_i64}]);
+    import(&w, &ids, &first, &files[..1], "2");
+    fs::write(w.tree.join(files[1]), &acp).unwrap();
+    let mut second = plan(2);
+    second["recentRuns"][0]["acpLogIndex"] = json!(1);
+    import(&w, &ids, &second, &files, "2");
+    assert_eq!(
+        import(&w, &ids, &first, &files[..1], "2")["events_written"],
+        0
+    );
+    let before = progress(&w, &id);
+    assert_eq!(before["sources"].as_object().unwrap().len(), 2);
+    assert_eq!(before["next"], "checkpoint_pending");
+    fs::write(w.tree.join(files[1]), format!("\n{acp}")).unwrap();
+    let err = failure(t3(&w, &ids, &second, &files, Some(("1", "2")), None));
+    assert_eq!(err["code"], "checkpoint_source_changed");
+    assert_eq!(progress(&w, &id), before);
+}
+
+#[test]
+fn the_first_compaction_log_can_arrive_after_the_first_claude_batch() {
+    let (w, id) = auxiliary_run("checkpoint-compaction", CC);
+    let ids = [id.clone()];
+    let files = ["cc.jsonl", "compact.jsonl"];
+    let mut raw = vec![
+        json!({"type":"user","sessionId":"private-cc","uuid":"private-start","parentUuid":null,"message":{"content":"hello"}}),
+        super::super::delegates::message(
+            "msg_private-first",
+            2,
+            json!({"type":"text","text":"private"}),
+            10,
+        ),
+    ];
+    log(&w, files[0], &raw);
+    let plan = |n, tags: &[&str]| {
+        let mut p = window(&id, n, n);
+        p["thread"]["runCount"] = json!(2);
+        p["recentRuns"][0]["providerInstanceId"] = json!("claudeAgent");
+        p["items"] = json!(
+            tags.iter()
+                .map(|tag| item(
+                    n,
+                    "claudeAgent",
+                    "assistant_message",
+                    &format!("msg_private-{tag}%3Atext%3A0")
+                ))
+                .collect::<Vec<_>>()
+        );
+        p
+    };
+    let first = plan(1, &["first"]);
+    import(&w, &ids, &first, &files[..1], "2");
+    raw.extend(
+        super::super::delegates::transcript()
+            .into_iter()
+            .filter(|v| v["message"]["content"][0]["type"] != "tool_use"),
+    );
+    log(&w, files[0], &raw);
+    log(
+        &w,
+        files[1],
+        &super::super::delegates::call("one", "private-seg", 12, 19),
+    );
+    let mut second = plan(2, &["a", "b"]);
+    second["recentRuns"][0]["compactionFileIndex"] = json!(1);
+    let result = import(&w, &ids, &second, &files, "2");
+    assert_eq!(result["turns"][0]["compactions"], 1);
+    assert_eq!(result["turns"][0]["missing_compactions"], 0);
+    let held = progress(&w, &id);
+    assert_eq!(held["sources"].as_object().unwrap().len(), 2);
+    log(&w, "replacement.jsonl", &raw);
+    let err = failure(t3(
+        &w,
+        &ids,
+        &first,
+        &["replacement.jsonl"],
+        Some(("1", "2")),
+        None,
+    ));
+    assert_eq!(err["code"], "checkpoint_scope_changed");
+    assert_eq!(progress(&w, &id), held);
+}

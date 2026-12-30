@@ -105,6 +105,7 @@ impl Book {
                     s.year_month.clone(),
                     s.range,
                     s.sources.clone(),
+                    s.auxiliary_sources.clone(),
                 )
             };
             if !intent
@@ -170,6 +171,22 @@ impl Entry {
 
     pub fn has(&self, id: &str) -> bool {
         self.segments().any(|s| s.run_id == id)
+    }
+
+    // An ended owner may refresh an existing interval, including the
+    // unconfirmed segment of an interrupted transaction. Never give it
+    // a new launch or take back a placeholder resolved on a different Run.
+    pub(super) fn can_replay(&self, id: &str, month: &str, range: Bounds) -> bool {
+        self.scope.adapter == Adapter::T3
+            && self.segments().any(|s| {
+                s.run_id == id
+                    && s.year_month == month
+                    && s.range.contains(range)
+                    && s.reassigned
+                        .range(range.first..=range.last)
+                        .next()
+                        .is_none()
+            })
     }
 
     fn verify_record(&self, id: &str, raw: &str) -> Result<(), &'static str> {
@@ -289,6 +306,11 @@ impl Batch<'_> {
             .segments
             .get(index)
             .ok_or_else(|| error(self.cli, "checkpoint_replay_required"))?;
+        if crate::run_has_ended(held)
+            && !entry.can_replay(&segment.run_id, &segment.year_month, segment.range)
+        {
+            return Err(unsupported(self.cli));
+        }
         entry
             .verify_record(&segment.run_id, held)
             .map_err(|code| error(self.cli, code))?;

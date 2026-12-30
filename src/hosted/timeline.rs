@@ -568,6 +568,7 @@ impl Plan {
 #[derive(Default)]
 struct Checked {
     sources: checkpoint::Sources,
+    auxiliary: checkpoint::Sources,
     held: HashMap<String, EventEnvelope>,
     tasks: std::collections::BTreeSet<String>,
     events: Vec<EventEnvelope>,
@@ -853,10 +854,25 @@ impl Reader<'_> {
             .map_err(|r| r.error(self.cli))?;
         if self.checkpoint {
             if crate::run_has_ended(self.held) {
-                return Err(checkpoint::unsupported(self.cli));
+                checkpoint::require_replay(
+                    self.target,
+                    checkpoint::Bounds {
+                        first: p.from_ordinal,
+                        last: p.to_ordinal,
+                    },
+                    self.cli,
+                )?;
             }
+            // A file used as a transcript keeps that role even if another
+            // launch also references it as a diagnostic input.
+            let primary: HashSet<_> = runs.values().filter_map(|r| r.file_index).collect();
             for (i, raw) in logs {
-                checkpoint::observe(&mut checked.sources, &files[i], &raw, self.cli)?;
+                let sources = if primary.contains(&i) {
+                    &mut checked.sources
+                } else {
+                    &mut checked.auxiliary
+                };
+                checkpoint::observe(sources, &files[i], &raw, self.cli)?;
             }
         }
         Ok(checked)
@@ -1180,13 +1196,11 @@ impl Input {
                     last: p.to_ordinal,
                 };
                 window.sources.extend(checked.sources.clone());
+                window.sources.extend(checked.auxiliary.clone());
                 let gaps = checked.turns.iter().filter_map(checkpoint_gap).collect();
-                window.segments.push(checkpoint::Segment::new(
-                    target,
-                    range,
-                    &checked.sources,
-                    gaps,
-                ));
+                let mut segment = checkpoint::Segment::new(target, range, &checked.sources, gaps);
+                segment.auxiliary_sources = checked.auxiliary.keys().cloned().collect();
+                window.segments.push(segment);
             }
             Some(checkpoint::Batch::review(
                 cli,
@@ -1248,6 +1262,7 @@ impl Input {
                                 .map_err(|e| Reason::claim(e).error(cli))?;
                                 if &locked.selection != choices[i]
                                     || locked.sources != planned[i].sources
+                                    || locked.auxiliary != planned[i].auxiliary
                                 {
                                     return Err(stale(cli));
                                 }
@@ -1315,6 +1330,8 @@ impl Input {
 }
 
 fn checkpoint_gap(turn: &Value) -> Option<checkpoint::Gap> {
+    // A poll which returned "running" is resolved. Only the still-open
+    // execution or a genuinely unresolved result keeps the launch pending.
     let tools = &turn["native_tools"];
     let pending_tools = tools["pending"].as_u64().unwrap_or_default();
     let reason = if turn["coverage"] == "missing" {
@@ -1323,7 +1340,10 @@ fn checkpoint_gap(turn: &Value) -> Option<checkpoint::Gap> {
         "checkpoint_unsupported"
     } else if turn["coverage"] != "turn" {
         "partial_t3_turn"
-    } else if pending_tools != 0 || tools["attempts"] != tools["confirmed"] {
+    } else if pending_tools != 0
+        || tools["unknown"].as_u64().unwrap_or_default() != 0
+        || tools["conflicts"].as_u64().unwrap_or_default() != 0
+    {
         "pending_tool_result"
     } else if turn["gap_reasons"]
         .as_array()
@@ -1338,4 +1358,17 @@ fn checkpoint_gap(turn: &Value) -> Option<checkpoint::Gap> {
         reason: reason.to_owned(),
         pending_tools,
     })
+}
+
+#[test]
+fn checkpoint_returned_polls_do_not_mask_missing_or_uncertain_results() {
+    for reason in ["pending", "unknown", "conflicts"] {
+        let mut turn = json!({"ordinal":1, "runtime_id":CODEX, "coverage":"turn",
+            "native_tools":{"attempts":3, "confirmed":1, "nonterminal_polls":1,
+                "pending":0, "unknown":0, "conflicts":0}});
+        turn["native_tools"][reason] = json!(1);
+        let gap = checkpoint_gap(&turn).unwrap();
+        assert_eq!(gap.reason, "pending_tool_result");
+        assert_eq!(gap.pending_tools, u64::from(reason == "pending"));
+    }
 }
