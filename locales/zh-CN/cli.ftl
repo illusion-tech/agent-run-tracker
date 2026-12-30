@@ -1,3 +1,13 @@
+preflight-start = 工作树空闲。仅在获准记录后启动新 Run。
+preflight-resume = 发现可续跑的候选 Run。请先核实原始回执和会话连续性。
+preflight-owner = 沿用此 Run 前请核实归属和会话。
+preflight-occupied = 工作树已占用。独立工作请使用另一工作树。
+preflight-cleanup = Run 已结束。执行 run clear-ended 前请核实归属和终态记录。
+preflight-handoff = 交接待完成。恢复前请核对原始释放凭据和接手方。
+preflight-deferred = 执行 run finalize 前请核对延后记录和来源读取权限。
+preflight-stop = 请停止采集并先核实所列问题。
+preflight-earlier = 待收尾 Run
+preflight-advisory = 预检不授予操作权限。写入时仍须重新核对目标和 Run。
 locate-hint = 请核对授权目录与会话身份，必要时手动确认 --file。
 initialized = 已初始化 art 配置文件 { $path }
 data-repo = 数据仓

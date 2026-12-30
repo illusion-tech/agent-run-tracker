@@ -61,6 +61,8 @@ mod validate;
 mod validate_base;
 #[path = "cli_workflow/work_items.rs"]
 mod work_items;
+#[path = "cli_workflow/workflow_preflight.rs"]
+mod workflow_preflight;
 #[path = "cli_workflow/zcode.rs"]
 mod zcode;
 

@@ -2061,6 +2061,63 @@ fn workflow_defer_requires_a_linked_work_item_before_releasing_the_run() {
 /// pointer; once the session stops, `finalize` imports the ranges again
 /// with `--finalize` and ends the Run as complete.
 #[test]
+fn preflight_distinguishes_previous_deferrals_from_an_interrupted_defer() {
+    let cli = Cli::new();
+    let (run, _) = cli.start();
+    let pointer = cli.root.join(".git/art/active-run.json");
+    let original = fs::read(&pointer).unwrap();
+    let file = cli.write(&[
+        api("A-req", "2026-12-08T09:59:58.000Z"),
+        reply("A", "A-req", "2026-12-08T10:00:00.000Z"),
+    ]);
+    cli.ingest(&file, None);
+    let out = cli.defer(&["--until-ms", &(T + 2500).to_string()]);
+    assert!(out.status.success(), "{out:?}");
+    let receipt = cli.deferred_record(&run);
+    let bytes = fs::read(&receipt).unwrap();
+    let args = [
+        "preflight",
+        "--harness",
+        "anthropic/claude-code/desktop",
+        "--task",
+        "gh:illusion-tech/demo#1",
+    ];
+    let report = super::workflow_preflight::without_opens(&[Path::new(&file)], || cli.json(&args));
+    fs::remove_file(&file).unwrap();
+    assert_eq!(cli.json(&args), report);
+    assert_eq!(report["decision"], "review_deferred", "{report}");
+    assert_eq!(report["pointer"]["state"], "idle");
+    assert_eq!(report["deferred"]["matches"][0]["run_id"], run);
+    assert!(!report.to_string().contains("session.jsonl"));
+    assert_eq!(
+        cli.json(&[&args[..4], &["gh:illusion-tech/demo#2"]].concat())["decision"],
+        "start"
+    );
+    fs::write(&pointer, original).unwrap();
+    assert_eq!(cli.json(&args)["reasons"][0], "deferred_pointer_overlap");
+    fs::remove_file(&pointer).unwrap();
+    cli.start();
+    let current = cli.json(&args);
+    assert_eq!(current["decision"], "verify_owner");
+    assert_eq!(current["deferred"]["matches"][0]["run_id"], run);
+    assert_eq!(fs::read(&receipt).unwrap(), bytes);
+    let mut foreign: Value = serde_json::from_slice(&bytes).unwrap();
+    foreign["data_repo"] = json!(cli.root.join("private-foreign"));
+    fs::write(&receipt, foreign.to_string()).unwrap();
+    let skipped = cli.json(&args);
+    assert_eq!(skipped["deferred"], json!({"matches":[],"unverified":0}));
+    assert!(!skipped.to_string().contains("private-foreign"));
+    foreign["data_repo"] = json!("private-relative");
+    fs::write(&receipt, foreign.to_string()).unwrap();
+    assert_eq!(cli.json(&args)["reasons"][0], "deferred_unverified");
+    fs::write(&receipt, b"{").unwrap();
+    let damaged = cli.json(&args);
+    assert_eq!(damaged["decision"], "stop");
+    assert_eq!(damaged["deferred"]["unverified"], 1);
+    assert_eq!(fs::read(&receipt).unwrap(), b"{");
+}
+
+#[test]
 fn a_deferred_run_is_closed_once_its_session_stops() {
     let cli = Cli::new();
     let routes = workflow(

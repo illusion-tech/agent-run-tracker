@@ -9,6 +9,11 @@ are described on their GitHub Release pages.
 
 ### Highlights
 
+- **Check where to record before starting** (#203). Run
+  `art --json --data-repo "$data" --repo "$repo" preflight --task "$task" --harness "$harness" --runtime "$runtime"`
+  to check the destination, local release pin, readers and current Run offline.
+  A conflicting worktree pointer stops the check before ART opens records.
+  Check the decision and verify ownership before continuing a saved Run.
 - **Query the CLI and handle partial failures** (#204). Run
   `art --json describe run end` or name another command to inspect its
   arguments, mode-specific results and side effects offline. JSON failures include a

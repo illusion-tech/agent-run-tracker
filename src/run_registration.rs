@@ -240,6 +240,41 @@ struct Ticket {
     length: usize,
 }
 
+/// Only check the prepared ticket's shape and binding. Confirming the
+/// selection itself requires the original private evidence in `transfer`.
+pub(super) fn valid_ticket(pending: &serde_json::Value, old: &ActiveRun, contents: &str) -> bool {
+    let Ok(ticket) = serde_json::from_value::<Ticket>(pending.clone()) else {
+        return false;
+    };
+    let next = ticket.next;
+    ticket.selection.strip_prefix("sel_").is_some_and(|s| {
+        s.len() == 64
+            && s.bytes()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    }) && next.data_repo == old.data_repo
+        && next.repo == old.repo
+        && next.run_id != old.run_id
+        && validate_run_id(&next.run_id).is_ok()
+        && validate_year_month(&next.year_month).is_ok()
+        && next.year_month == utc_year_month(next.started_at_ms)
+        && ticket
+            .base
+            .as_deref()
+            .is_none_or(agent_run_tracker::commit_oid::is_full_oid)
+        && named(&next.harness_version)
+        && harness_violation(&next.harness_id).is_none()
+        && next.declared_root_runtime.as_ref().is_none_or(|r| {
+            agent_run_registry::runtimes().is_ok_and(|ids| ids.check(&r.runtime_id).is_ok())
+                && r.runtime_version
+                    .as_deref()
+                    .is_none_or(agent_run_tracker::adapters::preview::valid_version)
+        })
+        && ticket.length > 0
+        && contents
+            .get(..ticket.length)
+            .is_some_and(|s| ticket.length == contents.len() || s.ends_with('\n'))
+}
+
 fn selection(scope: &impl Serialize) -> String {
     format!(
         "sel_{}",
@@ -596,6 +631,11 @@ mod tests {
                 assert_eq!(state.active, old);
                 assert!(load_active_run(&tree).is_err());
                 assert!(agent_run_tracker::config::clear_active_run(&tree).is_err());
+                assert!(valid_ticket(
+                    state.pending_handoff.as_ref().unwrap(),
+                    &old,
+                    &before
+                ));
                 let ticket: Ticket =
                     serde_json::from_value(state.pending_handoff.unwrap()).unwrap();
                 assert_eq!(ticket.selection, key);

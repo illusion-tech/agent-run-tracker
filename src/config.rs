@@ -170,7 +170,12 @@ fn read_active_run(path: &Path) -> Result<Option<ActiveRun>, String> {
     }
 }
 
-fn read_state(path: &Path) -> Result<Option<ActiveState>, String> {
+/// Read a worktree pointer at a previously resolved location without
+/// opening its data repository or taking the writer lock.
+///
+/// # Errors
+/// Returns a diagnostic for an unreadable or malformed pointer.
+pub fn read_state(path: &Path) -> Result<Option<ActiveState>, String> {
     // 只有路径确实不存在才是空闲。不可读文件、目录和悬空链接均不得覆盖。
     match fs::symlink_metadata(path) {
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),

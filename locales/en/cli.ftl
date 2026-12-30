@@ -1,3 +1,13 @@
+preflight-start = Worktree idle. Start a new Run only if tracking is authorized.
+preflight-resume = Possible continuation. Verify the original receipt and session before resuming.
+preflight-owner = Verify the owner and session before continuing this Run.
+preflight-occupied = Worktree occupied. Use a separate worktree for independent work.
+preflight-cleanup = Run ended. Verify its owner and terminal record before run clear-ended.
+preflight-handoff = Handoff pending. Check the original release evidence and recipient before recovery.
+preflight-deferred = Review the deferred Run and source authorization before run finalize.
+preflight-stop = Stop tracking and verify the reported conditions first.
+preflight-earlier = Deferred Run
+preflight-advisory = This check grants no permission. Recheck the destination and Run at write time.
 locate-hint = Verify the authorized directory and session identity. Specify --file manually if needed.
 initialized = Initialized art config: { $path }
 data-repo = data_repo

@@ -532,7 +532,9 @@ On failure the last object with `diagnostic_version: 1` gives `phase`,
 ## Recover a lost receipt
 
 Use the original worktree, saved Run ID, month, dataset and data root.
-Read `art --json run status` and [verify the saved Run](#recover-a-saved-run).
+[Check the workflow](../SKILL.md#check-the-workflow) before reading
+`art --json run status`. Status can open the pointer's own destination.
+Only inspect an authorized destination. [Verify the saved Run](#recover-a-saved-run).
 The next Run can have the same month, task and destination.
 
 1. Check whether the requested result is already in the original file.

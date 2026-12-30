@@ -59,6 +59,20 @@ and month where supported.
 Verify any end before clearing its matching pointer. Avoid an unguarded
 retry if another executor could have taken over.
 
+### Worktree preflight
+
+The [workflow preflight](cli-design.md#workflow-preflight) adds a read-only
+command with its own `preflight_schema_version`. Existing commands retain
+their destination rules, pin policy and validation behavior. No event, cache
+or config migration is needed. A historical Run may be readable yet lack
+the runtime or task evidence needed to recommend a continuation.
+
+Probe `art --json describe preflight` on the installed binary. ART 0.12.1
+lacks this command. On older builds verify the pointer's destination locally
+before using `run status`, which can follow that pointer even with explicit
+global flags. Check the dataset declaration, work item, build, readers and
+deferred records separately. Pause tracking when any binding is uncertain.
+
 ### Offline workflow discovery
 
 [Workflow queries](cli-design.md#check-a-workflow-offline) add
