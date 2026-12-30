@@ -82,7 +82,7 @@ fn delegate(run: &str, thread: (&str, &str)) -> Value {
     })
 }
 
-fn message(id: &str, second: u32, content: Value, input: u64) -> Value {
+pub(super) fn message(id: &str, second: u32, content: Value, input: u64) -> Value {
     json!({"type":"assistant", "uuid":format!("private-{id}-{second}"), "parentUuid":"private-x",
         "sessionId":"private-cc", "version":"2.1.358",
         "timestamp":format!("2026-12-04T02:00:{second:02}Z"),
@@ -98,7 +98,7 @@ fn boundary(uuid: &str, second: u32) -> Value {
         "timestamp":format!("2026-12-04T02:00:{second:02}Z")})
 }
 
-fn transcript() -> Vec<Value> {
+pub(super) fn transcript() -> Vec<Value> {
     vec![
         json!({"type":"user", "uuid":"private-seg", "parentUuid":null, "sessionId":"private-cc",
             "version":"2.1.358", "timestamp":"2026-12-04T02:00:00Z",
@@ -125,7 +125,7 @@ fn transcript() -> Vec<Value> {
     ]
 }
 
-fn call(id: &str, root: &str, from: u32, to: u32) -> [Value; 2] {
+pub(super) fn call(id: &str, root: &str, from: u32, to: u32) -> [Value; 2] {
     let row = |uuid: String, parent: Value, second: u32, body: Value| {
         let mut attachment = json!({"type":"model_call", "source":"compact"});
         attachment

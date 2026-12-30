@@ -297,13 +297,22 @@ interval.
    explicit record ordinals. For T3 use `ingest t3` with pages or a v5
    timeline. For example, keep `--checkpoint 1 60` while selecting 1–35
    and then 31–60. Keep the host projection private. The plan alone
-   cannot create progress.
+   cannot create progress. Keep the primary transcript for each owner.
+   Bind a new Claude compaction or Antigravity ACP log only with explicit
+   authorization and a fresh preview. A separately verified child on the
+   same T3 root uses its own delegation and selection. Its work cannot
+   advance the root's launch range.
 4. After an interruption, check that the previous writer has stopped.
    If `in_flight` is present, preview **all** its segments in order,
-   including those already committed. Reuse the verified Runs. Check
-   `unconfirmed` and the gaps on each confirmed interval. Replay a
+   including those already committed. Reuse the verified Runs and the
+   original auxiliary bindings. Include ended T3 owners in that replay.
+   They can refresh recorded launches only. Their end declarations stay
+   intact. Check `unconfirmed` and the gaps on each confirmed interval. Replay a
    pending tool's selection after its result arrives. Recheck a running
-   T3 turn after it closes. Never fill a missing launch from another task.
+   T3 turn after it closes, even if ordinary late ingestion already
+   appended the records. A returned Code Mode poll needs no additional
+   result once the script has finished. Never fill a missing launch from
+   another task.
 5. Only with renewed access to the same files, pass one
    `--checkpoint-source FILE` per native file to both `run readiness` and
    `run end --require-ready`. Confirm the actual work boundary. A changed

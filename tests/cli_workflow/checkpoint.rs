@@ -1,6 +1,9 @@
 //! Cross-process recovery driven only by synthetic, explicitly selected files.
 use super::*;
 
+#[path = "checkpoint_recovery.rs"]
+mod recovery;
+
 // Unlike the minimal timeline fixture, include a timestamp on each request.
 fn timed(n: usize) -> String {
     codex_log(n).replace(
@@ -846,6 +849,8 @@ fn checkpoint_capabilities_do_not_promise_completion_for_other_readers() {
         let contract = &source["checkpoint"];
         assert_eq!(contract["schema_version"], 1, "{caps}");
         assert_eq!(contract["complete_with_verified_sources"], complete);
+        assert_eq!(contract["ended_owner_replay"], harness == T3);
+        assert_eq!(contract["batch_auxiliary_logs"], harness == T3 && !complete);
     }
     let incompatible = success(command(
         &w,

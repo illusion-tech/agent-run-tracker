@@ -1423,7 +1423,6 @@ impl Import {
         let stats = target
             .append_with(
                 |txn| {
-                    crate::checkpoint::guard(&target, txn.contents(), cli)?;
                     if !crate::run_has_ended(txn.contents())
                         && let Some(dir) = &common
                         && crate::deferred::exists(dir, &target.id).map_err(CliError::Validation)?
@@ -1460,6 +1459,24 @@ impl Import {
                     if &batch.selection != expected {
                         return Err(stale(cli));
                     }
+                    // The binding checks the delegation, Run, member and
+                    // selection. Never grant an exception from --agent-ref alone.
+                    let launch = &guard.launch;
+                    let child_root = if launch.agent_ref.starts_with("child-") {
+                        launch
+                            .delegation
+                            .as_ref()
+                            .map(|d| d.parent_host_thread_id.as_str())
+                            .or_else(|| {
+                                launch
+                                    .native_delegation
+                                    .as_ref()
+                                    .map(|_| launch.host_thread_id.as_str())
+                            })
+                    } else {
+                        None
+                    };
+                    crate::checkpoint::guard_hosted(&target, txn.contents(), cli, child_root)?;
                     if let Some(diag) = &output.codex
                         && let Some(anchor) = &diag.source_anchor
                         && let others = txn.records_with_anchor(CODEX_DESKTOP, anchor)?

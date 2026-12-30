@@ -69,16 +69,49 @@ pub(crate) fn unsupported(cli: &GlobalOpts) -> CliError {
     error(cli, "checkpoint_unsupported")
 }
 
-// An import into an open, checkpointed Run cannot switch back to
-// unreviewed writes. Keep the existing late-import path for ended Runs.
+// An open root cannot switch back to an import outside its checkpoint.
+// Ended Runs retain the ordinary late-import path.
 pub(crate) fn guard(target: &RunTarget, contents: &str, cli: &GlobalOpts) -> Result<(), CliError> {
-    if !crate::run_has_ended(contents)
-        && journal::load(&journal::path(&target.root, &target.repo), cli)?
-            .entries
-            .iter()
-            .any(|e| e.has(&target.id))
+    guard_hosted(target, contents, cli, None)
+}
+
+/// Only a separately bound child of the checkpoint's own T3 thread may
+/// write between batches. It cannot advance its parent's launch coverage.
+pub(super) fn guard_hosted(
+    target: &RunTarget,
+    contents: &str,
+    cli: &GlobalOpts,
+    child_root: Option<&str>,
+) -> Result<(), CliError> {
+    if crate::run_has_ended(contents) {
+        return Ok(());
+    }
+    let book = journal::load(&journal::path(&target.root, &target.repo), cli)?;
+    let Some(entry) = book.entries.iter().find(|e| e.has(&target.id)) else {
+        return Ok(());
+    };
+    if entry.scope.adapter != Adapter::T3
+        || child_root.is_none_or(|root| content_digest(root) != entry.scope.source_id)
     {
         return Err(error(cli, "checkpoint_scope_changed"));
+    }
+    entry
+        .verify_runs(&target.root, &target.repo)
+        .map_err(|code| error(cli, code))
+}
+
+pub(crate) fn require_replay(
+    target: &RunTarget,
+    range: Bounds,
+    cli: &GlobalOpts,
+) -> Result<(), CliError> {
+    let book = journal::load(&journal::path(&target.root, &target.repo), cli)?;
+    if !book
+        .entries
+        .iter()
+        .any(|e| e.can_replay(&target.id, &target.month, range))
+    {
+        return Err(unsupported(cli));
     }
     Ok(())
 }
@@ -273,7 +306,11 @@ pub(crate) struct Segment {
     pub run_id: String,
     pub year_month: String,
     pub range: Bounds,
+    // The primary transcript fixes ownership. Diagnostic inputs are
+    // explicitly selected for a batch and need not exist in earlier ones.
     pub sources: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub auxiliary_sources: BTreeSet<String>,
     pub gaps: Vec<Gap>,
     // A missing header can later be resolved on a new Run. The original
     // interval stays visible without claiming ownership of that launch.
@@ -288,6 +325,7 @@ impl Segment {
             year_month: target.month.clone(),
             range,
             sources: sources.keys().cloned().collect(),
+            auxiliary_sources: BTreeSet::new(),
             gaps,
             reassigned: BTreeSet::new(),
         }

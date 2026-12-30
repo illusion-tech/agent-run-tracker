@@ -2334,8 +2334,18 @@ the original owners and normal event deduplication, including when a Run
 committed just before the process exited. Before resuming or declaring a
 complete end, ART checks that each owner's JSONL still contains its
 committed prefix and that later task links stay within scope. Other
-owners can link commits or finish independently. The journal checksum detects
-accidental damage. It provides no authorization.
+owners can link commits or finish independently. An ended T3 owner can
+replay a range within one of its recorded segments, including a segment
+of the interrupted batch. Replaying never rewrites a Run's declaration
+or reclaims a launch assigned elsewhere.
+
+Each segment distinguishes primary source keys from optional diagnostic
+keys. The primary keys stay fixed per owner. A committed batch adds all
+of its fingerprints to the collection, even when a later batch omits an
+auxiliary file. Replaying an interrupted batch still requires the same
+inputs in the same roles. Separately bound child imports use their own
+evidence and cannot advance the root thread's launch intervals. The
+journal checksum detects accidental damage. It provides no authorization.
 
 #### Local draft receipts
 
