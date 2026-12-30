@@ -389,7 +389,7 @@ impl TelemetryDb {
     ) -> Result<Vec<RunInfo>, String> {
         let mut stmt = self
             .conn
-            .prepare(
+            .prepare_cached(
                 "SELECT r.run_id, (SELECT group_concat(t.task_id, ',' ORDER BY t.task_id)
                                    FROM run_tasks t WHERE t.run_id = r.run_id),
                         r.role, r.status, r.coverage, r.coverage_reason,
