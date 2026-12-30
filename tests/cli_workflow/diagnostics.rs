@@ -492,6 +492,27 @@ fn describe_ignores_broken_config_git_and_log_paths_and_keeps_private_errors_pri
             .contains(&json!("end"))
     );
     assert_eq!(describe(&["run", "list"])["result"]["format"], "array");
+    for name in ["shelve", "abandon", "resume", "drafts"] {
+        let draft = describe(&["run", name]);
+        assert_eq!(
+            draft["constraints"],
+            json!([{"requires_explicit":["data_repo","repo"]}])
+        );
+        let effects = &draft["effects"];
+        assert_eq!(effects["network"], "none");
+        if name == "drafts" {
+            assert_eq!(effects["writes"], json!([]));
+        } else {
+            assert_eq!(effects["writes_if"]["present"], "expect_selection");
+            assert_eq!(
+                effects["writes"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("records")),
+                name == "resume"
+            );
+        }
+    }
     let report = describe(&["report", "summary"]);
     for (id, scope) in [
         ("json", json!([])),

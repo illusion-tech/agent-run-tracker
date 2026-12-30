@@ -751,8 +751,8 @@ installed binary, even if a different release wrote the data.
   Run IDs omits `--expect-selection` and writes no records. A publication
   preview can read the network. A real publication may update a branch, a
   pull request and auto-merge. Capabilities grant no permission to use them.
-  `local_state` includes pending and deferred records, transaction locks and
-  the local claims cache. Both `sync pr` and a non-preview `sync links`
+  `local_state` includes draft receipts, pending and deferred records,
+  transaction locks and the local claims cache. Both `sync pr` and a non-preview `sync links`
   can create local lock files even when the operation fails. `links` names
   the per-task link records written by `sync links`.
   `sources` includes input files such as the cohort of `report compare`.
@@ -1191,8 +1191,11 @@ preview. Review `run_id`, `year_month`, `disposition` (`shelved` or
 original events. `commits` and `requests` count commit links and request
 completion events. `pending_imports`, `pending_requests` and `pending_tools`
 describe this worktree's import records. These counts do not establish
-coverage. Keep the entire `selection` private. A changed selection needs
-a new review. Confirmation returns `preview: false` and `released: true`.
+coverage. Keep the entire `selection` private. On `draft_selection_changed`
+(`retry: "preview"`), preview again and review the new selection.
+On `retry: "verify_target"`, check the pointer, receipt and matching
+original records before any further write.
+Release confirmation returns `preview: false` and `released: true`.
 Verify that the pointer is idle before starting another Run.
 
 `run drafts` verifies and lists local receipts for this dataset and

@@ -46,6 +46,17 @@ fn refused(out: Output, code: &str) {
     assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
     let err = String::from_utf8(out.stderr).unwrap();
     assert!(err.contains(code), "{err:?} expected {code}");
+    let expected = match code {
+        "draft_selection_changed" => "preview",
+        "draft_record_changed"
+        | "draft_pending_changed"
+        | "draft_target_mismatch"
+        | "run_is_draft" => "verify_target",
+        _ => return,
+    };
+    let failure: Value = serde_json::from_str(&err).unwrap();
+    assert_eq!(failure["code"], code, "{failure}");
+    assert_eq!(failure["retry"], expected, "{failure}");
 }
 
 fn summary(w: &Workspace) -> Value {
@@ -330,6 +341,10 @@ fn confirmation_requires_an_explicit_destination_and_the_worktree_lock() {
     let original = fs::read(&file).unwrap();
     let args = ["shelve", "--expect-run", &id];
     let key = selection(&w, &args);
+    for name in ["shelve", "abandon"] {
+        let row = run(&w, &[name, "--expect-run", &id]);
+        crate::diagnostics::check_receipt(&["run", name], &[], &row);
+    }
     refused(
         w.command(&w.tree)
             .env("ART_REPO", "demo")
@@ -349,7 +364,11 @@ fn confirmation_requires_an_explicit_destination_and_the_worktree_lock() {
     assert_eq!(fs::read(w.pointer()).unwrap(), pointer);
     assert_eq!(fs::read(&file).unwrap(), original);
     assert_eq!(run(&w, &["drafts"])["drafts"], json!([]));
-    success(confirmed(&w, &args, &key));
+    let shelved = success(confirmed(&w, &args, &key));
+    crate::diagnostics::check_receipt(&["run", "shelve"], &["expect_selection"], &shelved);
+    crate::diagnostics::check_receipt(&["run", "drafts"], &[], &run(&w, &["drafts"]));
+    let resumed = apply(&w, &["resume", "--run", &id, "--task", &work_item("one")]);
+    crate::diagnostics::check_receipt(&["run", "resume"], &["expect_selection"], &resumed);
 }
 
 #[test]
