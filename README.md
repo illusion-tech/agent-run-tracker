@@ -113,19 +113,19 @@ example and change the query.
 
 | Question | Query |
 | --- | --- |
-| How long did each Run take? | [`report runs`](docs/cli-design.md#run-details-within-a-work-item) with `--incomplete` after the ID |
-| Where did the tokens and cost go? | [`report breakdown`](docs/cli-design.md#work-item-breakdown) by role, model, harness, runtime or agent |
-| Who performed each request or tool call? | [`report task`](docs/cli-design.md#member-attribution-and-corrections) with `--members` after the ID |
+| Which Runs have incomplete coverage? | [`report runs`](docs/cli/details.md#run-details-within-a-work-item) with `--incomplete` after the ID |
+| Where did the tokens and cost go? | [`report breakdown`](docs/cli/coverage.md#work-item-breakdown) by role, model, harness, runtime or agent |
+| Who performed each request or tool call? | [`report task`](docs/cli/members.md#member-attribution-and-corrections) with `--members` after the ID |
 
 For scripts, use `art --json`, check the [exit code][exit] and inspect
-[`metric_coverage`](docs/cli-design.md#effective-coverage). A successful
+[`metric_coverage`](docs/cli/coverage.md#effective-coverage). A successful
 query can return `null` for an unknown total. Use `--compact` for a short
-[report][reports]. You can also [compare similar work items](docs/cli-design.md#comparing-work-items).
+[report][reports]. You can also [compare similar work items](docs/cli/compare.md#comparing-work-items).
 
 To inspect the installed CLI offline, run
-[`art --json describe run end`](docs/cli-design.md#offline-command-description)
+[`art --json describe run end`](docs/cli/preflight.md#offline-command-description)
 or supply another command path. If a write fails, check the
-[diagnostic](docs/cli-design.md#json-streams-and-failures) on stderr for
+[diagnostic](docs/cli/diagnostics.md#json-streams-and-failures) on stderr for
 completed steps and retry guidance.
 
 ## Use it in your project
@@ -153,56 +153,66 @@ GitHub repository the `widget` records belong to:
 }
 ```
 
-ART never creates this file for you. Without it, `art run start` fails with
-`dataset_undeclared`.
-
-Then make the directory your default data repository. Use an absolute path. This
-replaces any defaults you already have:
-
-```sh
-art init --data-repo /path/to/agent-runs --repo widget
-```
-
 ### Record a Run
 
-Run these commands in a Git worktree of your project. A worktree can have only
-one active Run, so use a separate worktree for parallel work.
+Set the approved data directory in a POSIX shell in the project worktree. The helper keeps your defaults unchanged. Use the same shell throughout.
 
-1. Start the Run, then open a **new** Claude Code session for the work:
+```sh
+data=/path/to/agent-runs
+task='gh:example/widget#42'
+widget_art() { art --json --data-repo "$data" --repo widget "$@"; }
+widget_art preflight --task "$task" --harness anthropic/claude-code/cli
+```
 
-   ```sh
-   art run start --task 'gh:example/widget#42' --harness anthropic/claude-code/cli
-   ```
+**Start only with authorization and `decision: start`.** Verify the dataset, work item, release pin and reader. Exit 0 can also mean `stop`. For other decisions, [check the worktree][recovery].
 
-2. After each commit, link it to the Run:
+```sh
+widget_art run start --task "$task" --harness anthropic/claude-code/cli
+```
 
-   ```sh
-   art run link-commit
-   ```
+Save `run_id` and `year_month` from the receipt. Open a fresh Claude Code session for this task. Verify and link each commit as you make it. Skip the last line if there is no commit.
 
-3. When the work is done and you have left the session, find its log, usually
-   `~/.claude/projects/<project>/<session ID>.jsonl`. Preview it first, which
-   writes nothing:
+```sh
+run='REPLACE_WITH_RUN_ID'
+month='REPLACE_WITH_YEAR_MONTH'
+widget_art run link-commit --expect-run "$run" --oid "$(git rev-parse HEAD)"
+```
 
-   ```sh
-   art ingest inspect claude-code --file /path/to/session.jsonl --finalize
-   ```
+**Preview the transcript.** After the session closes, confirm permission to read the matching file under `~/.claude/projects/`. Use `--finalize` only once the file will no longer grow.
 
-4. If the number of requests and the model look right, import it. `--finalize`
-   says that the log will not grow any more, so never use it while the session
-   is still open:
+```sh
+log=/path/to/session.jsonl
+widget_art ingest inspect claude-code --file "$log" --finalize --run "$run" --year-month "$month"
+```
 
-   ```sh
-   art ingest claude-code --file /path/to/session.jsonl --finalize
-   ```
+Verify the source, range, model and counts. Require an empty `redaction_violations` list. After import approval, confirm with this preview's `selection`. Preview again if the evidence changes.
 
-5. When the import of every file shows 0 pending requests and 0 pending tools,
-   end the Run and read the report:
+```sh
+selection='REPLACE_WITH_SELECTION'
+widget_art ingest claude-code --file "$log" --finalize --expect-run "$run" --year-month "$month" --expect-selection "$selection"
+widget_art run readiness --run "$run" --year-month "$month"
+```
 
-   ```sh
-   art run end --status succeeded
-   art report task 'gh:example/widget#42'
-   ```
+**End and report.** Check `can_end` and `suggested_declaration`. Even
+with no requests pending, a transcript can lack proof of full coverage.
+If work succeeded and the only gap is `transcript_unrecorded_calls`,
+record the known lower bound.
+
+```sh
+widget_art run end --expect-run "$run" --status succeeded --require-ready \
+  --completeness partial --gap-reason transcript_unrecorded_calls
+```
+
+If `can_declare_complete` is true and you verified all the work, omit
+the continuation and both options on the second line. For any other gap,
+[check the cause](#if-the-run-has-gaps). Keep the original Run ID on retries.
+
+```sh
+widget_art report task "$task" --fields total_runs,total_tokens,metric_coverage.total_tokens
+```
+
+When `total_tokens` is `null`, check `metric_coverage.total_tokens`.
+A `lower_bound` value counts the tokens ART could verify.
 
 ### If the Run has gaps
 
@@ -212,7 +222,7 @@ one active Run, so use a separate worktree for parallel work.
 | Requests or tools are pending | Reimport the same range after results arrive. To close a Claude transcript Run early, use the actual status and `--completeness partial`. Use `--gap-reason pending_tool_result` only for confirmed ranges with just tools pending. Missing responses require `missing_response_records`. |
 | No usage and nothing pending | Use `--completeness partial --gap-reason missing_usage`. See [other end conditions][finish]. |
 | A report says `partial` | Check `art report doctor`. A missing tool outcome can leave the token count exact. |
-| A previous Run is still active | Follow [recovery][recovery] or [hand over the worktree](docs/cli-design.md#hand-off-a-worktree) once the executor releases control. |
+| A previous Run is still active | Follow [recovery][recovery] or [hand over the worktree](docs/cli/runs.md#hand-off-a-worktree) once the executor releases control. |
 
 An authorized agent can follow the [portable Skill][skill] for these steps.
 
@@ -220,11 +230,11 @@ An authorized agent can follow the [portable Skill][skill] for these steps.
 
 | Tool | Log | Import command |
 | --- | --- | --- |
-| T3 Code Desktop | Task timeline and authorized native logs from Codex, Claude Code or Antigravity | [`art ingest t3`](docs/cli-design.md#collect-a-t3-task-across-engines) |
+| T3 Code Desktop | Task timeline and authorized native logs from Codex, Claude Code or Antigravity | [`art ingest t3`](docs/cli/t3.md#collect-a-t3-task-across-engines) |
 | Claude Code | Session transcript | [`art ingest claude-code`](docs/sources/claude_code_transcript.md) |
 | Claude Code | OpenTelemetry logs, instead of the transcript | [`art ingest claude-code-otel`](docs/sources/claude_code_otlp.md) |
 | Claude Code in the cloud, such as a Claude project thread | Session events, read in the session | [`art ingest claude-code-events`](docs/sources/claude_code_session_events.md) |
-| Codex CLI | Event log or [verified process with native response detail](docs/cli-design.md#verified-codex-process-metering) | [`art ingest codex`](docs/sources/codex_cli_jsonl.md) |
+| Codex CLI | Event log or [verified process with native response detail](docs/cli/meter.md#verified-codex-process-metering) | [`art ingest codex`](docs/sources/codex_cli_jsonl.md) |
 | Codex Desktop | Session log | [`art ingest codex`](docs/sources/codex_desktop_jsonl.md) |
 | GitHub Copilot CLI and App | OpenTelemetry file, enabled before the session starts | [`art ingest copilot-otel`](docs/sources/copilot_otel.md) |
 | Antigravity | Local transcript | [`art ingest antigravity`](docs/sources/antigravity_transcript.md) |
@@ -244,31 +254,18 @@ art registry lookup --harness "Codex"
 
 ### Follow one task across engines in T3
 
-Suppose a task starts with Codex, switches to Claude Code, then returns
-to Codex. Keep **three Runs on one work item**. Start a new Run whenever
-the engine, provider instance or native session changes. A model change
-alone in a continuing session can stay in the same Run.
+Codex → Claude Code → Codex means three Runs on one work item.
+Start a Run when the engine, provider instance or native session changes.
+A model switch within one continuous session can stay in the same Run.
 
-1. Check the [entry point and engine](docs/adapters.md#hosting-a-native-engine).
-   This example reads no logs.
-
-   ```sh
-   art --json ingest capabilities --harness t3tools/t3code/desktop --runtime openai/codex
-   ```
-
-2. Preview the [task timeline](docs/cli-design.md#collect-a-t3-task-across-engines)
-   with `art ingest t3` and the authorized native logs. Review the selection
-   before confirming it. Your agent can [collect in batches](skills/agent-run-tracker/references/ingestion.md#long-t3-threads)
-   while the launch records are still available. ART runs no background service.
-3. Use [handoff](docs/cli-design.md#hand-off-a-worktree) after the previous
-   executor releases control. Late results stay with the original Run.
-   For previously unregistered work, [backfill](docs/cli-design.md#register-missed-work)
-   the interval and import its usage separately.
-
-For a running Codex turn, [collect through a completed item](docs/cli-design.md#select-a-codex-turn-from-t3)
-and pick up the rest later. For Antigravity, [ACP receipts](docs/sources/antigravity_transcript.md#steps)
-can identify a response when tool IDs are missing. Check
-[outcomes and retries](docs/cli-design.md#request-outcomes-and-retries) before comparing engines.
+1. Check the [host and runtime](docs/adapters.md#hosting-a-native-engine)
+   with `art --json ingest capabilities --harness t3tools/t3code/desktop --runtime openai/codex`.
+2. [Plan the segments](docs/cli/t3.md#plan-from-host-pages) with
+   `art ingest t3 --pages --plan`. Check gaps and required Runs before
+   importing any authorized native evidence.
+3. For a long task, [save checkpoints](docs/cli/checkpoints.md#resume-a-checkpointed-collection)
+   while launch headers are available. Use `art run checkpoints` to
+   find the unfinished tail. Late results belong to the original Run.
 
 ## Data and privacy
 
@@ -295,12 +292,14 @@ redaction rules.
 
 ## Documentation and help
 
+[Browse by task](docs/README.md) · [Agent workflow](skills/agent-run-tracker/SKILL.md) · [Contribute](AGENTS.md)
+
 | Goal | Guide |
 | --- | --- |
 | Install or upgrade | [Build from a reviewed commit][build] · [Release notes][releases] · [Compatibility and upgrades](docs/compatibility.md) |
 | Configure the CLI | [Commands][cli] · [Settings][config] · [Language][language] (`--lang zh-CN` or `ART_LANG=zh-CN`) |
 | Connect a tool | [Adapter guide](docs/adapters.md) · [Harness, runtime and model IDs](docs/registry.md) |
-| Verify a result | [Independent evidence](docs/cli-design.md#independent-request-evidence) · [Delivery and review](docs/cli-design.md#work-results-and-handoffs) · [Architecture and commit mapping](docs/architecture.md) |
+| Verify a result | [Independent evidence](docs/cli/evidence.md#independent-request-evidence) · [Delivery and review](docs/cli/members.md#work-results-and-handoffs) · [Architecture and commit mapping](docs/architecture.md) |
 
 [Open an issue][issues] with a minimal example. Leave out private logs and credentials.
 
@@ -315,14 +314,14 @@ redaction rules.
 [release]: https://github.com/illusion-tech/agent-run-tracker/releases/tag/v0.13.0
 [releases]: https://github.com/illusion-tech/agent-run-tracker/releases
 [claude]: skills/agent-run-tracker/references/sources/claude_code_transcript.md
-[recovery]: docs/cli-design.md#startup-and-failure-recovery
+[recovery]: docs/cli/worktrees.md#startup-and-failure-recovery
 [skill]: skills/agent-run-tracker/references/installation.md
-[publish]: docs/cli-design.md#publication-art-publish
+[publish]: docs/cli/publish.md#publication-art-publish
 [contract]: https://github.com/illusion-tech/laneflow/blob/main/docs/design/agent-run-telemetry.md
-[exit]: docs/cli-design.md#5-exit-code-contract
-[reports]: docs/cli-design.md#reporting--diagnostics-art-report
-[language]: docs/cli-design.md#display-language
+[exit]: docs/cli/diagnostics.md#5-exit-code-contract
+[reports]: docs/cli/reports.md#reporting--diagnostics-art-report
+[language]: docs/cli/configuration.md#display-language
 [cli]: docs/cli-design.md#4-command-tree
-[config]: docs/cli-design.md#2-global-options--configuration-precedence
+[config]: docs/cli/configuration.md#2-global-options--configuration-precedence
 [build]: skills/agent-run-tracker/SKILL.md#check-or-install-the-cli
 [issues]: https://github.com/illusion-tech/agent-run-tracker/issues

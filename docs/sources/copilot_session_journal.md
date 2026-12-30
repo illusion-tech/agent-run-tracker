@@ -1,13 +1,12 @@
 # `copilot_session_journal` (`src/adapters/copilot_session.rs`, `adapter_version = "copilot-session-0.1"`)
 
+[Source index](../adapters.md#sources) · [Collection steps](../../skills/agent-run-tracker/references/sources/copilot_session_journal.md) · [Identity](identity.md)
+
+**Copilot journal** · One journal paired with previously imported OpenTelemetry records. Only reconciles existing calls. It writes zero events and cannot supply missing tokens.
+
 Reads the journal that GitHub Copilot persists for a session, `events.jsonl`,
 and checks it against the records that [`copilot_otel`](copilot_otel.md)
 imported. It writes no record, so it adds no request, usage or claim.
-
-```sh
-art --json ingest inspect copilot-session --file <events.jsonl>
-art --json ingest copilot-session --file <events.jsonl> --run <RUN_ID>
-```
 
 ## Input
 

@@ -1,9 +1,18 @@
 # `opencode_session_store` (`src/adapters/opencode.rs`, `adapter_version = "opencode-session-store-0.1"`)
 
-Reads the session store that OpenCode keeps on the local machine. The rules rest
-on the source and the official tests of OpenCode v2.5.1 and on the
-[measured store](#measured-coverage). The design is recorded in
-[#78](https://github.com/illusion-tech/agent-run-tracker/issues/78).
+[Source index](../adapters.md#sources) · [Collection steps](../../skills/agent-run-tracker/references/sources/opencode_session_store.md) · [Identity](identity.md) · [Range rules](ranges.md)
+
+**OpenCode** · One SQLite snapshot, session ID and sequence range. A read transaction fixes the store view for one command. A later preview can see more completed records.
+
+[The store](#the-store) ·
+[Recognition and engine](#recognition-and-engine) ·
+[Session](#session) ·
+[Mapping](#mapping) ·
+[Compaction](#compaction) ·
+[Ranges](#ranges)
+
+The reader opens the local SQLite store in one read transaction. Compare
+[measured coverage](#measured-coverage) with the active storage layout.
 
 ## The store
 
@@ -304,32 +313,13 @@ Therefore:
 
 ## Measured coverage
 
-Measured on 2026-12-19 on one Windows x64 machine with OpenCode 2.6.4, in one
-read-only transaction. The sessions were written by 2.0.15 to 2.6.4.
+The Windows sample covered sessions written by OpenCode 2.0.15–2.6.4.
+It contained distinct message layouts and unfinished messages. It had
+no fork, compaction or streaming call. Those cases follow OpenCode's
+projector, compaction and message update logic and are exercised with
+synthetic data. Credential fields do not contribute usage.
 
-| Measure | Count |
-| --- | ---: |
-| Sessions; those with a `parent_id`, with `fork_session_id` | 30; 14, 0 |
-| Messages | 4,038 (assistant 3,393, idle 264, user 187, synthetic 174, system 13, `model-switched` 6, `location-switched` 1, compaction 0) |
-| Assistant messages carrying `tokens` | 3,329 of 3,393 |
-| `finish` values: `stop`, `tool-calls`, `error`, `length`, none | 267, 3,061, 63, 1, 1 |
-| Errors by `error.type`: `provider.transport`, `aborted` | 59, 4 |
-| Tool items, in `session_part` rows / inline `content[]` | 725 / 3,918 |
-| Tool `state.status`: `completed`, `error`, `running` | 4,554, 88, 1 |
-| Tool items carrying a registry `namespace` | 0 of 4,643 |
-| Assistant `time` shapes: `(created, streamed, completed)`, with `firstToken`, without `streamed`, in flight | 2,868, 517, 7, 1 |
-| Messages whose `tokens.input` is below `tokens.cache.read` | every message with a cache read |
-| Messages in both layouts at once | 0 |
-
-An earlier read on 2026-12-13, with v2.5.1, found 30 sessions, 3,561 messages
-and 248 part rows.
-
-The measured store has no fork, no compaction and no `streaming` call. Their
-rules rest on the official implementation (`projector.ts`,
-`SessionMessage.Compaction`, `SessionCompaction`, `message-updater.ts`). The
-schema of 2.6.4 also has `credentialID` on assistant and compaction messages and
-six more tables. The adapter reads none of them, and none holds usage per
-request.
+[Measurement details](https://github.com/illusion-tech/agent-run-tracker/blob/f7610b34a617fa64bf7b5f6515202c27dec15fd5ff3f613a3f8d9f931e9c64ea/docs/sources/opencode_session_store.md#measured-coverage)
 
 ## Ranges
 
@@ -346,7 +336,7 @@ request.
   not settled as `pending_messages`, and all calls they leave out as
   `pending_tools` ([Completion](#completion)).
 
-[Preview](../cli-design.md#preview-identity-and-selection) takes the version
+[Preview](../cli/preview.md#preview-identity-and-selection) takes the version
 from `session_v2.version`. Its `range.first_seq` and `range.last_seq` cover the
 published messages only, without copied history and pending messages.
 
@@ -356,7 +346,7 @@ without any request, such as one of only compactions, gets no gap by itself.
 Declare it:
 
 ```sh
-art run end --status succeeded --completeness partial --gap-reason transcript_unrecorded_calls
+art run end --expect-run "$run" --status succeeded --completeness partial --gap-reason transcript_unrecorded_calls
 ```
 
 ## Coverage proof

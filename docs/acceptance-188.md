@@ -1,9 +1,9 @@
 # Execution attribution acceptance
 
-Use this page to find the regression tests for
-[issue #188](https://github.com/illusion-tech/agent-run-tracker/issues/188).
-For supported inputs see the [adapter guide](adapters.md#hosting-a-native-engine).
-For existing data see the [upgrade guide](compatibility.md).
+Use the tables to find a regression test for a change to [hosted attribution](adapters.md#hosting-a-native-engine),
+[identity](architecture/identity.md) or [metric coverage](cli/coverage.md).
+Run the matching fixture with its negative cases before changing how a
+published observation is interpreted.
 
 ## Reproduce
 
@@ -23,13 +23,8 @@ CLI. Several cases share a fixture.
 ## Verification record
 
 The [original verification record](https://github.com/illusion-tech/agent-run-tracker/blob/4961e4e07bf38fa4861480d12fb49d615e1b835f8c88f5cf3a17b1bff296e011/docs/acceptance-188.md#verification-record)
-preserves the versions, counts and observations at the merge of
-[PR #189](https://github.com/illusion-tech/agent-run-tracker/pull/189).
-For the evidence and limits of each route, see the original checks for
-[launch identity](https://github.com/illusion-tech/agent-run-tracker/blob/4961e4e07bf38fa4861480d12fb49d615e1b835f8c88f5cf3a17b1bff296e011/docs/acceptance-188.md#t3-launch-evidence),
-[guarded Codex ranges](https://github.com/illusion-tech/agent-run-tracker/blob/4961e4e07bf38fa4861480d12fb49d615e1b835f8c88f5cf3a17b1bff296e011/docs/acceptance-188.md#guarded-codex-ranges)
-and [engine switches](https://github.com/illusion-tech/agent-run-tracker/blob/4961e4e07bf38fa4861480d12fb49d615e1b835f8c88f5cf3a17b1bff296e011/docs/acceptance-188.md#engine-switches-on-one-task).
-Use the tables below to test the current checkout.
+preserves the measured versions and evidence boundaries. Use the
+commands above to verify the current checkout.
 
 ## Request, attribution and result checks
 
@@ -98,7 +93,7 @@ earlier snapshot independently.
 | --- | --- | --- |
 | [Tool results](https://github.com/illusion-tech/agent-run-tracker/issues/185) | An unfinished call blocks complete closure. Late results stay with the initiating Run. | `pending_or_ambiguous_native`, `handoff_does_not_move`, `joint_tool_results` |
 | [Metric coverage](https://github.com/illusion-tech/agent-run-tracker/issues/186) | Settling tools keeps 1,000 observed tokens and two observed requests. It cannot establish the exact request count. | `joint_tool_results` |
-| [Work across executors](https://github.com/illusion-tech/agent-run-tracker/issues/187) | A return to the first engine preserves three Runs and two directed handoffs. For pointer changes see the [Run lifecycle](cli-design.md#hand-off-a-worktree). | `joint_return_to_the_first_engine`, `handoff_keeps_unfinished`, `competing_handoffs` |
+| [Work across executors](https://github.com/illusion-tech/agent-run-tracker/issues/187) | A return to the first engine preserves three Runs and two directed handoffs. For pointer changes see the [Run lifecycle](cli/runs.md#hand-off-a-worktree). | `joint_return_to_the_first_engine`, `handoff_keeps_unfinished`, `competing_handoffs` |
 | Independent review | Preserve repair participation after a label withdrawal, later delegation or reassignment. Check verdict time against the first repair. | `a_verdict_reached_before`, `withdrawing_a_repair_label`, `a_repair_link_precludes`, `a_later_delegation_proves`, `a_delegated_planner_still` |
 | Comparison boundaries | Apply inclusive entry and exclusive cutoff. Keep detached evidence visible. | `native_tool_times_bound`, `moving_the_last_output_member` |
 

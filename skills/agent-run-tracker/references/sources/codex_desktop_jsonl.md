@@ -1,5 +1,9 @@
 # Codex Desktop native session JSONL
 
+[Choose a reader](../ingestion.md#choose-a-reader) · [Review the selection](../ingestion.md#inspect-before-writing) · [Finish](../ingestion.md#finish-once)
+
+**Before you begin.** Verify the session header and original ordinals. Use the hosted procedure for T3 and separate authorization for any child.
+
 `art ingest codex` reads `$log`: the native session file of Codex Desktop, for
 `openai/codex/desktop`. It is not the event log of Codex CLI, which has
 [its own page](codex_cli_jsonl.md).
@@ -8,8 +12,8 @@ If `art ingest codex --help` does not list `--from-ordinal`, the build is older
 than `v0.3.0` and does not support this source. It can accept the file and
 import nothing, so update it first.
 
-For T3 Code Desktop use the [hosted procedure](../ingestion.md#hosted-t3-requests)
-with an authorized explicit file. A [T3 turn](../ingestion.md#collect-a-t3-codex-turn)
+For T3 Code Desktop use the [hosted procedure](../t3.md#hosted-t3-requests)
+with an authorized explicit file. A [T3 turn](../t3.md#collect-a-t3-codex-turn)
 uses a host ordinal and a completed item. ART derives the native
 ordinals from the session file. Check for this capability before
 requesting a per-response launch record. The native version
@@ -23,7 +27,7 @@ An environment variable or a matching thread alone cannot identify the
 host's individual requests.
 
 For a T3 native child with two session headers, follow the
-[verified launch procedure](../ingestion.md#other-hosted-launches).
+[verified launch procedure](../t3.md#other-hosted-launches).
 Keep the original prefix and select from the child's inclusive
 `subagent_history_start_ordinal` or later. Do not carry the parent's
 counter into the child or use a direct import for this file.
@@ -56,7 +60,7 @@ art --json --repo "$repo" --data-repo "$data" ingest inspect codex \
 
 ```sh
 art --json --repo "$repo" --data-repo "$data" ingest codex \
-  --run "$run" --year-month "$month" --file "$log" --from-ordinal "$first" --to-ordinal "$last" \
+  --expect-run "$run" --year-month "$month" --file "$log" --from-ordinal "$first" --to-ordinal "$last" \
   --expect-selection "$selection"
 ```
 

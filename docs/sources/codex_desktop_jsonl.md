@@ -1,5 +1,20 @@
 # `codex_desktop_jsonl` (`src/adapters/codex/desktop.rs`, `adapter_version = "codex-desktop-0.1"`)
 
+[Source index](../adapters.md#sources) · [Collection steps](../../skills/agent-run-tracker/references/sources/codex_desktop_jsonl.md) · [Identity](identity.md) · [Range rules](ranges.md)
+
+**Codex Desktop** · Numbered native records, inclusive ordinals. Preserve the original prefix for counter baselines. Reverts and copied history need explicit evidence.
+
+[Input and recognition](#input-and-recognition) ·
+[Session and identity](#session-and-identity) ·
+[Ranges](#ranges) ·
+[Reverted threads](#reverted-threads) ·
+[Sampling and tool evidence](#sampling-and-tool-evidence) ·
+[Mapping](#mapping) ·
+[Usage of a range](#usage-of-a-range) ·
+[Checks before an import](#checks-before-an-import) ·
+[`desktop_usage` records](#desktop_usage-records) ·
+[Privacy](#privacy)
+
 Reads the native session log (rollout) of Codex Desktop, for the harness
 `openai/codex/desktop`. It shares the command `art ingest codex` with
 [`codex_cli_jsonl`](codex_cli_jsonl.md), and the reader tells the two formats
@@ -7,11 +22,6 @@ apart.
 
 The direct reader uses `codex-desktop-tools-1` for tools with a stable native
 join key. Other direct records retain `codex-desktop-0.1`.
-
-```sh
-art --json ingest inspect codex --file "$log" --from-ordinal "$first" --to-ordinal "$last"
-art --json ingest codex --file "$log" --from-ordinal "$first" --to-ordinal "$last"
-```
 
 ## Input and recognition
 
@@ -27,7 +37,7 @@ or renumber it: the prefix supplies the context and the cumulative baseline.
   `-`, does not start with `.` and contains neither a secret-like token nor a
   UUID. A model can have one `provider/` prefix.
 
-[Session lookup](../cli-design.md#locating-a-session) scans the authorized
+[Session lookup](../cli/discovery.md#locating-a-session) scans the authorized
 `sessions/YYYY/MM/DD/*.jsonl` layout for `session_meta.payload.id` or
 `token_usage_record.payload.session_id` on legacy logs. With an explicit
 header session and thread, lookup follows the current thread and verifies
@@ -79,7 +89,7 @@ selected. Give separate Runs disjoint ranges.
 Preview and import report the first and last position of the log, `gap_reasons`,
 `pending_tools` and `incomplete_tail`. For a direct import, check
 [`native_tools`](#pending-tools-and-the-last-line) for the outcome counts.
-[Preview](../cli-design.md#preview-identity-and-selection) also reports the
+[Preview](../cli/preview.md#preview-identity-and-selection) also reports the
 engine, `session_meta.payload.cli_version`, when it is consistent. The top-level
 ordinals describe the entire log. The ordinals under `range` describe the
 complete lines inside the selection, context included. Usage summaries add no
@@ -92,8 +102,8 @@ replace a native anchor. Confirm authorization for the prefix and any
 out-of-range results the reader needs. No T3 directory lookup or unbound
 import is supported. The direct CLI format is a different source.
 
-[Guarded T3 imports](../cli-design.md#guarded-t3-imports) require native
-ordinals and per-request response IDs. A [T3 activity item](../cli-design.md#select-a-codex-turn-from-t3)
+[Guarded T3 imports](../cli/t3.md#guarded-t3-imports) require native
+ordinals and per-request response IDs. A [T3 activity item](../cli/t3.md#select-a-codex-turn-from-t3)
 can identify the root turn in a numbered log with `source=vscode`,
 `thread_source=user` and identical header session and thread IDs.
 The reference version is 0.180.0. Newer stable 0.x versions must pass
@@ -101,7 +111,7 @@ the same structural checks. Interrupted turns retain their observed
 usage and an open tail. Additional evidence has separate version limits.
 Match `assistant_message` to `AgentMessage`, `command_execution` to
 `CommandExecution` or `dynamic_tool` to `McpToolCall` by exact native ID.
-The [T3 timeline](../cli-design.md#collect-a-t3-task-across-engines)
+The [T3 timeline](../cli/t3.md#collect-a-t3-task-across-engines)
 applies the same checks independently to each Codex launch. With
 `ingest t3 --pages`, bind one completed local `itemId` per measured
 launch. Reuse a named source for the same native file across separate
@@ -120,9 +130,9 @@ See [guarded tool joins](#guarded-tool-joins) for calls between requests.
 ### Inherited native child history
 
 Use the full numbered file and an independently verified
-[version 1 launch](../cli-design.md#import-a-verified-launch). Check for
+[version 1 launch](../cli/launches.md#import-a-verified-launch). Check for
 `guarded_import.native_child_history` first. On builds advertising
-[workflow discovery](../cli-design.md#check-a-workflow-offline), check
+[workflow discovery](../cli/discovery.md#check-a-workflow-offline), check
 `inherited-history` on the T3 Codex source. The `native-child` row
 alone covers the single-header case. A parent's completed
 `SubAgentActivity` item of kind `started` can establish a delegation
@@ -206,10 +216,10 @@ The client may have fallen back to the turn model before recording this
 choice. ART's own fallback cannot establish a sampling choice. An
 unrecognized runtime version leaves both evidence layers unknown.
 The response ID identifies a possible join and says nothing about the
-executing model. See [independent request evidence](../cli-design.md#independent-request-evidence)
+executing model. See [independent request evidence](../cli/evidence.md#independent-request-evidence)
 for provider receipts. Direct imports and their native labels are unchanged.
 
-On a verified thread, the separate [outcome evidence procedure](../cli-design.md#request-outcomes-and-retries)
+On a verified thread, the separate [outcome evidence procedure](../cli/evidence.md#request-outcomes-and-retries)
 accepts an authorized projection of a native call and its attempts.
 Use a stable call ID within the original instance, session and thread.
 A rollback can reuse an ordinal and a copied record can move to another
@@ -362,7 +372,7 @@ on one import path.
 
 ### Checkpoint boundaries
 
-[Checkpointed collection](../cli-design.md#resume-a-checkpointed-collection)
+[Checkpointed collection](../cli/checkpoints.md#resume-a-checkpointed-collection)
 requires explicit inclusive record bounds on each direct import.
 Sparse ordinals and an incomplete last record leave a gap. The final
 window checks the authorized interval for matching `task_started` and
@@ -471,7 +481,7 @@ Neither `last_token_usage` nor `thread_token_usage` adds a second charge.
 The adapter looks for the response in the **whole file** before applying
 the range. A marker with no usable ID may describe retention without a
 model call and adds no gap. If a selected marker has a nonblank ID with
-no matching record, check the [workflow](../cli-design.md#check-a-workflow-offline).
+no matching record, check the [workflow](../cli/discovery.md#check-a-workflow-offline).
 
 - A T3 launch with a single header (v1) or a revert (v3) rejects the
   selection with `evidence_request_count_mismatch`. Preview again when
@@ -509,13 +519,10 @@ and 0.178.0-alpha.5. Each of ten matched compactions increased
 readings, the latter counter matched the sum of distinct responses excluding
 the matched compactions, including in a thread with eight compactions.
 Markers without a matching response were excluded from this check.
-We tested them separately with Codex CLI 0.179.0 and the
-[loopback setup](codex_cli_jsonl.md#context-compaction). A remote compaction
-completed [without usage](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/codex-api/src/sse/responses.rs#L1106-L1148).
-The CLI installed the summary and wrote its ID but
-[no usage record](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/core/src/session/mod.rs#L6514-L6527).
-The cumulative reading stayed at 25,211. The two ordinary responses supplied
-28,336 tokens in all, a lower bound on the work.
+A compaction can install a summary without emitting a usage record.
+The [loopback check](codex_cli_jsonl.md#context-compaction) reproduced
+this behavior. Keep the observed response total as a lower bound until
+the missing usage is verified.
 
 ## Checks before an import
 

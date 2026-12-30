@@ -1,5 +1,9 @@
 # Codex CLI event JSONL
 
+[Choose a reader](../ingestion.md#choose-a-reader) · [Review the selection](../ingestion.md#inspect-before-writing) · [Finish](../ingestion.md#finish-once)
+
+**Before you begin.** Match the execution ID to this invocation. Keep native process metering separate from ordinary replay.
+
 `art ingest codex` reads `$log`: the JSONL events of one `codex exec` or
 `exec resume`, with `turn.completed` and item events. A native session file of
 Codex Desktop has [its own page](codex_desktop_jsonl.md).
@@ -28,7 +32,7 @@ and are refused here.
 
 ```sh
 art --json --repo "$repo" --data-repo "$data" ingest codex \
-  --run "$run" --year-month "$month" --file "$log" --execution-id "$exec" \
+  --expect-run "$run" --year-month "$month" --file "$log" --execution-id "$exec" \
   --expect-selection "$selection"
 ```
 

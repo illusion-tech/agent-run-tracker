@@ -1,5 +1,9 @@
 # GitHub Copilot OTel logs
 
+[Choose a reader](../ingestion.md#choose-a-reader) · [Review the selection](../ingestion.md#inspect-before-writing) · [Finish](../ingestion.md#finish-once)
+
+**Before you begin.** Select the session explicitly and check pending calls before reimporting. Never mix hook installation with an import.
+
 `art ingest copilot-otel` reads `$log`: the JSON-lines file that GitHub
 Copilot's local OpenTelemetry file exporter writes, for the CLI and the App.
 
@@ -80,14 +84,11 @@ runs a single round:
 art --json copilot watch --file "$log" --run "$run" --once
 ```
 
-Use the same release of `art` for every round of a file, in hooks and scheduled
-rounds too. ART 0.9.1 drops what later releases add to the private state of the
-watcher, and requests that Copilot then adds to a rotated file can be lost
-without a warning. To upgrade, stop the running watchers of the old release,
-upgrade the `art` that each hook and scheduled round runs, and only then run the
-first round of the new one. A hook that ART installed runs the `art` on the
-`PATH`. If two releases have already taken turns, import the rotated files into
-the same Run with `art ingest copilot-otel`.
+Use a single ART release for the watcher, hooks and scheduled rounds.
+Before upgrading, stop existing watchers and verify which `art` each
+hook resolves on `PATH`. An older reader can discard private rotation
+state. If mixed versions ran, reconcile rotated files against the
+original Run before resuming.
 
 A round succeeds without importing anything until a request of the session has
 finished. Tools that finished earlier are imported with it.

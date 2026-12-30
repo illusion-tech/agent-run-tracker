@@ -1,62 +1,75 @@
 ---
 name: art-governance
-description: "Contributor governance for agent-run-tracker: Conventional Commits, paired canonical Harness/Model and optional Agent-Run trailers, PR review threads, files to change together, local verification, and release preparation."
+description: Prepare ART Issues, commits, pull requests and releases. Check attribution, compatibility, paired documentation, local verification and review replies.
 ---
 
-# ART Governance
+# ART governance
 
-Use this skill when creating Issues, writing commits, opening PRs, addressing review feedback, preparing a release, or changing CLI, schema, registry or adapter behavior in `agent-run-tracker`.
+Start with [AGENTS.md](../../../AGENTS.md) for the reading order, consent
+and privacy rules. If recording is enabled, follow
+[art-telemetry](../art-telemetry/SKILL.md) before substantive Issue or PR work.
 
-## Issue and PR Workflow
+## Issue and PR workflow
 
-- Default to one Issue per PR. Use `Closes #<issue>` in the PR body and `Refs: #<issue>` in commit trailers. A release PR needs no Issue.
-- Keep scope narrow and document out-of-scope items, verification results, and compatibility impact in the PR description.
-- When addressing PR review feedback:
-  - Reply directly on **every** handled review thread citing the fix commit SHA and exact change.
-  - Leave threads open so the reviewer can re-verify and resolve them.
+Default to one Issue per PR. Put `Closes #<issue>` in the PR body and
+`Refs: #<issue>` in the commit. A release PR needs no Issue.
 
-## Commit Convention
+Explain the user-visible effect, scope exclusions, compatibility impact
+and what was actually tested. Reply on **every** handled review thread with
+the fix commit SHA and exact change. Leave it open for the reviewer to
+verify and resolve.
 
-Use Conventional Commits (e.g., `feat(pricing): ...`, `fix(store): ...`, `docs(governance): ...`).
+## Commit convention
 
-- Do **not** use `Co-authored-by` or `Made-with:` for AI tools or models (human co-authors remain allowed above `Refs:`).
-- `art --json registry check` verifies **only** that two strings are exact registered canonical IDs; it does **not** prove which harness or model actually ran in the session.
-- Append paired `Harness:` and `Model:` trailers **only** when both actual session identities are independently evidenced **and** pass `registry check`:
+Use Conventional Commits. Human co-authors may appear above `Refs:`.
+Never use `Co-authored-by` or `Made-with:` for an AI tool or model.
+Keep volatile metrics such as tokens, latency, cost and `Effort:` out of Git.
 
-```sh
-art --json registry check --harness <publisher/product/surface> --model <lab/model>
-```
+1. Establish the actual session surface and model independently.
+2. Check both spellings with the released registry.
+
+   ```sh
+   art --json registry check --harness "$harness" --model "$model"
+   ```
+
+3. Include both trailers only if the evidence and exact checks succeed.
+   The registry proves spelling alone. If either identity is uncertain or
+   unregistered, omit both and `Agent-Run:`. Identify the gap in the PR or
+   receipt. Never substitute a family, directory or UI label.
+4. Add the optional Run trailer only for work genuinely recorded with
+   repository consent. Verify and link each such commit by full original ID.
 
 ```text
-<type>[optional scope]: <concise summary>
+<type>[optional scope]: <summary>
 
-<body: why, contract change, compatibility impact>
+<reason and compatibility impact>
 
-Harness: <canonical harness ID>
-Model: <canonical model ID>
-Agent-Run: <optional: run_<26-char lowercase Crockford Base32 ULID>>
+Harness: <publisher/product/surface>
+Model: <lab/model>
+Agent-Run: <run_id>
 Refs: #<issue>
 ```
 
-- If either actual identity is unavailable/uncertain or an observed model is not yet in the released registry, **omit the entire `Harness:` / `Model:` pair** (and omit `Agent-Run:` from the commit trailer rather than inventing a `Model:`). Never substitute a nearby brand, UI label, family name, or directory name; record which field was unknown or unregistered in the PR description/receipt instead.
-- `Agent-Run:` is optional and used only when the commit genuinely belongs to a Run and telemetry is enabled for the session: local `art.telemetry.enabled` is `true`, or the `AGENTS.md` fresh-clone fallback gave a confirmed `true` (see `.agents/skills/art-telemetry/SKILL.md`).
-- Never record volatile aggregates (tokens, latency, cost, or `Effort:`) in commit messages.
+## Compatibility and synchronization
 
-## Compatibility and Synchronization
+Check the [upgrade guide](../../../docs/compatibility.md) separately for
+historical reads, new writes and validation. Keep the following together
+in the same PR whenever the corresponding behavior changes. Review
+all affected reference pages and portable instructions for every change.
 
-`agent-run-tracker` and `agent-run-registry` are published crates with real downstream data repositories:
+| Change | Update and verify |
+| --- | --- |
+| CLI, JSON or schema | [Command reference](../../../docs/cli-design.md), [architecture](../../../docs/architecture.md), diagnostics and both CLI locales |
+| Reader or host workflow | [Source contract and index](../../../docs/adapters.md), portable source instructions, capability and replay tests |
+| Identifiers or prices | [Registration evidence](../../../docs/registry.md), embedded data and registry tests |
+| User workflow or upgrade | [Portable Skill](../../../skills/agent-run-tracker/SKILL.md), affected examples, compatibility guide and [release notes](../../../CHANGELOG.md) |
 
-- Follow `docs/compatibility.md`: distinguish read-only reporting/cache compatibility for historical records from write-time and `art validate` checks.
-- When a PR changes CLI behavior, schemas, registries, pricelists, or adapters, update these in the same PR:
-  - `docs/` (normative docs, `docs/sources/`, `docs/registry.md`, `docs/compatibility.md`)
-  - `locales/en/` and `locales/zh-CN/` (for any user-facing CLI text)
-  - `skills/agent-run-tracker/` (the portable end-user Skill)
-  - `CHANGELOG.md` (when user-visible behavior or upgrade steps change)
-- Keep `.agents/skills/` as the sole copy of repo-internal skills; do not duplicate into tool-specific directories.
+Keep internal policy in `.agents/skills/`. Check relative links after
+moving a section. Verify that a copied portable Skill works on its own.
 
-## Local Verification
+## Local verification
 
-Run these checks before opening or updating a PR:
+Before opening or updating a PR, run the workspace checks.
 
 ```sh
 cargo fmt --all -- --check
@@ -64,21 +77,35 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
 ```
 
-When dependencies or `Cargo.lock` change, also verify:
+If a dependency or `Cargo.lock` changes, also run
+`cargo-deny --locked check advisories`. For a release, test note extraction
+with `bash .github/scripts/release_test.sh` and check both packages
+using [the workflow's packaging function](../../../.github/scripts/release.sh).
 
-```sh
-cargo-deny --locked check advisories
-```
+## Preparing a release
 
-## Preparing a Release
+1. Compare all merged PRs against the last public tag. Set the workspace
+   version and exact `agent-run-registry` requirement in `Cargo.toml`.
+   Refresh `Cargo.lock` and check the dependency diff.
+2. Rename the `## Unreleased` changelog section to `## <version>`. In **Highlights** describe
+   what users can do. In **Upgrading** describe the steps they must take.
+   Keep detailed contracts in the reference pages. Keep prior notes
+   accessible from the release history.
+3. Find the old version in both READMEs, the registry README and the
+   portable Skill. Update installation pins and verify examples. Keep
+   historical version limits only where they still affect a decision.
+   Follow the registry rules for any data refresh.
+4. The PR runs candidate builds and assembly. Merging the version to
+   `main` starts [Release](../../../.github/workflows/release.yml).
+   The `release` environment needs separate maintainer approval before
+   publishing either crate, the tag or the GitHub Release.
+5. Verify both crates on crates.io, the tag and the Release against the
+   landed commit. For every workflow target, verify both archives,
+   `SHA256SUMS` and the build provenance attestations.
+6. Resume a partial publication on the **same run and commit**. A version
+   cannot be uploaded twice. If the commit cannot ship, fix the problem
+   and release the next patch of both crates.
 
-Merging a new workspace version to `main` starts `.github/workflows/release.yml`, which waits for a maintainer's approval in the `release` environment and then publishes both crates, the tag and the GitHub Release. The release PR contains:
-
-1. **Version**: `[workspace.package].version` and the `agent-run-registry` requirement in `Cargo.toml`, then `Cargo.lock`.
-2. **Changelog**: rename `## Unreleased` to `## <version>` and edit it for readers of the release notes: "Highlights" says what users can do, and "Upgrading" says what they must do or check. Compare it with every merged PR since the last tag, so that nothing visible to users is missing. Rules and field lists belong in `docs/`.
-3. **Pinned versions in text**: `README.md`, `README.zh-CN.md`, and `skills/agent-run-tracker/` (find them with `git grep -nF "<old version>"`).
-4. **Registries and prices**, when they are refreshed: follow `docs/registry.md`.
-
-Approving the release PR does not approve the release. After the workflow has run, check the release at the commit that landed on `main`: both crates on crates.io, the tag, two archives for each target in `release.yml`, `SHA256SUMS`, and the build provenance attestations. If publishing stopped halfway, resume the same workflow run on the same commit. crates.io never takes a version twice, so if that commit cannot be released as it is, fix the cause and release the next patch version of both crates.
-
-Only then move the pin in the data repository (`art-version.json`), in a PR of its own. Until then, do not publish records that only the new release can validate.
+Move `art-version.json` in a separate data repository PR only after
+verification. Until the validator supports them, keep records using new
+formats out of shared data.

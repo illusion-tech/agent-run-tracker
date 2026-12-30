@@ -1,5 +1,9 @@
 # Claude Code session events
 
+[Choose a reader](../ingestion.md#choose-a-reader) · [Review the selection](../ingestion.md#inspect-before-writing) · [Finish](../ingestion.md#finish-once)
+
+**Before you begin.** Collect complete pages and check the preceding cumulative reading before selecting turns.
+
 `art ingest claude-code-events` reads `$events`: a file with the events of a
 Claude Code cloud session, such as the thread of a Claude project. Use it when
 the session runs in the cloud and leaves no transcript on the disk of its
@@ -57,7 +61,7 @@ null, set `$end` to it and add `--until-ms "$end"` to both commands.
 art --json --repo "$repo" --data-repo "$data" ingest inspect claude-code-events \
   --run "$run" --year-month "$month" --file "$events" --since-ms "$start"
 art --json --repo "$repo" --data-repo "$data" ingest claude-code-events \
-  --run "$run" --year-month "$month" --file "$events" --since-ms "$start" \
+  --expect-run "$run" --year-month "$month" --file "$events" --since-ms "$start" \
   --expect-selection "$selection"
 ```
 
@@ -128,7 +132,7 @@ so that each has its own usage.
 2. In the next turn of the session, save the events again into the same path,
    list the turns of the Run with its end, and import them with
    `--run "$run_id"`, `$start` and `$end`.
-3. Delete the files.
+3. Remove only the private export copies you created, following the agreed retention policy.
 
 If the session gets no further turn, another session of the same user can read
 its events and do step 2. `art run defer` and `--finalize` do not take this
@@ -137,6 +141,5 @@ source.
 The totals of a Run are never exact. ART adds the coverage gap
 `transcript_unrecorded_calls` itself. `unseparated_turn_usage` marks a turn with
 a compaction or a subagent: reports count only what the main loop used in it, as
-a lower bound. Neither needs any action. Before you share the records, move the
-ART version that the data repository checks with to 0.11.0 or later: earlier
-validators reject the source.
+a lower bound. Check that the data repository validator accepts session
+events before sharing.

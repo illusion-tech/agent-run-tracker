@@ -1,5 +1,9 @@
 # OpenCode session store
 
+[Choose a reader](../ingestion.md#choose-a-reader) · [Review the selection](../ingestion.md#inspect-before-writing) · [Finish](../ingestion.md#finish-once)
+
+**Before you begin.** Check the session, sequence range and any inherited history. Repeat the preview if the live store changes.
+
 `art ingest opencode` reads `$store`: the SQLite database in which OpenCode
 keeps every session of the user, `<data-dir>/opencode.db`. It opens the file
 read-only. Keep the file private.
@@ -23,7 +27,7 @@ art --json --repo "$repo" --data-repo "$data" ingest inspect opencode \
 
 ```sh
 art --json --repo "$repo" --data-repo "$data" ingest opencode \
-  --run "$run" --year-month "$month" --file "$store" --source-anchor "$session" --from-seq "$first" --to-seq "$last" \
+  --expect-run "$run" --year-month "$month" --file "$store" --source-anchor "$session" --from-seq "$first" --to-seq "$last" \
   --expect-selection "$selection"
 ```
 
@@ -50,7 +54,7 @@ requests of this source. If the range has no request at all, such as one of only
 compactions, declare the gap yourself:
 
 ```sh
-art run end --expect-run "$run" --status succeeded --completeness partial --gap-reason transcript_unrecorded_calls
+art run end --expect-run "$run" --require-ready --status succeeded --completeness partial --gap-reason transcript_unrecorded_calls
 ```
 
 If `run end --help` lacks `--expect-run`, follow the

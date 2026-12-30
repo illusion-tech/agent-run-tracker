@@ -1,8 +1,11 @@
 # `zcode_session_store` (`src/adapters/zcode.rs`, `adapter_version = "zcode-session-store-0.1"`)
 
-Reads the usage tables of the session store that ZCode keeps on the local
-machine. The design is recorded in
-[#48](https://github.com/illusion-tech/agent-run-tracker/issues/48).
+[Source index](../adapters.md#sources) · [Collection steps](../../skills/agent-run-tracker/references/sources/zcode_session_store.md) · [Identity](identity.md) · [Range rules](ranges.md)
+
+**ZCode** · A session in the local SQLite usage store, bounded by time. Completed requests and turn summaries can disagree. Keep coverage and queue time separate.
+
+The reader uses the local usage tables. Keep the session and database
+identity fixed when collecting late results.
 
 ## The store
 
@@ -285,49 +288,14 @@ coverage, because nothing states that the total of a turn is complete either.
 
 ## Measured coverage
 
-Measured on 2026-12-11 on one Windows machine with Desktop 4.2.0 and engine
-0.18.4. The stores hold 205 sessions written by engines 0.16.3 to 0.18.4, with
-request rows from 2026-10-14 on. The rows come from several reads on that day,
-so their totals differ; "later read" marks the rows of one common read.
+The Windows sample covered engines 0.16.3–0.18.4. Counts agreed in
+711 completed turns but token sums agreed in only 695. Keep the
+request-level evidence and the reconciliation gap. The separate
+conversation store was used to check timing only. It showed that
+permission waits and waits for a slot can overlap. The reader uses
+neither that store nor a guessed reason for waiting.
 
-| Measure | Count |
-| --- | ---: |
-| Sessions; subagent children, and those with request rows | 205; 97, 41 |
-| Requests, of which `completed`, `cancelled`, `error` | 15,665; 15,571, 61, 33 |
-| Requests that ended `cancelled` or `error` with a token count above zero | 0 |
-| Requests that ended `completed` with every token count zero | 4, all with the `finish_reason` `other`, a column that is not read |
-| Title calls, compactions, other requests | 45, 13, 15,596 |
-| Requests with no `turn_id` (later read) | 0 |
-| Logical requests; those with more than one row or an `attempt_index` above zero | 15,623; 0 |
-| Request rows whose `duration_ms` is their span | all |
-| Rows with cache creation above zero | 0 |
-| Rows with reasoning tokens above zero | 838, all `LongCat-2.5` |
-| Time from the prompt to the first request of a turn: median, longest | 50 ms, 8.2 s |
-| Tool calls, of which `completed`, `error`, still running | 17,810; 17,429, 380, 1 |
-| Tool call IDs; those in more than one row or session | 17,765; 0 |
-| Calls that ended `error` with `tool_cancelled`; rows with status `cancelled` | 43; 0 |
-| Tool rows stating `stream_recovery_interrupted_tool` (later read) | 0 |
-| Completed tool calls whose `duration_ms` is their span | 0 of 17,449 |
-| Completed calls whose start, `time_to_first_output_ms` before `completed_at`, equals the execution start in the conversation store (later read) | 17,789 of 17,789 |
-| Completed calls with `time_to_first_output_ms` absent or below `duration_ms` (later read) | 5, all tools of an MCP server |
-| Calls that ended in an error with that column below `duration_ms`, and with both zero (later read) | 285, and 99 |
-| Error rows with both zero whose execution window in the conversation store is empty (later read) | 99 of 99 |
-| Wait from issue to start: median, 90th percentile | 12 ms, 63 ms |
-| `AskUserQuestion` at the median: running time, wait | 5 ms, 44 s |
-| Calls that waited more than 10 s, in the two sessions with permission prompts | 53 of 847 |
-| `Agent` calls that waited for their subagent | 19 of 39 |
-| Requests and tool calls of an ended turn that end after it | 45 title calls, and no other |
-| Calls before whose start another request started after the latest completed one had ended | 2,364 of 17,820, longest interval 43 hours |
-| Turns, of which `completed`, `cancelled`, `error` | 824; 704, 99, 21 |
-| Completed turns whose request count equals their rows, compactions counted (later read) | 711 of 711 |
-| Completed turns whose input and output sums equal their rows (later read) | 695 of 711 |
-| Completed turns whose tool count equals their rows (later read) | 711 of 711 |
-| Completed turns that hold a compaction, and those equal to their rows (later read) | 13; 12 |
-
-The conversation store served only to check the times. The adapter does not read
-it. It also showed that a permission wait cannot be told from a wait for a slot:
-one call without a prompt of its own, issued 4 ms after an approved call, waited
-15.6 s beside the 15.5 s of that call.
+[Measurement details](https://github.com/illusion-tech/agent-run-tracker/blob/f7610b34a617fa64bf7b5f6515202c27dec15fd5ff3f613a3f8d9f931e9c64ea/docs/sources/zcode_session_store.md#measured-coverage)
 
 ## Ranges
 
@@ -356,7 +324,7 @@ one call without a prompt of its own, issued 4 ms after an approved call, waited
   ([Completion](#completion)). They need no declaration at `art run end`,
   because the totals of the Run are lower bounds in any case.
 
-[Preview](../cli-design.md#preview-identity-and-selection) takes the version
+[Preview](../cli/preview.md#preview-identity-and-selection) takes the version
 from `session.version`. Its first and last turn bounds are the start points of
 the units that publish records.
 

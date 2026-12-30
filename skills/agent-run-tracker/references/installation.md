@@ -6,15 +6,59 @@ needs no Cargo dependency.
 
 ## Choose a matching checkout
 
-Pair the Skill from `v0.13.0` with `art 0.13.0`, or take both from the same
-reviewed commit. To install the CLI, follow
-[Check or install the CLI](../SKILL.md#check-or-install-the-cli). If you built
-it from a verified checkout, reuse that checkout as `$src`.
+Pair the Skill from `v0.13.0` with `art 0.13.0` or take both from the
+same reviewed commit. Check the project's pin before installing anything.
+Get the commit from the [release notes](https://github.com/illusion-tech/agent-run-tracker/releases/tag/v0.13.0).
+A source checkout requires Git with SHA-256 support.
 
-Otherwise, use a Git that supports SHA-256. Set `$rev` to the full commit ID in
-the [release notes](https://github.com/illusion-tech/agent-run-tracker/releases/tag/v0.13.0),
-or to another approved commit that contains the Skill. Set `$src` to a new
-absolute checkout path outside your project and data repository.
+## Install a prebuilt binary
+
+Download or install only with authorization, and do not replace an existing
+executable without permission. Each GitHub Release attaches binaries that the
+release workflow built from the release commit. GitHub attests each archive
+and the executable in it, which proves where a binary came from.
+
+```sh
+cargo binstall --strategies crate-meta-data agent-run-tracker@0.13.0
+```
+
+ART officially supports Linux and Windows. Releases include binaries for
+Linux (`x86_64` and `aarch64`, glibc 2.35 or later) and Windows (`x86_64`).
+The command installs only the attached executable. It fails on other targets
+or before the release is public. Without `--strategies`, it may build from
+source instead. It checks no attestation, so verify the installed file
+against the pinned commit `$commit`.
+
+```sh
+gh attestation verify "$(command -v art)" --repo illusion-tech/agent-run-tracker \
+  --signer-workflow illusion-tech/agent-run-tracker/.github/workflows/release.yml \
+  --source-digest "$commit"
+```
+
+In PowerShell, pass `(Get-Command art).Source` as the file. The command reads
+the attestation from GitHub, so `gh` must be installed and logged in. If it
+cannot run, the match is not confirmed. A verified executable reports `source`
+`git` and that commit, so it also matches by the rules above.
+
+## Install from source
+
+On macOS, you can try a source build with the user's permission. ART
+provides no prebuilt binaries, routine CI checks or compatibility
+guarantees for that platform.
+
+From crates.io:
+
+```sh
+cargo install agent-run-tracker --version 0.13.0 --locked
+art --version
+```
+
+A crates.io package records no source commit because of
+[Cargo's SHA-256 Git limitation](https://github.com/rust-lang/cargo/issues/14942).
+If the project requires a reviewed commit, build that commit with Cargo and a
+Git that supports SHA-256. Set `$rev` to the approved full commit ID and
+`$src` to a new absolute checkout path outside the business and data
+repositories. Stop on any error.
 
 ```sh
 git clone --no-checkout https://github.com/illusion-tech/agent-run-tracker.git "$src"
@@ -22,9 +66,20 @@ git -C "$src" switch --detach "$rev"
 git -C "$src" rev-parse HEAD
 ```
 
-Stop if any command fails or the printed ID differs from `$rev`.
+Build only if the printed ID equals `$rev`:
+
+```sh
+cargo install --locked --path "$src"
+art --version
+```
+
+Check that the installed binary is on `PATH` and reports the expected version.
 
 ## Direct installation in any Git project
+
+If you installed a binary, use the [checkout commands](#install-from-source)
+to obtain the matching Skill. Verify `$rev` and stop before `cargo install`.
+Reuse a source checkout only after verifying its commit.
 
 Copy the entire `skills/agent-run-tracker` directory from the checkout into a
 skill directory that your agent reads. In a POSIX shell, with `$skills` set to

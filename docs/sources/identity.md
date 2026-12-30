@@ -1,14 +1,19 @@
 # Identity mapping
 
-This page states how each source fills the identity model of [architecture
-section 6](../architecture.md#6-identity-and-write-model-schema-v3). The
-[index of sources](../adapters.md#sources) states how each one selects a Run.
+Use the [identity model](../architecture/execution.md#6-identity-and-write-model-schema-v3)
+to check three different things before replaying a source.
+
+- The **source anchor** identifies the upstream session or stream.
+- The **record identity** distinguishes records within that source.
+- The **counter identity** groups cumulative readings for delta calculation.
+
+The [source index](../adapters.md#sources) covers how to select a Run.
 
 The execution surface and runtime declaration have independent identities.
-The [root declaration](../architecture.md#root-runtime-declarations) is a
+The [root declaration](../architecture/execution.md#root-runtime-declarations) is a
 Run-local fact. It does not change any source anchor, record key or counter
 in this table. Previewing the same native file under a host grants no new
-ownership claim. A [hosted request](../architecture.md#hosted-request-evidence)
+ownership claim. A [hosted request](../architecture/execution.md#hosted-request-evidence)
 keeps the native record key and has a separate, Run-scoped binding. For Codex
 the binding claims the thread-scoped response and reserves the alternate
 CLI thread meter. A suspected overlap must be resolved before adding work.
@@ -38,7 +43,7 @@ transcript.
 
 Keep the provider and instance in the private session identity. Reuse that
 identity when returning to a native session after another executor's Run.
-The [registration receipt](../cli-design.md#run-identity-and-clocks) binds
+The [registration receipt](../cli/runs.md#run-identity-and-clocks) binds
 control or a historical selection. It leaves native request keys,
 initiating tools, attribution and cumulative counter baselines unchanged.
 Use the original Run and original range when a result arrives late.
