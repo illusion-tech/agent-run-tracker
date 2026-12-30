@@ -419,57 +419,69 @@ fn window(id: &str, first: usize, last: usize) -> Value {
     p
 }
 
+fn checkpoint_page(
+    w: &Workspace,
+    id: &str,
+    first: usize,
+    last: usize,
+    count: usize,
+    bound: &str,
+    key: Option<&str>,
+) -> Output {
+    use std::{io::Write, process::Stdio};
+    let visible = count.saturating_sub(49).max(1);
+    let mut page = window(id, visible, count);
+    for r in page["recentRuns"].as_array_mut().unwrap() {
+        r.as_object_mut().unwrap().remove("fileIndex");
+    }
+    assert_eq!(page["recentRuns"].as_array().unwrap().len(), count.min(50));
+    let input = json!({"schema_version":1,"fromOrdinal":first,"toOrdinal":last,
+        "pages":[{"thread":page["thread"],"recentRuns":page["recentRuns"],"items":page["items"]}],
+        "bindings":(first.max(visible)..=last).map(|n|json!({"ordinal":n,"driverKind":"codex","source":"cx",
+        "sessionId":"private-session-shared",
+        "itemId":format!("turn-item:provider:codex:native-item:msg_private-codex-{n:04}")})).collect::<Vec<_>>()});
+    let mut cmd = w.command(&w.tree);
+    cmd.args(["--repo", "demo", "--data-repo"])
+        .arg(&w.data)
+        .args([
+            "ingest",
+            "t3",
+            "--pages",
+            "--run",
+            id,
+            "--year-month",
+            MONTH,
+            "--source",
+            "cx",
+            FILES[0],
+            "--checkpoint",
+            "1",
+            bound,
+        ]);
+    if let Some(key) = key {
+        cmd.args(["--expect-selection", key]);
+    }
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.to_string().as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
 #[test]
 fn checkpoint_60_launches_in_50_header_windows_equal_one_shot() {
-    use std::{io::Write, process::Stdio};
     let (w, id) = started("checkpoint-windows");
     let (control, other) = started("checkpoint-all");
-    let import = |first: usize, last: usize, count: usize, key: Option<&str>| {
-        let visible = count.saturating_sub(49).max(1);
-        let mut page = window(&id, visible, count);
-        for r in page["recentRuns"].as_array_mut().unwrap() {
-            r.as_object_mut().unwrap().remove("fileIndex");
-        }
-        assert_eq!(page["recentRuns"].as_array().unwrap().len(), count.min(50));
-        let input = json!({"schema_version":1,"fromOrdinal":first,"toOrdinal":last,
-            "pages":[{"thread":page["thread"],"recentRuns":page["recentRuns"],"items":page["items"]}],
-            "bindings":(first.max(visible)..=last).map(|n|json!({"ordinal":n,"driverKind":"codex","source":"cx",
-            "sessionId":"private-session-shared",
-            "itemId":format!("turn-item:provider:codex:native-item:msg_private-codex-{n:04}")})).collect::<Vec<_>>()});
-        let mut cmd = w.command(&w.tree);
-        cmd.args(["--repo", "demo", "--data-repo"])
-            .arg(&w.data)
-            .args([
-                "ingest",
-                "t3",
-                "--pages",
-                "--run",
-                &id,
-                "--year-month",
-                MONTH,
-                "--source",
-                "cx",
-                FILES[0],
-                "--checkpoint",
-                "1",
-                "60",
-            ]);
-        if let Some(key) = key {
-            cmd.args(["--expect-selection", key]);
-        }
-        let mut child = cmd
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(input.to_string().as_bytes())
-            .unwrap();
-        success(child.wait_with_output().unwrap())
+    let import = |first, last, count, key: Option<&str>| {
+        success(checkpoint_page(&w, &id, first, last, count, "60", key))
     };
     for (first, last) in [(1, 35), (31, 60)] {
         fs::write(w.tree.join(FILES[0]), history(last)).unwrap();

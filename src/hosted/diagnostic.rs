@@ -196,6 +196,14 @@ pub(super) fn page_target_error(error: CliError, cli: &GlobalOpts) -> CliError {
 }
 
 pub(super) fn page_write_error(error: CliError, cli: &GlobalOpts) -> CliError {
+    // A prepared checkpoint already carries a path-free recovery message
+    // and a receipt. Keep both when applying the pages error code.
+    if let CliError::Detailed(WriteError::Runtime(_), ref fields) = error
+        && fields["steps"]["intent"] == "completed"
+        && fields["code"].is_null()
+    {
+        return error.coded("host_write_failed");
+    }
     if matches!(error, CliError::Validation(_)) {
         return Reason::Held.error(cli);
     }

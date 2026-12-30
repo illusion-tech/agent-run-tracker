@@ -275,6 +275,7 @@ checkpoint-run-changed = Run 文件与已确认的记录不一致。请核对并
 checkpoint-replay = 请重新预览原批次或剩余的 T3 分段。若启动记录已过期，可预览整个批次之后的窗口，并核对待补区间。
 checkpoint-unsupported = 请在已关联工作项且尚未结束的 Run 上预览 Codex Desktop 选区或 T3 时间线。已结束的 T3 Run 只能重放它已登记的区间，请用 run checkpoints 核对。
 checkpoint-unavailable = 无法读取或保存检查点。请保留 Run 文件，检查访问权限、本地检查点日志及其归属索引。
+checkpoint-records-failed = 检查点已保存写入意图，Run 记录写入尚未确认。请核对 Run 文件及其权限，查看 `art run checkpoints` 后重新预览原绑定批次。
 checkpoint-check = 请用 run checkpoints 核对进度，只提供原先已授权的文件。证据变化时重新预览。
 arg-run-readiness-run = 显式指定 Run ID（缺省取当前 worktree 活动 Run）。
 arg-run-readiness-year-month = Run 的年月分桶（YYYY-MM）。显式 --run 未传月份时使用当前 UTC 月。

@@ -358,10 +358,14 @@ impl CliError {
         }
         let (error, mut fields) = self.parts();
         fields["outcome"] = json!("partial");
-        fields["events_written"] =
-            json!(written as u64 + fields["events_written"].as_u64().unwrap_or(0));
-        fields["events_skipped_duplicate"] =
-            json!(duplicates as u64 + fields["events_skipped_duplicate"].as_u64().unwrap_or(0));
+        // Earlier targets are known, but their subtotal is not a batch
+        // total when we could not verify the failed append.
+        if fields["steps"]["records"] != "unknown" {
+            fields["events_written"] =
+                json!(written as u64 + fields["events_written"].as_u64().unwrap_or(0));
+            fields["events_skipped_duplicate"] =
+                json!(duplicates as u64 + fields["events_skipped_duplicate"].as_u64().unwrap_or(0));
+        }
         fields["steps"]["targets"] = json!({
             "completed":index, "failed_index":index, "not_started":total-index-1
         });

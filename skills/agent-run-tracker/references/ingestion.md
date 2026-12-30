@@ -305,6 +305,11 @@ interval.
    same T3 root uses its own delegation and selection. Its work cannot
    advance the root's launch range.
 4. After an interruption, check that the previous writer has stopped.
+   On `partial` or `unknown`, follow `verify_target`. Inspect the affected
+   Run and `run checkpoints` first. A completed `steps.intent` can leave
+   an interrupted batch even if the Run was read-only. Verify access
+   and the original records. If `steps.records` is `unknown`, do not
+   infer zero writes from absent totals or retry automatically.
    If `in_flight` is present, preview the batch again. If
    `sources[].checkpoint.verified_prefix_replay` is true, you may omit
    leading T3 segments whose Run prefixes ART verifies. Keep the same

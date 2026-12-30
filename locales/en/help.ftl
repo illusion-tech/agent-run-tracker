@@ -275,6 +275,7 @@ checkpoint-run-changed = A Run no longer matches the confirmed records. Restore 
 checkpoint-replay = Preview the original batch or its remaining T3 segments. If the headers expired, preview a window after the whole batch and review the deferred ranges.
 checkpoint-unsupported = Start on a linked open Run with a reviewed Codex Desktop range or T3 timeline. An ended T3 owner can only replay its recorded segment. Check run checkpoints.
 checkpoint-unavailable = Cannot read or save the checkpoint. Preserve the Run files and check access, the local journal and its owner index.
+checkpoint-records-failed = The checkpoint saved the write intent, but the Run write could not be confirmed. Check the Run file and its permissions, inspect `art run checkpoints`, then preview the bound batch again.
 checkpoint-check = Review run checkpoints and supply only the original authorized files. Preview any new evidence again.
 arg-run-readiness-run = Run ID. Defaults to the active Run in the current worktree.
 arg-run-readiness-year-month = Month of the Run (YYYY-MM). With --run the default is the current UTC month.

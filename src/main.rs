@@ -2785,7 +2785,10 @@ impl RunTarget {
                 batch.begin(index, txn.contents(), checkpoint::Stamp { len, digest })
             })
             .transpose()?;
-        let committed = txn.commit()?;
+        let committed = txn.commit_with_error(|err, held| match &pending {
+            Some(intent) => intent.records_failed(held.verify_unchanged().is_ok()),
+            None => CliError::from(err),
+        })?;
         if let Some(pending) = pending {
             let report = committed.report();
             pending

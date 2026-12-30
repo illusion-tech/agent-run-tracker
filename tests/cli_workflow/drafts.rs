@@ -1,5 +1,5 @@
 //! Local dispositions preserve the source and all ownership checks.
-use super::{ActiveRunLock, MONTH, Workspace, success, work_item};
+use super::{ActiveRunLock, MONTH, Workspace, success, with_readonly, work_item};
 use serde_json::{Value, json};
 use std::{fs, path::PathBuf, process::Output};
 
@@ -624,16 +624,6 @@ fn reject_changed_identity_an_existing_task_or_a_prepared_handoff() {
     assert_eq!(ticket, fs::read(w.pointer()).unwrap());
     assert_eq!(linked, fs::read(file).unwrap());
     assert_eq!(run(&w, &["drafts"])["drafts"], json!([]));
-}
-
-fn with_readonly<T>(file: &std::path::Path, f: impl FnOnce() -> T) -> T {
-    let saved = fs::metadata(file).unwrap().permissions();
-    let mut readonly = saved.clone();
-    readonly.set_readonly(true);
-    fs::set_permissions(file, readonly).unwrap();
-    let result = f();
-    fs::set_permissions(file, saved).unwrap();
-    result
 }
 
 #[test]
