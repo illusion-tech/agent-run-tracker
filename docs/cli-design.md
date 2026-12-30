@@ -607,7 +607,9 @@ installed binary, even if a different release wrote the data.
 - `arguments` and `groups` come from the built clap parser. Refer to arguments
   by `id` in relationships and use `long`, `short` or the one-based `position`
   to construct a command. Check the root and intermediate levels for options
-  scoped to those levels. Each argument describes its type, arity per occurrence
+  scoped to those levels. A `global` option can also precede the subcommand.
+  For example, `--repo` can precede `init`, but the required `--data-repo`
+  must follow it. Each argument describes its type, arity per occurrence
   (null maximum means unbounded), repetition, defaults and enumerated `values`.
   An empty enumeration leaves the value to the parser and domain checks.
   For multi-value arguments, `value_names` lists the roles in order when

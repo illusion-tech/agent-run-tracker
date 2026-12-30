@@ -636,6 +636,44 @@ mod tests {
         check_tree(&tree, &tree, &mut Vec::new());
     }
 
+    #[test]
+    fn init_accepts_a_global_dataset_but_requires_its_own_data_directory() {
+        let mut tree = Cli::command();
+        tree.build();
+        let init = tree.find_subcommand("init").unwrap();
+        let desc = description(&tree, init, &["init".into()]);
+        let arg = |id: &str| {
+            desc["arguments"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|a| a["id"] == id)
+                .unwrap()
+        };
+        assert_eq!(arg("repo")["global"], true);
+        assert_eq!(arg("repo")["defaults"], json!(["laneflow"]));
+        assert_eq!(arg("data_repo")["global"], false);
+        assert_eq!(arg("data_repo")["required"], true);
+        assert!(Cli::try_parse_from(["art", "--data-repo", "data", "init"]).is_err());
+        for (args, expected) in [
+            (&["art", "init", "--data-repo", "data"][..], "laneflow"),
+            (
+                &["art", "--repo", "demo", "init", "--data-repo", "data"],
+                "demo",
+            ),
+            (
+                &["art", "init", "--data-repo", "data", "--repo", "demo"],
+                "demo",
+            ),
+        ] {
+            let crate::Commands::Init { repo, .. } = Cli::try_parse_from(args).unwrap().command
+            else {
+                panic!("expected init for {args:?}");
+            };
+            assert_eq!(repo, expected);
+        }
+    }
+
     // Exercise the actual parser, including the post-clap format checks.
     // Evaluate the advertised presence rules independently from its verdict.
     #[test]
