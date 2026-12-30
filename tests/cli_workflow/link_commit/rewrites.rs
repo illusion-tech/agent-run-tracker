@@ -718,6 +718,35 @@ fn signature_display_does_not_change_commit_identity() {
 }
 
 #[test]
+fn sync_pr_describes_the_objects_it_fetches_in_a_partial_clone() {
+    let w = Workspace::new("sync-pr-partial", "sha1");
+    w.commit("feature", "implementation");
+    let blob = run_git(&w.work, &["rev-parse", "HEAD:feature"]);
+    crate::partial_clone(&w.work, &w.outside);
+    let desc = w.json(&w.outside, &["describe", "sync", "pr"]);
+    crate::diagnostics::assert_git_fetch(&desc);
+    assert!(crate::missing_objects(&w.outside).contains(&blob));
+    let range = "HEAD^..HEAD";
+    let result = w.json(
+        &w.outside,
+        &[
+            "sync",
+            "pr",
+            "--pr",
+            "175",
+            "--task",
+            TASK,
+            "--pr-range",
+            range,
+            "--main-range",
+            range,
+        ],
+    );
+    assert_eq!(result["resolved"], 1);
+    assert!(!crate::missing_objects(&w.outside).contains(&blob));
+}
+
+#[test]
 fn landing_replay_can_fetch_promised_blobs_from_a_local_partial_clone() {
     use agent_run_tracker::git_sync::{ReplayVerdict, verify_rebased_replay};
     let w = Workspace::new("rewrite-partial", "sha1");
@@ -729,27 +758,8 @@ fn landing_replay_can_fetch_promised_blobs_from_a_local_partial_clone() {
     w.commit("renamed", &base.replace("line 35\n", "other change\n"));
     run_git(&w.work, &["cherry-pick", &change]);
     let main = run_git(&w.work, &["rev-parse", "HEAD"]);
-    run_git(&w.work, &["config", "uploadpack.allowFilter", "true"]);
-    run_git(
-        &w.work,
-        &["config", "uploadpack.allowAnySHA1InWant", "true"],
-    );
-    run_git(
-        &w.root,
-        &[
-            "clone",
-            "--no-local",
-            "--no-checkout",
-            "--filter=blob:none",
-            "work",
-            "outside",
-        ],
-    );
-    let missing = run_git(
-        &w.outside,
-        &["rev-list", "--objects", "--all", "--missing=print"],
-    );
-    assert!(missing.lines().any(|s| s.starts_with('?')));
+    crate::partial_clone(&w.work, &w.outside);
+    assert!(!crate::missing_objects(&w.outside).is_empty());
     let outcome = verify_rebased_replay(&w.outside, &change, &main);
     assert_eq!(
         outcome.verdict,

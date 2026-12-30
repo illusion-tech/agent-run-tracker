@@ -422,7 +422,7 @@ struct RunSelection {
 #[derive(Subcommand)]
 enum RunCommand {
     /// 在空闲 Git 工作树中写入 `run_started` 并激活新 Run，拒绝覆盖已有指针。
-    #[command(add = receipt!(Pointer; ok: boolean, run_id: string, task_ids: array, year_month: string, started_at_ms: integer, jsonl_path: string))]
+    #[command(add = receipt!(Start; ok: boolean, run_id: string, task_ids: array, year_month: string, started_at_ms: integer, jsonl_path: string))]
     Start {
         #[arg(long = "task", value_name = "TASK_ID")]
         task: Vec<String>,

@@ -155,7 +155,7 @@ impl Drop for Workspace {
     }
 }
 
-/// A refusal with exit code 2 and the given code, before any write.
+/// A refusal with exit code 2 and the given code, before recording a link.
 fn refused(out: &Output, code: &str) {
     assert_eq!(out.status.code(), Some(2), "{out:?}");
     assert!(out.stdout.is_empty(), "{out:?}");
@@ -172,6 +172,47 @@ fn refused(out: &Output, code: &str) {
 
 /// The full lengths of the two object formats.
 const FORMATS: [(&str, usize); 2] = [("sha1", 40), ("sha256", 64)];
+
+#[test]
+fn explicit_oid_can_fetch_in_a_partial_clone_even_on_refusal() {
+    let w = Workspace::new("link-partial", "sha1");
+    let head = w.commit("feature", "implementation");
+    let blob = run_git(&w.work, &["rev-parse", "HEAD:feature"]);
+    let clone = &w.outside;
+    crate::partial_clone(&w.work, clone);
+    let desc = w.json(clone, &["describe", "run", "link-commit"]);
+    crate::diagnostics::assert_git_fetch(&desc);
+    assert_eq!(
+        desc["effects"]["without_oid"],
+        json!({"network":"none", "writes":["records","local_state"]})
+    );
+
+    let start = w.json(
+        clone,
+        &[
+            "run",
+            "start",
+            "--harness",
+            "openai/codex/cli",
+            "--task",
+            TASK,
+        ],
+    );
+    let file = Path::new(start["jsonl_path"].as_str().unwrap());
+    let missing = crate::missing_objects(clone);
+    assert!(missing.contains(&blob));
+    assert_eq!(w.json(clone, &["run", "link-commit"])["original_oid"], head);
+    assert_eq!(crate::missing_objects(clone), missing);
+
+    // Git has to read the object to reject it as a non-commit.
+    refused(
+        &w.art(clone, &["run", "link-commit", "--oid", &blob]),
+        "unknown_commit",
+    );
+    assert!(!crate::missing_objects(clone).contains(&blob));
+    assert_eq!(Workspace::linked(file), [head]);
+    w.json(clone, &["run", "end", "--status", "succeeded"]);
+}
 
 #[test]
 fn abbreviations_are_recorded_in_full_and_resolve_after_sync_pr() {

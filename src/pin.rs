@@ -12,7 +12,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::baseline::{git, git_text};
+use crate::baseline::{GitObjects, git_text};
 
 /// The declaration, in the data root.
 pub const PIN_FILE: &str = "art-version.json";
@@ -124,7 +124,7 @@ pub struct PinCheck {
     pub status: PinStatus,
     /// `mismatched`: `version`, `commit` or `dirty`. `unconfirmed`:
     /// `source_unknown`, `registry_unverified`, `package_unverified`,
-    /// `no_remote_head` or
+    /// `no_remote_head`, `pin_unavailable` or
     /// `ambiguous_remote`. `invalid`: what breaks the rules. `absent`:
     /// `no_remote`, `no_revision` or `no_file`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -224,7 +224,7 @@ pub fn check_remote_head(root: &Path, local: &LocalBuild) -> PinCheck {
         Err(reason) => return unchecked(PinStatus::Unconfirmed, reason, None),
     };
     let head = format!("refs/remotes/{remote}/HEAD");
-    if resolve(root, &head).is_none() {
+    if GitObjects::Default.commit(root, &head).is_none() {
         return unchecked(PinStatus::Unconfirmed, "no_remote_head", Some(remote));
     }
     PinCheck {
@@ -233,18 +233,18 @@ pub fn check_remote_head(root: &Path, local: &LocalBuild) -> PinCheck {
     }
 }
 
-/// The commit that `rev` names in the repository of `root`.
-fn resolve(root: &Path, rev: &str) -> Option<String> {
-    let rev = format!("{rev}^{{commit}}");
-    git_text(root, &["rev-parse", "--verify", "--quiet", &rev])
-        .ok()
-        .map(|text| text.trim().to_owned())
-        .filter(|text| !text.is_empty())
-}
-
 /// Reads the declaration of the data root `root` at `rev` and compares
 /// `local` with it. A missing revision or file is `absent`; nothing fails.
 pub fn check(root: &Path, rev: &str, local: &LocalBuild) -> PinCheck {
+    check_with(root, rev, local, GitObjects::Default)
+}
+
+pub(crate) fn check_with(
+    root: &Path,
+    rev: &str,
+    local: &LocalBuild,
+    objects: GitObjects,
+) -> PinCheck {
     let unknown = |status, reason: String, revision| PinCheck {
         status,
         remote: None,
@@ -267,13 +267,28 @@ pub fn check(root: &Path, rev: &str, local: &LocalBuild) -> PinCheck {
         local: local.clone(),
         install: None,
     };
-    let Some(commit) = resolve(root, rev) else {
+    let Some(commit) = objects.commit(root, rev) else {
         return unknown(PinStatus::Absent, "no_revision".to_owned(), None);
     };
     // `./` resolves the path against the data root, inside the repository.
     let spec = format!("{commit}:./{PIN_FILE}");
-    let kind = match git_text(root, &["cat-file", "-t", &spec]) {
-        Ok(kind) => kind.trim().to_owned(),
+    let unavailable = || {
+        unknown(
+            PinStatus::Unconfirmed,
+            "pin_unavailable".to_owned(),
+            Some(commit.clone()),
+        )
+    };
+    let kind = match objects.read(root, &["cat-file", "-t", &spec]) {
+        Ok(kind) => String::from_utf8_lossy(&kind).trim().to_owned(),
+        // A missing blob or tree is not evidence that the pin was absent.
+        Err(_)
+            if !objects
+                .read(root, &["ls-tree", "-z", &commit, "--", PIN_FILE])
+                .is_ok_and(|entries| entries.is_empty()) =>
+        {
+            return unavailable();
+        }
         Err(_) => return unknown(PinStatus::Absent, "no_file".to_owned(), Some(commit)),
     };
     if kind != "blob" {
@@ -283,9 +298,9 @@ pub fn check(root: &Path, rev: &str, local: &LocalBuild) -> PinCheck {
             Some(commit),
         );
     }
-    let bytes = match git(root, &["cat-file", "blob", &spec]) {
+    let bytes = match objects.read(root, &["cat-file", "blob", &spec]) {
         Ok(bytes) => bytes,
-        Err(err) => return unknown(PinStatus::Invalid, err, Some(commit)),
+        Err(_) => return unavailable(),
     };
     match parse(&bytes) {
         Ok(pin) => compare(&pin, local, Some(commit)),
