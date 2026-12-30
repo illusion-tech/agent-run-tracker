@@ -26,6 +26,11 @@ are described on their GitHub Release pages.
   page snapshots and duplicate native planner claims before registration.
   The portable Skill includes
   a [runnable example](skills/agent-run-tracker/references/ingestion.md#review-the-plan-and-preview).
+- **Check a collection workflow offline** (#208). Use
+  [`ingest capabilities --workflow`](docs/cli-design.md#check-a-workflow-offline)
+  to check child histories, delegations, engine switches, compaction,
+  incremental replay and deferred closure. Add `--native-version` to
+  check the engine version against each route.
 - **Protect a Run from a previous executor's retries** (#200). Supply the
   original `--expect-run <RUN_ID>` to `run end`, `run defer`, `run link-task`,
   `run link-commit` and direct imports that can use the current Run.
@@ -76,6 +81,8 @@ are described on their GitHub Release pages.
   behavior. Update scripts that retry after a timeout to
   [reuse the saved ID and verify the original record](docs/cli-design.md#guard-a-write-to-the-active-run).
   Explicit `--run` continues to leave the pointer in place.
+- Treat missing workflow rows in older builds as undeclared. A matching
+  reader alone cannot establish that the workflow is available.
 - Upgrade readers and validators before sharing new records. ART 0.12.1
   cannot read the new `codex_child_history` observation. Older records
   remain readable without migration. Check for

@@ -303,6 +303,35 @@ fn escaped_threads_persist_replay_and_keep_ordinary_references() {
 fn a_delegated_review_keeps_its_parent_without_joining_the_parent_thread() {
     let (w, parent, runs) = family("delegate-review");
     let p = delegate(&runs[0], THREADS[4]);
+    let routes = workflow(
+        &w.tree,
+        T3,
+        &["--runtime", CC],
+        "host-delegation",
+        "claude_code_transcript",
+    );
+    let route = &routes[0];
+    assert_eq!(route["status"], "requires_evidence");
+    assert_eq!(route["via"], "timeline");
+    assert_eq!(route["schema_version"], p["schema_version"]);
+    for field in [
+        "encoded_launch_id",
+        "timeline_delegation",
+        "own_run_with_parent",
+    ] {
+        assert!(
+            route["requires"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(field))
+        );
+    }
+    assert!(
+        route["limits"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("no_delegate_root"))
+    );
     let files = [MSG];
     let dry = success(ingest(&w, &runs, &p, &files, None));
     let turn = &dry["turns"][0];
@@ -529,6 +558,32 @@ fn an_authorized_enclosed_compaction_is_one_separate_request() {
 
     let (w, _, runs) = family("delegate-compaction");
     let plain = delegate(&runs[0], THREADS[4]);
+    let routes = workflow(
+        &w.tree,
+        T3,
+        &["--runtime", CC, "--native-version", "2.1.358"],
+        "compaction",
+        "claude_code_transcript",
+    );
+    let route = &routes[0];
+    assert_eq!(route["via"], "timeline");
+    assert_eq!(route["schema_version"], plain["schema_version"]);
+    assert_eq!(route["status"], "requires_evidence");
+    assert_eq!(route["native_version_match"], true);
+    for field in ["compaction_file_index", "enclosed_answered_calls"] {
+        assert!(
+            route["requires"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(field))
+        );
+    }
+    assert!(
+        route["limits"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("missing_compactions"))
+    );
     let first = success(ingest(&w, &runs, &plain, &[MSG], None));
     success(ingest(
         &w,

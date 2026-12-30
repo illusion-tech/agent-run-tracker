@@ -231,6 +231,22 @@ fn observed(w: &Workspace, runs: &[String], requests: usize, input: u64, output:
 #[test]
 fn switches_across_three_engines_use_four_runs_and_count_each_message_once() {
     let (w, runs, proof) = fixture("timeline-mixed");
+    for (runtime, source) in [
+        (CX, "codex_desktop_jsonl"),
+        (CC, "claude_code_transcript"),
+        (AG, "antigravity_transcript"),
+    ] {
+        let routes = workflow(
+            &w.tree,
+            T3,
+            &["--runtime", runtime],
+            "engine-switch",
+            source,
+        );
+        assert_eq!(routes[0]["via"], "timeline");
+        assert_eq!(routes[0]["schema_version"], proof["schema_version"]);
+        assert_eq!(routes[0]["status"], "requires_evidence");
+    }
     let before = snapshot(&w, &runs);
     let dry = success(ingest(&w, &runs, &proof, &FILES, None));
     assert_eq!(dry["dry_run"], true);
@@ -306,6 +322,83 @@ fn switches_across_three_engines_use_four_runs_and_count_each_message_once() {
             assert_eq!(group[field], amount, "{group}");
         }
     }
+}
+
+#[test]
+fn workflow_claude_native_child_allows_only_the_native_preview() {
+    let (w, runs, mut proof) = fixture("native-child-capabilities");
+    let before = snapshot(&w, &runs);
+    let routes = workflow(
+        &w.tree,
+        T3,
+        &["--runtime", CC],
+        "native-child",
+        "claude_code_transcript",
+    );
+    assert_eq!(routes[0]["status"], "preview_only");
+    assert_eq!(routes[0]["preview_adapter"], "claude-code");
+
+    // The same message ID is selectable on the main chain only.
+    proof["run_id"] = json!(runs[1]);
+    proof["fromOrdinal"] = json!(2);
+    proof["toOrdinal"] = json!(2);
+    proof["recentRuns"] = json!([proof["recentRuns"][1]]);
+    proof["recentRuns"][0]["fileIndex"] = json!(0);
+    proof["items"] = json!([proof["items"][1]]);
+    let targets = &runs[1..2];
+    let files = &FILES[1..2];
+    let dry = success(ingest(&w, targets, &proof, files, None));
+    assert_eq!(dry["turns"][0]["requests"], 1);
+    let file = w.tree.join(FILES[1]);
+    let child: String = fs::read_to_string(&file)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let mut row: Value = serde_json::from_str(line).unwrap();
+            row["isSidechain"] = json!(true);
+            row["agentId"] = json!("private-child");
+            format!("{row}\n")
+        })
+        .collect();
+    fs::write(file, child).unwrap();
+    let preview = success(command(
+        &w,
+        &[
+            "ingest",
+            "inspect",
+            "claude-code",
+            "--harness",
+            T3,
+            "--runtime",
+            CC,
+            "--file",
+            FILES[1],
+        ],
+    ));
+    assert!(preview["requests"].as_u64().unwrap() > 0);
+    reject_other(
+        command(
+            &w,
+            &[
+                "ingest",
+                "claude-code",
+                "--file",
+                FILES[1],
+                "--run",
+                &runs[1],
+                "--year-month",
+                MONTH,
+            ],
+        ),
+        "unverified_host_selection",
+    );
+    for token in [None, dry["selection"].as_str()] {
+        reject(
+            ingest(&w, targets, &proof, files, token),
+            "unverified_t3_item",
+        );
+    }
+    assert_eq!(snapshot(&w, &runs), before);
 }
 
 #[test]

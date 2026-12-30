@@ -227,6 +227,30 @@ fn a03_only_an_admitted_child_receipt_settles_its_compaction() {
 fn a03_conflicting_or_unproven_history_leaves_the_run_unchanged() {
     let (w, id) = started("child-reject");
     let (rows, proof) = child(&id, "child-1");
+    let routes = workflow(
+        &w.tree,
+        T3,
+        &["--runtime", CX],
+        "inherited-history",
+        "codex_desktop_jsonl",
+    );
+    assert_eq!(routes.len(), 1);
+    assert_eq!(routes[0]["schema_version"], proof["schema_version"]);
+    assert_eq!(routes[0]["status"], "requires_evidence");
+    assert!(
+        routes[0]["requires"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("subagent_history_start_ordinal"))
+    );
+    let direct = workflow(
+        &w.tree,
+        "openai/codex/desktop",
+        &[],
+        "inherited-history",
+        "codex_desktop_jsonl",
+    );
+    assert_eq!(direct[0]["status"], "unsupported");
     put(&w, &rows, &proof);
     let dry = success(take(&w, &proof, None));
     let file = w.runs().join(format!("{id}.jsonl"));

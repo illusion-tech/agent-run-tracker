@@ -1,4 +1,7 @@
 //! Which sources this CLI can inspect, independently of the local machine.
+mod workflows;
+pub(super) use workflows::Query;
+
 use std::collections::BTreeSet;
 
 use agent_run_tracker::copilot::{COPILOT_OTEL, COPILOT_SESSION_JOURNAL};
@@ -9,7 +12,7 @@ use agent_run_tracker::identity::{
 use serde::Serialize;
 use serde_json::json;
 
-use crate::{CliAdapterKind, CliError, GlobalOpts, WriteError};
+use crate::{CliAdapterKind, CliError, GlobalOpts, WriteError, hosted};
 
 #[derive(Serialize)]
 struct Range {
@@ -328,6 +331,7 @@ pub(super) fn check_source(
 pub(super) fn execute(
     harness: &str,
     runtime: Option<&str>,
+    query: &Query,
     opts: &GlobalOpts,
 ) -> Result<(), CliError> {
     let registry = agent_run_registry::harnesses().map_err(|e| CliError::Runtime(e.to_string()))?;
@@ -360,15 +364,24 @@ pub(super) fn execute(
         check_runtime(runtime, opts)?;
         report["runtime_id"] = json!(runtime);
     }
+    query.validate(harness, runtime, opts)?;
     let sources: Vec<_> = sources_for(harness)
         .filter(|s| s.accepts(runtime))
         .collect();
     let guidance = "按实际文件格式选来源，先用 art ingest inspect <adapter> 预览相同区间。活动日志不加 --finalize。版本未知可省略 --harness-version。";
     if opts.json {
+        // Keep machine guidance in the same language as Source::guidance.
+        let timeline = crate::Lang::Zh.text("host-timeline");
         report["ok"] = json!(true);
         report["supported"] = json!(!sources.is_empty());
+        report["workflow_schema_version"] = json!(1);
+        report["input_checked"] = json!(false);
+        if let Some(version) = &query.native_version {
+            report["native_version"] = json!(version);
+        }
         report["sources"] = sources.iter().map(|s| {
             let mut value = json!(s);
+            value["workflows"] = json!(query.routes(harness, s));
             value["runtime_id"] = json!(if harness!=T3 && s.source==CLAUDE_TRANSCRIPT {None} else {s.runtime()});
             value["version_target"] = json!(s.version_source.map(|_| {
                 if harness == T3 { "runtime_version" } else { "harness_version" }
@@ -379,12 +392,16 @@ pub(super) fn execute(
             if harness == T3 {
                 value["guarded_import"] = json!({
                     "scope": "bounded_requests",
-                    "launch_versions": if s.source == ANTIGRAVITY { json!([1, 2]) } else { json!([1, 3, 4]) },
+                    "launch_versions": if s.source == ANTIGRAVITY {
+                        json!([hosted::LAUNCH, hosted::PLANNER_LAUNCH])
+                    } else {
+                        json!([hosted::LAUNCH, hosted::REVERT_LAUNCH, hosted::turn::SCHEMA_VERSION])
+                    },
                     "requires": ["--run", "--runtime", "--evidence-file", "--expect-selection","--repo","--data-repo"],
                     "range": if s.source == CODEX_DESKTOP { "ordinal" } else { "step_index" }
                 });
                 value["timeline"] = json!({
-                    "command":"ingest t3", "schema_version":5, "stdin":true,
+                    "command":"ingest t3", "schema_version":hosted::timeline::SCHEMA_VERSION, "stdin":true,
                     "file_index":"zero_based", "coverage":if s.source == CODEX_DESKTOP {"turn_or_prefix"} else {"matched_requests"},
                     "pages":{"schema_version":1, "stdin":true, "plan":"ingest t3 --pages --plan",
                              "source":"--source NAME PATH"}
@@ -394,14 +411,14 @@ pub(super) fn execute(
                 }
                 if s.source == CLAUDE_TRANSCRIPT {
                     value["guarded_import"] = json!({
-                        "scope":"bounded_requests","launch_versions":[5],
+                        "scope":"bounded_requests","launch_versions":[hosted::timeline::SCHEMA_VERSION],
                         "requires":["--run","--file","--evidence-file","--expect-selection","--repo","--data-repo"],
                         "range":"activity_items"
                     });
                     value["adapter"]=json!("t3");
                     value["ranges"]=json!([]);
                     value["required_args"]=json!(["--run","--file","--evidence-file"]);
-                    value["guidance"]=json!(opts.lang.text("host-timeline"));
+                    value["guidance"]=json!(timeline);
                     value["timeline"]["compaction_file_index"]=json!("enclosed_answered_calls");
                     value["timeline"]["delegation"]=json!("own_run_with_parent");
                     value["version_target"]=serde_json::Value::Null;
@@ -413,14 +430,14 @@ pub(super) fn execute(
                     value["guarded_import"]["sampling_versions"] = json!(agent_run_tracker::observations::CODEX_SAMPLING_VERSIONS);
                     value["guarded_import"]["history_versions"] = json!(agent_run_tracker::observations::CODEX_HISTORY_VERSIONS);
                     value["guarded_import"]["native_child_history"] = json!({
-                        "schema_version": 1, "requires": "native_delegation",
+                        "schema_version": hosted::LAUNCH, "requires": "native_delegation",
                         "first_inclusive": "subagent_history_start_ordinal"
                     });
                     value["guarded_import"]["code_mode"] = json!({"runtime_version":"0.180.0","results":"script_and_wait","poll":"nonterminal_poll"});
                     value["guarded_import"]["turn_evidence"] = json!({
-                        "source": "t3_thread_read", "schema_version": 4,
+                        "source": "t3_thread_read", "schema_version": hosted::turn::SCHEMA_VERSION,
                         "stdin": true, "bounds": "native_turn_or_active_prefix",
-                        "runtime_version": "0.180.0","compatible_numbered_records": ">=0.180.0,<1.0.0","interrupted_prefix":true
+                        "runtime_version": "0.180.0","compatible_numbered_records": hosted::turn::NUMBERED_VERSIONS,"interrupted_prefix":true
                     });
                 }
                 value["integration"] = json!(match s.source {
@@ -453,7 +470,7 @@ pub(super) fn execute(
         report["harness_version_required"] = json!(false);
         if !sources.is_empty() {
             report["preview"] = if harness == T3 {
-                json!(opts.lang.text("host-timeline"))
+                json!(timeline)
             } else {
                 json!(guidance)
             };
@@ -468,6 +485,10 @@ pub(super) fn execute(
         );
         if sources.is_empty() {
             println!("{}", lang.text("no-sources"));
+            return Ok(());
+        }
+        if query.selected() {
+            query.print(harness, &sources, lang);
             return Ok(());
         }
         for s in sources {
@@ -532,6 +553,7 @@ pub(super) fn execute(
                 "preview-hint"
             })
         );
+        println!("{}", lang.text("workflow-hint"));
     }
     Ok(())
 }

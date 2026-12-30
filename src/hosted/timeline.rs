@@ -4,6 +4,8 @@ mod antigravity;
 mod claude;
 mod pages;
 
+pub(crate) const SCHEMA_VERSION: u32 = 5;
+
 use super::{
     Guard, Launch, Reason, Witness, check_record, check_run, diagnostic, read, stale, turn, uri,
     uri::launch_id, usable,
@@ -200,7 +202,7 @@ impl Plan {
         files: usize,
         cli: &GlobalOpts,
     ) -> Result<BTreeMap<u64, &Run>, CliError> {
-        if self.schema_version != 5 {
+        if self.schema_version != SCHEMA_VERSION {
             return Err(Reason::Version.error(cli));
         }
         if target.is_some_and(|target| self.run_id != target.id) {
@@ -400,7 +402,7 @@ impl Plan {
                     self.from_ordinal
                 };
                 segments.push(Self {
-                    schema_version: 5,
+                    schema_version: SCHEMA_VERSION,
                     run_id,
                     thread: self.thread.clone(),
                     from_ordinal: from,
@@ -433,7 +435,7 @@ impl Plan {
             return Err(Reason::Activity);
         };
         let activity:turn::Activity=serde_json::from_value(json!({
-            "schema_version":4,"run_id":self.run_id,
+            "schema_version":turn::SCHEMA_VERSION,"run_id":self.run_id,
             "thread":{"threadId":thread.thread_id,"activeRunId":thread.active_run_id},
             "run":{"runId":r.run_id,"ordinal":r.ordinal,"providerInstanceId":r.provider_instance_id,"status":r.status},
             "item":item
@@ -526,7 +528,7 @@ impl Plan {
     fn planner(&self, r: &Run, session: &str, position: u64, created_at_ms: i64) -> Guard {
         Guard {
             launch: Launch {
-                schema_version: 2,
+                schema_version: super::PLANNER_LAUNCH,
                 run_id: self.run_id.clone(),
                 harness_id: T3_DESKTOP.into(),
                 runtime_id: ANTIGRAVITY_RUNTIME.into(),

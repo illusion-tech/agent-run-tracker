@@ -95,7 +95,7 @@ Command line, compiled into the `art` binary only:
 | `run_end.rs`, `run_restore.rs`, `run_defer.rs` | Ending a Run; restoring an ended Run; deferring and finalizing an end |
 | `inspect.rs` | Read-only import preview |
 | `locate.rs`, `locate/` | Session lookup in an authorized directory |
-| `capabilities.rs` | Which sources this build can read for each harness |
+| `capabilities.rs`, `capabilities/workflows.rs` | Offline source discovery and workflow requirements by harness, source and evidence version |
 | `registry.rs` | Commands over the embedded registries |
 | `version.rs` | Build origin, from the facts that `build.rs` records |
 | `help.rs`, `i18n.rs`, `i18n/` | Translated help and messages, embedded from `locales/en/` and `locales/zh-CN/` |

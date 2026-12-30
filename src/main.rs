@@ -587,12 +587,16 @@ enum IngestCommand {
     Locate(locate::Query),
 
     /// 查询此版本可读取的来源、参数及区间规则。只检查已登记的入口，不探测本机。
-    #[command(after_help = "art --json ingest capabilities --harness minimax/minimax-code/desktop")]
+    #[command(
+        after_help = "art --json ingest capabilities --harness minimax/minimax-code/desktop\nart --json ingest capabilities --harness t3tools/t3code/desktop --runtime openai/codex --workflow inherited-history"
+    )]
     Capabilities {
         #[arg(long)]
         harness: String,
         #[arg(long)]
         runtime: Option<String>,
+        #[command(flatten)]
+        workflows: capabilities::Query,
     },
 
     /// 自动识别 Codex Desktop 原生 JSONL 与 CLI 事件流并幂等导入。
@@ -4924,9 +4928,11 @@ fn handle_ingest(
         IngestCommand::Locate(query) => locate::execute(query, cli),
         IngestCommand::Evidence(args) => args.execute(cli, cwd, cfg),
         IngestCommand::T3(args) => args.execute(cli, cwd, cfg),
-        IngestCommand::Capabilities { harness, runtime } => {
-            capabilities::execute(&harness, runtime.as_deref(), cli)
-        }
+        IngestCommand::Capabilities {
+            harness,
+            runtime,
+            workflows,
+        } => capabilities::execute(&harness, runtime.as_deref(), &workflows, cli),
         IngestCommand::Codex {
             primary_source,
             host,

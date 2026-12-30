@@ -9,6 +9,159 @@ use serde_json::Value;
 
 use super::{art_bin, run_git, temp_dir};
 
+/// Query the built binary before exercising the corresponding synthetic reader.
+#[track_caller]
+pub(super) fn workflow(
+    cwd: &Path,
+    harness: &str,
+    options: &[&str],
+    name: &str,
+    source: &str,
+) -> Vec<Value> {
+    let args = [
+        &[
+            "--json",
+            "ingest",
+            "capabilities",
+            "--harness",
+            harness,
+            "--workflow",
+            name,
+        ][..],
+        options,
+    ]
+    .concat();
+    let result = super::run_art(cwd, cwd, &args);
+    assert!(result.status.success(), "{args:?} {result:?}");
+    let value: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(value["workflow_schema_version"], 1);
+    assert_eq!(value["input_checked"], false);
+    let source = value["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["source"] == source)
+        .expect("matching reader");
+    let rows = source["workflows"].as_array().unwrap();
+    assert!(!rows.is_empty());
+    assert!(rows.iter().all(|row| row["workflow"] == name));
+    rows.clone()
+}
+
+#[test]
+fn workflow_queries_are_offline_and_do_not_promote_reader_support() {
+    let cwd = temp_dir("workflow-offline");
+    let t3 = "t3tools/t3code/desktop";
+    let cx = "openai/codex";
+    let desktop = "codex_desktop_jsonl";
+    let options = ["--runtime", cx, "--native-version", "0.179.0"];
+    let rows = workflow(&cwd, t3, &options, "incremental-replay", desktop);
+    for (version, status) in [
+        (1, "requires_evidence"),
+        (3, "requires_evidence"),
+        (4, "unsupported"),
+        (5, "unsupported"),
+    ] {
+        let row = rows
+            .iter()
+            .find(|r| r["schema_version"] == version)
+            .unwrap();
+        assert_eq!(row["status"], status, "{row}");
+    }
+    let direct = "openai/codex/desktop";
+    for (name, status) in [
+        ("native-child", "check_input"),
+        ("inherited-history", "unsupported"),
+        ("host-delegation", "unsupported"),
+        ("engine-switch", "unsupported"),
+        ("defer", "unsupported"),
+    ] {
+        assert_eq!(
+            workflow(&cwd, direct, &options, name, desktop)[0]["status"],
+            status
+        );
+    }
+    for (version, status) in [("0.179.0", "requires_evidence"), ("0.180.0", "unsupported")] {
+        let rows = workflow(
+            &cwd,
+            "openai/codex/cli",
+            &["--native-version", version],
+            "compaction",
+            "codex_cli_jsonl",
+        );
+        assert_eq!(rows[0]["via"], "process_meter");
+        assert_eq!(rows[0]["status"], status);
+    }
+    let args = ["ingest", "capabilities", "--harness", t3];
+    let run = |extra: &[&str]| super::run_art(&cwd, &cwd, &[&args[..], extra].concat());
+    let json = |lang| {
+        let out = run(&[
+            "--json",
+            "--lang",
+            lang,
+            "--data-repo",
+            "absent",
+            "--repo",
+            "absent",
+        ]);
+        assert!(out.status.success(), "{out:?}");
+        out.stdout
+    };
+    let bytes = json("en");
+    assert_eq!(bytes, json("zh-CN"));
+    let all: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(all["supported"], true);
+    for source in all["sources"].as_array().unwrap() {
+        let rows = source["workflows"].as_array().unwrap();
+        if source["source"] == "antigravity_transcript" {
+            let row = rows.iter().find(|r| r["workflow"] == "compaction").unwrap();
+            assert_eq!(row["status"], "undeclared");
+            assert_eq!(row["via"], "none");
+        }
+        for name in [
+            "native-child",
+            "inherited-history",
+            "host-delegation",
+            "engine-switch",
+            "compaction",
+            "incremental-replay",
+            "defer",
+        ] {
+            assert!(
+                rows.iter().any(|r| r["workflow"] == name),
+                "{name} {source}"
+            );
+        }
+    }
+    for extra in [
+        &["--workflow", "typo"][..],
+        &["--native-version", "0.180.0"],
+        &["--runtime", cx, "--native-version", "0.180"],
+    ] {
+        let out = run(&[&["--json"][..], extra].concat());
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(out.stdout.is_empty());
+    }
+    for (lang, label) in [("zh-CN", "需要特定证据"), ("en", "Requires evidence")] {
+        let out = run(&[
+            "--lang",
+            lang,
+            "--workflow",
+            "inherited-history",
+            "--runtime",
+            cx,
+        ]);
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            text.contains(label) && text.contains("subagent_history_start_ordinal"),
+            "{text}"
+        );
+        assert!(!text.contains("wf-"));
+    }
+    assert_eq!(fs::read_dir(&cwd).unwrap().count(), 0);
+    fs::remove_dir_all(cwd).unwrap();
+}
+
 fn command(cwd: &Path) -> Command {
     let mut cmd = Command::new(art_bin());
     cmd.current_dir(cwd)

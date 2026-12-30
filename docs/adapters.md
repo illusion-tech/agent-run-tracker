@@ -18,6 +18,12 @@ log to supply. Check each engine used in the task, for example with
 This reads no logs. T3 requires explicitly selected files and offers no
 directory discovery.
 
+Use [workflow discovery](cli-design.md#check-a-workflow-offline) to
+distinguish a native child from a host delegate or an engine switch.
+For host delegation, query the child engine. For a switch, query each
+engine separately. Match the evidence version on the same workflow row.
+Only a direct Claude Code transcript import can qualify for `run defer`.
+
 | Runtime ID | File for [`art ingest t3`](cli-design.md#collect-a-t3-task-across-engines) | Other supported selections |
 | --- | --- | --- |
 | `openai/codex` | Native session JSONL and matching T3 activity | [One root turn](cli-design.md#select-a-codex-turn-from-t3) or a [verified launch](cli-design.md#import-a-verified-launch) |

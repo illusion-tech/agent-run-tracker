@@ -59,6 +59,25 @@ and month where supported.
 Verify any end before clearing its matching pointer. Avoid an unguarded
 retry if another executor could have taken over.
 
+### Offline workflow discovery
+
+[Workflow queries](cli-design.md#check-a-workflow-offline) add
+`workflow_schema_version`, `input_checked`, optional `native_version` and
+`sources[].workflows` to `ingest capabilities`. Allow those fields in
+closed JSON readers. This change needs no record migration or cache rebuild.
+The existing `supported` flag still means a reader is present.
+T3 JSON preview and timeline guidance now use the same fixed Chinese
+text under both display languages. Use structured fields for decisions.
+Terminal output continues to follow `--lang`.
+
+For mixed installations, first run the original command without
+`--workflow` or `--native-version`. ART 0.12.1 has neither option.
+Treat an absent or unrecognized workflow declaration as `undeclared`,
+even if the source supports other guarded imports. Older builds with
+`guarded_import.native_child_history` retain that specific declaration.
+Its absence leaves copied Codex history unverified. Never substitute
+`history_versions`, which applies to reverts.
+
 ## Upgrades move forward
 
 1. **Finish interrupted transfers.** Use the same build and private evidence

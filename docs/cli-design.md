@@ -1397,6 +1397,78 @@ Check the actual export before you choose a source, and choose one Claude Code
 export per session. OpenCode requires access to the local session store even
 for a web or IDE surface.
 
+#### Check a workflow offline
+
+Start with the unfiltered JSON query above when the installed build is
+unknown. Look for `workflow_schema_version: 1` and the matching
+`sources[].workflows` rows. A missing declaration means **undeclared**.
+ART 0.12.1 can report `supported: true` for T3 and Codex without declaring
+support for copied parent history. Never infer a workflow from that flag,
+the ART version, a runtime ID or an adapter name.
+
+```sh
+art ingest capabilities --harness t3tools/t3code/desktop --runtime openai/codex --workflow inherited-history
+art --json ingest capabilities --harness t3tools/t3code/desktop --runtime openai/codex --workflow incremental-replay --native-version 0.179.0
+art --json ingest capabilities --harness anthropic/claude-code/desktop --workflow defer
+```
+
+`--workflow` selects rows within each source. It leaves the list of
+readers, `supported`, `guarded_import`, `timeline` and the exit codes
+unchanged. Without it, JSON includes every workflow. Text output with
+either new option explains the requirements and limits. Use `--native-version`
+for an independently known engine version (three canonical decimal
+numbers, such as `0.180.0`). For T3 also specify `--runtime` to identify
+the engine. An invalid version, a missing required runtime or an unknown
+workflow exits with code 2.
+
+Match the source, `workflow`, `via` and, where present, `schema_version`.
+Rows are alternatives. Never combine the evidence for one with the status
+of another. For example, the second command above returns a Codex
+`launch` v1 row requiring evidence and a `turn` v4 row with
+`status: "unsupported"` and `native_version_match: false`.
+
+| `status` | Decision for that row |
+| --- | --- |
+| `requires_evidence` | Verify independent evidence or bound local records, then check the actual input. |
+| `check_input` | The direct reader can handle this case when the file contains the required records. Inspect it first. |
+| `preview_only` | Only the ordinary native preview is available for this purpose. Use `ingest inspect <preview_adapter>`. It cannot authorize the proposed write. |
+| `unsupported` | No matching operation, or this route rejects the supplied native version. |
+| `undeclared` | The build makes no claim. Treat absent fields, an unknown schema or status, and a missing matching row the same way. |
+
+`via` identifies a direct import, ordinary inspection, launch, turn,
+timeline, process meter or deferred record (`direct`, `inspect`, `launch`,
+`turn`, `timeline`, `process_meter`, `defer`). `none` has no declared route.
+`schema_version` describes the corresponding private evidence or record.
+`requires` and `limits` give machine-readable conditions in addition to the
+source flags. `native_versions` gives a range or a comma-separated list of
+exact versions. Use `native_version_match` for the comparison. It is null
+when no version was supplied or the route has no version test. A mismatch
+adds `native_version_mismatch` to `limits`. `first_observed` describes a
+measurement and imposes no minimum.
+
+| Workflow | What to verify |
+| --- | --- |
+| `native-child` | A T3 Codex child shares its parent's host thread, instance and session. Verify `native_delegation` and the single child header. A direct Desktop file can identify a thread without establishing a delegation. |
+| `inherited-history` | For a [Codex child with two headers](sources/codex_desktop_jsonl.md#inherited-native-child-history), require launch v1 and `guarded_import.native_child_history`. Keep the full file and use the inclusive child boundary. Launch v3 describes a revert. |
+| `host-delegation` | Query the child's runtime. Require distinct host threads and independent delegation evidence. Codex and Antigravity use a [verified launch](#import-a-verified-launch). [Delegated Claude threads](#delegated-claude-code-threads) use timeline v5 and a child Run with a registered parent. |
+| `engine-switch` | Check [timeline v5](#collect-a-t3-task-across-engines) for every measured segment. Start another Run on an engine, instance or native session change, including a return. |
+| `compaction` | Inspect a [direct Claude compaction file](sources/claude_code_transcript.md#compaction-calls) separately. In T3, supply the authorized file with `compactionFileIndex` on timeline v5. A Codex marker alone supplies no usage. For [CLI metering](#verified-codex-process-metering) verify a matching rollout. |
+| `incremental-replay` | Reuse the original targets and verify overlapping records. Re-preview after changes. Revisit an active prefix after the turn ends. Manual replay provides no automatic checkpoint. |
+| `defer` | Only [bound direct Claude transcript imports](#defer-the-end) qualify. Another executor can finalize after the files stop growing. A replayable source can still lack this operation. |
+
+For T3 turns and timelines, `encoded_launch_id` requires the exact host
+identifiers. Preserve the encoding of the thread inside `runId`.
+`no_delegate_root` excludes `thread:delegated-task:` threads from
+independent root selection. Check `timeline.delegation` for
+`own_run_with_parent` before importing a Claude delegate. A native
+Claude subagent file alone has only a `preview_only` route in T3.
+For hosted compactions, check that `timeline.compaction_file_index`
+declares `enclosed_answered_calls`. Keep any `missing_compactions` gaps.
+
+`input_checked` is always false. This command never reads private logs,
+opens a data repository, checks a pointer or starts a Run. Obtain permission
+before reading a source and verify the actual selection before writing.
+
 #### Locating a session
 
 ```sh

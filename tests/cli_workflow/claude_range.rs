@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
+use super::registry::workflow;
 use super::{init_empty_repo, run_art, temp_dir};
 
 /// 2026-12-08T10:00:00Z.
@@ -1805,6 +1806,85 @@ fn a_finalized_run_leaves_out_a_compaction_call_sent_after_its_cutoff() {
     assert_eq!(cli.coverage(), complete);
 }
 
+#[test]
+fn workflow_compaction_distinguishes_a_file_from_t3_membership_and_version() {
+    let cli = Cli::new();
+    let direct = "anthropic/claude-code/desktop";
+    let t3 = "t3tools/t3code/desktop";
+    let engine = "anthropic/claude-code";
+    let source = "claude_code_transcript";
+    let calls = compaction_call("a", "2026-12-08T10:00:01Z", "2026-12-08T10:00:02Z");
+    let file = cli.write(&calls.map(|line| line.to_string()));
+    let routes = workflow(&cli.root, t3, &["--runtime", engine], "compaction", source);
+    assert_eq!(routes[0]["status"], "requires_evidence");
+    assert_eq!(routes[0]["via"], "timeline");
+    assert!(routes[0].get("preview_adapter").is_none());
+    assert_eq!(
+        workflow(&cli.root, t3, &["--runtime", engine], "defer", source)[0]["status"],
+        "unsupported"
+    );
+    let preview = cli.json(&[
+        "ingest",
+        "inspect",
+        "claude-code",
+        "--file",
+        &file,
+        "--harness",
+        t3,
+        "--runtime",
+        engine,
+    ]);
+    assert_eq!(preview["requests"], 1);
+    let (run, run_file) = cli.start();
+    let routes = workflow(
+        &cli.root,
+        direct,
+        &["--native-version", "2.1.353"],
+        "compaction",
+        source,
+    );
+    assert_eq!(routes[0]["status"], "check_input");
+    assert_eq!(routes[0]["first_observed"], "2.1.340");
+    assert_eq!(routes[0]["native_versions"], ">=2.1.335");
+    assert_eq!(
+        workflow(&cli.root, direct, &[], "defer", "claude_code_otlp")[0]["status"],
+        "unsupported"
+    );
+    let before = fs::read(&run_file).unwrap();
+    let old = fs::read_to_string(&file)
+        .unwrap()
+        .replace("2.1.353", "2.1.334");
+    fs::write(&file, &old).unwrap();
+    let rows = workflow(
+        &cli.root,
+        direct,
+        &["--native-version", "2.1.334"],
+        "compaction",
+        source,
+    );
+    assert_eq!(rows[0]["status"], "unsupported");
+    refused(
+        &cli.art(&["ingest", "claude-code", "--file", &file]),
+        "unsupported_engine_version",
+    );
+    assert_eq!(fs::read(&run_file).unwrap(), before);
+    // The first observed log is newer than the reader's actual version gate.
+    let rows = workflow(
+        &cli.root,
+        direct,
+        &["--native-version", "2.1.335"],
+        "compaction",
+        source,
+    );
+    assert_eq!(rows[0]["status"], "check_input");
+    assert_eq!(rows[0]["native_version_match"], true);
+    fs::write(&file, old.replace("2.1.334", "2.1.335")).unwrap();
+    cli.ingest(&file, None);
+    cli.ingest(&file, None);
+    assert_eq!(Cli::requests_in(&run_file), 1);
+    assert_eq!(cli.json(&["run", "status"])["active"]["run_id"], run);
+}
+
 /// A compaction call that was still running when the Run imported the log
 /// is answered after the deferral, two `user` records away from its
 /// `sent`: `finalize` reads it in the log and beside the transcript, and
@@ -1904,6 +1984,14 @@ impl Cli {
 #[test]
 fn a_deferred_run_is_closed_once_its_session_stops() {
     let cli = Cli::new();
+    let routes = workflow(
+        &cli.root,
+        "anthropic/claude-code/desktop",
+        &[],
+        "defer",
+        "claude_code_transcript",
+    );
+    assert_eq!(routes[0]["status"], "requires_evidence");
     let (run, run_file) = cli.start();
     let mut lines = vec![
         api("A-req", "2026-12-08T09:59:58.000Z"),
@@ -1929,6 +2017,7 @@ fn a_deferred_run_is_closed_once_its_session_stops() {
     let record: Value =
         serde_json::from_str(&fs::read_to_string(cli.deferred_record(&run)).unwrap()).unwrap();
     assert_eq!(record.get("gap_reason"), None);
+    assert_eq!(record["schema_version"], routes[0]["schema_version"]);
     let listed = cli.json(&["run", "deferred"]);
     assert_eq!(listed["deferred"][0]["run_id"], json!(run));
     assert_eq!(listed["deferred"][0]["selections"], json!(1));

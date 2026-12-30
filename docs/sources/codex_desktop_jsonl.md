@@ -121,7 +121,10 @@ See [guarded tool joins](#guarded-tool-joins) for calls between requests.
 
 Use the full numbered file and an independently verified
 [version 1 launch](../cli-design.md#import-a-verified-launch). Check for
-`guarded_import.native_child_history` first. A parent's completed
+`guarded_import.native_child_history` first. On builds advertising
+[workflow discovery](../cli-design.md#check-a-workflow-offline), check
+`inherited-history` on the T3 Codex source. The `native-child` row
+alone covers the single-header case. A parent's completed
 `SubAgentActivity` item of kind `started` can establish a delegation
 when the sender, child thread and item ID identify that launch uniquely.
 The child's own header alone cannot establish this.

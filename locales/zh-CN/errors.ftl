@@ -149,6 +149,7 @@ host-lock-unverified = ART 无法确认 Run 文件锁的持有者是否已退出
 host-write-failed = 无法写入本地 Run。请检查数据仓，重新预览后再重试。
 invalid-runtime-version = 引擎版本须为三段数字。未知时省略 --runtime-version。
 source-mismatch = 入口、引擎和实际来源须匹配 ingest capabilities 列出的组合。
+workflow-version-error = --native-version 须为 X.Y.Z。查询 T3 时须同时指定 --runtime。
 candidates = 候选：{ $values }
 work-item-elsewhere = 工作项 { $task } 不属于数据集 { $dataset } 声明的仓库 { $repo }。
 missing-data-config = 请在 data/v1/datasets.json 中声明数据集 { $dataset } 的工作项仓库。
