@@ -3,7 +3,7 @@
 //! A declared completeness says nothing about measurement. A Run without a
 //! usage record is unmeasured unless the summary of an ancestor covers it,
 //! by the same rule that adds `unmeasured_run` to a report's totals
-//! ([`crate::coverage::cover`]).
+//! (`crate::coverage::cover`).
 use std::collections::BTreeSet;
 
 use rusqlite::{OptionalExtension, params};
