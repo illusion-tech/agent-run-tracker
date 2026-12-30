@@ -39,17 +39,73 @@ struct Intent {
     window: Window,
     // Earlier segments have committed. The next may or may not have.
     committed: usize,
+    // Written under the Run lock before its atomic append. Only the exact
+    // predicted prefix proves a commit whose confirmation was interrupted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prepared: Option<Stamp>,
 }
 
 fn digest(book: &Book) -> String {
     bytes_digest(&serde_json::to_vec(book).expect("serializable book"))
 }
 
+// A second, much smaller file can exclude an unrelated Run when the
+// journal is damaged. It never proves coverage. Install it before adding
+// an owner, so an interrupted update can only overestimate membership.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Owners {
+    schema_version: u32,
+    runs: BTreeSet<String>,
+    digest: String,
+}
+
+fn owner_path(path: &Path) -> PathBuf {
+    path.parent()
+        .unwrap()
+        .with_file_name("checkpoint-owners")
+        .join(path.file_name().unwrap())
+}
+
+fn owner_digest(path: &Path, runs: &BTreeSet<String>) -> String {
+    bytes_digest(
+        &serde_json::to_vec(&(SCHEMA_VERSION, path.file_name(), runs)).expect("owner keys"),
+    )
+}
+
+pub(super) fn load_for_run(
+    root: &Path,
+    repo: &str,
+    id: &str,
+    cli: &GlobalOpts,
+) -> Result<Book, CliError> {
+    let path = path(root, repo);
+    load(&path, cli).or_else(|err| {
+        let known = fs::read(owner_path(&path))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Owners>(&bytes).ok());
+        if known.is_some_and(|owners| {
+            owners.schema_version == SCHEMA_VERSION
+                && owners.digest == owner_digest(&path, &owners.runs)
+                && !owners.runs.contains(&content_digest(id))
+        }) {
+            Ok(Book::default())
+        } else {
+            Err(err)
+        }
+    })
+}
+
 pub(super) fn load(path: &Path, cli: &GlobalOpts) -> Result<Book, CliError> {
     let invalid = || error(cli, "checkpoint_unavailable");
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Book::default()),
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                && matches!(owner_path(path).try_exists(), Ok(false)) =>
+        {
+            return Ok(Book::default());
+        }
         Err(_) => return Err(invalid()),
     };
     let envelope: Envelope = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
@@ -60,6 +116,34 @@ pub(super) fn load(path: &Path, cli: &GlobalOpts) -> Result<Book, CliError> {
 }
 
 impl Book {
+    fn save_owners(&self, path: &Path, cli: &GlobalOpts) -> Result<(), CliError> {
+        // Establish the empty journal first. An index without a journal
+        // means progress was lost, even after the very first interruption.
+        if !path
+            .try_exists()
+            .map_err(|_| error(cli, "checkpoint_unavailable"))?
+        {
+            Self::default().save(path, cli)?;
+        }
+        let runs = self
+            .entries
+            .iter()
+            .flat_map(Entry::segments)
+            .map(|s| content_digest(&s.run_id))
+            .collect();
+        let owners = Owners {
+            schema_version: SCHEMA_VERSION,
+            digest: owner_digest(path, &runs),
+            runs,
+        };
+        let bytes = serde_json::to_vec(&owners).expect("serializable owners");
+        let index = owner_path(path);
+        if fs::read(&index).ok().as_ref() != Some(&bytes) {
+            write_bytes_atomic(&index, &bytes).map_err(|_| error(cli, "checkpoint_unavailable"))?;
+        }
+        Ok(())
+    }
+
     fn save(&self, path: &Path, cli: &GlobalOpts) -> Result<(), CliError> {
         let bytes = serde_json::to_vec(&json!({
             "schema_version":SCHEMA_VERSION, "digest":digest(self), "book":self
@@ -97,23 +181,20 @@ impl Book {
         };
         let entry = &mut self.entries[i];
         if let Some(intent) = &entry.in_flight {
-            // After a crash re-preview the whole batch. Content may have
-            // grown, but the authorized ranges and owners cannot change.
-            let shape = |s: &Segment| {
-                (
-                    s.run_id.clone(),
-                    s.year_month.clone(),
-                    s.range,
-                    s.sources.clone(),
-                    s.auxiliary_sources.clone(),
-                )
-            };
-            if !intent
-                .window
-                .segments
-                .iter()
-                .map(shape)
-                .eq(window.segments.iter().map(shape))
+            // Check the suffix shape here. recover_commits verifies the
+            // evidence for each omitted segment in preview and under lock.
+            let original = &intent.window.segments;
+            let skip = original.len().saturating_sub(window.segments.len());
+            if original.len() - skip != window.segments.len()
+                || original[skip..]
+                    .iter()
+                    .zip(&window.segments)
+                    .any(|(old, new)| {
+                        old.run_id != new.run_id
+                            || old.year_month != new.year_month
+                            || old.range != new.range
+                            || old.sources != new.sources
+                    })
             {
                 return Err(error(cli, "checkpoint_replay_required"));
             }
@@ -153,6 +234,87 @@ impl Book {
 }
 
 impl Entry {
+    pub(super) fn recovery_key(&self) -> Option<String> {
+        self.in_flight
+            .as_ref()
+            .map(|intent| bytes_digest(&serde_json::to_vec(intent).expect("serializable intent")))
+    }
+
+    // Called after verifying the recorded prefixes, first on a disposable
+    // preview and again under the ingest lock. Never open omitted sources.
+    pub(super) fn recover_commits(
+        &mut self,
+        root: &Path,
+        repo: &str,
+        replay: &Window,
+    ) -> Result<(), &'static str> {
+        let Some(mut intent) = self.in_flight.take() else {
+            return Ok(());
+        };
+        if let Some(expected) = intent.prepared {
+            let next = intent
+                .window
+                .segments
+                .get(intent.committed)
+                .ok_or("checkpoint_unavailable")?;
+            let path = crate::resolve_run_file(root, repo, &next.year_month, &next.run_id)
+                .map_err(|_| "checkpoint_run_changed")?;
+            let raw = fs::read_to_string(path).map_err(|_| "checkpoint_run_changed")?;
+            if expected.matches_prefix(raw.as_bytes()) {
+                self.records.insert(next.run_id.clone(), expected);
+                self.verify_record(&next.run_id, &raw)?;
+                intent.committed += 1;
+            }
+        }
+        let skip = intent
+            .window
+            .segments
+            .len()
+            .saturating_sub(replay.segments.len());
+        if skip > intent.committed
+            || intent.window.segments[..skip]
+                .iter()
+                .any(|s| !self.records.contains_key(&s.run_id))
+        {
+            return Err("checkpoint_replay_required");
+        }
+        for (index, new) in replay.segments.iter().enumerate() {
+            let old = &intent.window.segments[skip + index];
+            if old.auxiliary_sources == new.auxiliary_sources {
+                continue;
+            }
+            // An expired header cannot carry its diagnostic binding.
+            // Only a durable segment can supply that binding instead.
+            if skip + index >= intent.committed
+                || new
+                    .auxiliary_sources
+                    .iter()
+                    .any(|(n, key)| old.auxiliary_sources.get(n) != Some(key))
+                || old.auxiliary_sources.keys().any(|n| {
+                    !new.auxiliary_sources.contains_key(n)
+                        && !new
+                            .gaps
+                            .iter()
+                            .any(|g| g.ordinal == *n && g.reason == "missing_t3_turn")
+                })
+            {
+                return Err("checkpoint_replay_required");
+            }
+        }
+        intent.window.segments.truncate(intent.committed);
+        // A shared window also contains fingerprints for segments that
+        // might never have been written. Do not confirm those sources.
+        intent.window.sources.retain(|key, _| {
+            intent
+                .window
+                .segments
+                .iter()
+                .any(|s| s.sources.contains(key) || s.auxiliary_sources.values().any(|k| k == key))
+        });
+        self.accept(intent.window);
+        Ok(())
+    }
+
     pub(super) fn verify_sources(
         &self,
         files: &[PathBuf],
@@ -278,6 +440,28 @@ impl Entry {
             // A T3 gap is tied to a launch. A direct pending tool is tied
             // to its entire selection and needs a replay covering it.
             if self.scope.adapter == Adapter::T3 {
+                // A missing header says nothing about an earlier reading
+                // on this owner. Preserve its last gap, including a pending
+                // tool, or keep the verified turn closed. An absent launch
+                // on a different Run never inherits this evidence.
+                new.gaps.retain_mut(|gap| {
+                    if gap.reason != "missing_t3_turn" {
+                        return true;
+                    }
+                    let Some(previous) = self.confirmed.iter().rev().find(|s| {
+                        s.run_id == new.run_id
+                            && (s.range.first..=s.range.last).contains(&gap.ordinal)
+                            && !s.reassigned.contains(&gap.ordinal)
+                    }) else {
+                        return true;
+                    };
+                    if let Some(prior) = previous.gaps.iter().find(|g| g.ordinal == gap.ordinal) {
+                        gap.clone_from(prior);
+                        true
+                    } else {
+                        false
+                    }
+                });
                 for old in &mut self.confirmed {
                     // Preserve the bindings of any segment this replay
                     // replaces, even if it omits a previously selected log.
@@ -309,7 +493,12 @@ pub(crate) struct Pending<'a> {
 
 impl Batch<'_> {
     /// Called after locked validation and staging, before the JSONL commit.
-    pub(crate) fn begin(&self, index: usize, held: &str) -> Result<Pending<'_>, CliError> {
+    pub(crate) fn begin(
+        &self,
+        index: usize,
+        held: &str,
+        expected: Stamp,
+    ) -> Result<Pending<'_>, CliError> {
         let mut book = load(&self.path, self.cli)?;
         let entry = book.entry(&self.scope, &self.window, self.cli)?;
         let segment = self
@@ -326,19 +515,34 @@ impl Batch<'_> {
             .verify_record(&segment.run_id, held)
             .map_err(|code| error(self.cli, code))?;
         if index == 0 {
+            if self.recovery != entry.recovery_key() {
+                return Err(crate::direct::stale(self.cli));
+            }
+            entry
+                .verify_runs(&self.root, &self.repo)
+                .map_err(|c| error(self.cli, c))?;
             entry.verify_sources(&self.files, &self.window.sources, self.cli)?;
+            if self.scope.adapter == Adapter::T3 {
+                entry
+                    .recover_commits(&self.root, &self.repo, &self.window)
+                    .map_err(|c| error(self.cli, c))?;
+            }
             entry.in_flight = Some(Intent {
                 window: self.window.clone(),
                 committed: 0,
+                prepared: None,
             });
-            book.save(&self.path, self.cli)?;
-        } else if entry
-            .in_flight
-            .as_ref()
-            .is_none_or(|i| i.committed != index || i.window != self.window)
-        {
-            return Err(error(self.cli, "checkpoint_replay_required"));
         }
+        let intent = entry
+            .in_flight
+            .as_mut()
+            .filter(|i| i.committed == index && i.window == self.window)
+            .ok_or_else(|| error(self.cli, "checkpoint_replay_required"))?;
+        intent.prepared = Some(expected);
+        if index == 0 {
+            book.save_owners(&self.path, self.cli)?;
+        }
+        book.save(&self.path, self.cli)?;
         Ok(Pending { batch: self, book })
     }
 }
@@ -359,7 +563,14 @@ impl Pending<'_> {
             .get(intent.committed)
             .ok_or_else(|| error(batch.cli, "checkpoint_unavailable"))?;
         let raw = fs::read(path).map_err(|_| error(batch.cli, "checkpoint_run_changed"))?;
-        entry.records.insert(owner.run_id.clone(), Stamp::of(&raw));
+        let expected = intent
+            .prepared
+            .take()
+            .ok_or_else(|| error(batch.cli, "checkpoint_unavailable"))?;
+        if !expected.matches_prefix(&raw) {
+            return Err(error(batch.cli, "checkpoint_run_changed"));
+        }
+        entry.records.insert(owner.run_id.clone(), expected);
         intent.committed += 1;
         if intent.committed == intent.window.segments.len() {
             let complete = entry.in_flight.take().unwrap();
@@ -369,10 +580,10 @@ impl Pending<'_> {
     }
 }
 
-#[test]
-fn interruption_before_the_first_commit_requires_a_reviewed_replay() {
+#[cfg(test)]
+fn fixture(label: &str) -> (RunTarget, GlobalOpts) {
     let root = std::env::temp_dir().join(format!(
-        "art-journal-{}-{}",
+        "art-journal-{label}-{}-{}",
         std::process::id(),
         crate::now_ms()
     ));
@@ -391,6 +602,120 @@ fn interruption_before_the_first_commit_requires_a_reviewed_replay() {
         repo: Some(target.repo.clone()),
         data_repo: Some(root.clone()),
     };
+    (target, cli)
+}
+
+#[test]
+fn only_a_durable_prepared_segment_survives_expired_headers() {
+    for durable in [false, true] {
+        let (owner, cli) = fixture(if durable { "written" } else { "unwritten" });
+        let root = &owner.root;
+        let path =
+            agent_run_tracker::write::run_file_path(root, &owner.repo, &owner.month, &owner.id);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let scope = Scope {
+            adapter: Adapter::T3,
+            source_id: content_digest("thread"),
+            task_ids: BTreeSet::from(["gh:example/demo#1".to_owned()]),
+            bounds: Bounds { first: 1, last: 4 },
+        };
+        let file = root.join("source");
+        fs::write(&file, "source").unwrap();
+        let mut sources = Sources::new();
+        let primary = observe(&mut sources, &file, "source", &cli).unwrap();
+        let pending = Gap {
+            ordinal: 2,
+            reason: "pending_tool_result".into(),
+            pending_tools: 1,
+        };
+        let mut first = Segment::new(
+            &owner,
+            Bounds { first: 1, last: 3 },
+            BTreeSet::from([primary]),
+            vec![pending.clone()],
+        );
+        let mut last = first.clone();
+        last.run_id = "run_01hq0fzb2g0000000000000001".into();
+        last.range = Bounds { first: 4, last: 4 };
+        last.gaps.clear();
+        let diagnostic = root.join("diagnostic");
+        fs::write(&diagnostic, "log").unwrap();
+        let mut original = sources.clone();
+        let key = observe(&mut original, &diagnostic, "log", &cli).unwrap();
+        first.auxiliary_sources.insert(1, key.clone());
+        let preview = |segments: Vec<Segment>| {
+            let with_log = !segments[0].auxiliary_sources.is_empty();
+            let mut files = vec![file.clone()];
+            if with_log {
+                files.push(diagnostic.clone());
+            }
+            Batch::review(
+                &cli,
+                &owner,
+                scope.clone(),
+                Window {
+                    segments,
+                    sources: if with_log {
+                        original.clone()
+                    } else {
+                        sources.clone()
+                    },
+                },
+                files,
+                &mut String::new(),
+            )
+        };
+        let batch = preview(vec![first.clone(), last.clone()]).unwrap();
+        drop(batch.begin(0, "", Stamp::of(b"turns\n")).unwrap());
+        let held = if durable { "turns\n" } else { "" };
+        fs::write(&path, held).unwrap();
+        let before = fs::read(&batch.path).unwrap();
+        assert_eq!(preview(vec![last.clone()]).is_ok(), durable);
+        assert_eq!(fs::read(&batch.path).unwrap(), before);
+        first.gaps = (1..=2)
+            .map(|ordinal| Gap {
+                ordinal,
+                reason: "missing_t3_turn".into(),
+                pending_tools: 0,
+            })
+            .collect();
+        first.auxiliary_sources.clear();
+        assert_eq!(preview(vec![first.clone(), last.clone()]).is_ok(), durable);
+        first.auxiliary_sources.insert(1, content_digest("changed"));
+        assert!(preview(vec![first.clone(), last.clone()]).is_err());
+        if durable {
+            first.auxiliary_sources.clear();
+        } else {
+            first.auxiliary_sources.insert(1, key.clone());
+        }
+        let replay = preview(vec![first.clone(), last.clone()]).unwrap();
+        let updated = format!("{held}replay\n");
+        let write = replay
+            .begin(0, held, Stamp::of(updated.as_bytes()))
+            .unwrap();
+        fs::write(&path, updated).unwrap();
+        write.confirm(&path).unwrap();
+        let second = path.with_file_name(format!("{}.jsonl", last.run_id));
+        let write = replay.begin(1, "", Stamp::of(b"last\n")).unwrap();
+        fs::write(&second, "last\n").unwrap();
+        write.confirm(&second).unwrap();
+        let book = load(&batch.path, &cli).unwrap();
+        let entry = &book.entries[0];
+        assert_eq!(entry.confirmed[0].auxiliary_sources[&1], key);
+        assert!(entry.sources.contains_key(&key));
+        assert_eq!(
+            entry.confirmed[0].gaps,
+            if durable { vec![pending] } else { first.gaps }
+        );
+        assert_eq!(entry.blocker(), Some("checkpoint_pending"));
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn interruption_before_the_first_commit_requires_a_reviewed_replay() {
+    let (target, cli) = fixture("desktop");
+    let root = target.root.clone();
     let file = root.join("source");
     let bounds = Bounds { first: 1, last: 5 };
     let preview = |raw: &str| {
@@ -430,7 +755,12 @@ fn interruption_before_the_first_commit_requires_a_reviewed_replay() {
         .unwrap()
     };
     // Drop the prepared transaction without committing any Run evidence.
-    drop(preview("original").unwrap().begin(0, "").unwrap());
+    drop(
+        preview("original")
+            .unwrap()
+            .begin(0, "", Stamp::of(b"record\n"))
+            .unwrap(),
+    );
     let interrupted = read();
     assert_eq!(interrupted.blocker, Some("checkpoint_replay_required"));
     assert_eq!(interrupted.summary["confirmed"], json!([]));
@@ -438,7 +768,7 @@ fn interruption_before_the_first_commit_requires_a_reviewed_replay() {
     assert!(preview("replacement").is_err());
     assert_eq!(read().summary, interrupted.summary);
     let replay = preview("original and later").unwrap();
-    let pending = replay.begin(0, "").unwrap();
+    let pending = replay.begin(0, "", Stamp::of(b"record\n")).unwrap();
     let path =
         agent_run_tracker::write::run_file_path(&root, &target.repo, &target.month, &target.id);
     fs::create_dir_all(path.parent().unwrap()).unwrap();

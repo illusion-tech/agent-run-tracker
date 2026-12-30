@@ -1298,18 +1298,9 @@ impl Input {
                         } else {
                             err
                         };
-                        if i == 0 {
-                            return err;
-                        }
-                        // Each earlier transaction is durable. Do not expose
-                        // the proof, filenames or even the list of Run IDs.
-                        err.details(json!({
-                            "outcome":"partial", "events_written":written,
-                            "events_skipped_duplicate":duplicates,
-                            "steps":{"targets":{
-                                "completed":i, "failed_index":i, "not_started":targets.len()-i-1
-                            }}
-                        }))
+                        // A failed checkpoint confirmation can follow a
+                        // durable append on this target too.
+                        err.target_failure(i, targets.len(), written, duplicates)
                     })?;
                 written += stats.written;
                 duplicates += stats.skipped_duplicates;

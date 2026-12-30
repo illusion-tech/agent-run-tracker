@@ -86,7 +86,7 @@ pub(super) fn guard_hosted(
     if crate::run_has_ended(contents) {
         return Ok(());
     }
-    let book = journal::load(&journal::path(&target.root, &target.repo), cli)?;
+    let book = journal::load_for_run(&target.root, &target.repo, &target.id, cli)?;
     let Some(entry) = book.entries.iter().find(|e| e.has(&target.id)) else {
         return Ok(());
     };
@@ -211,8 +211,8 @@ pub(super) fn direct<'a>(
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Stamp {
-    len: usize,
-    digest: String,
+    pub(super) len: usize,
+    pub(super) digest: String,
 }
 
 impl Stamp {
@@ -358,9 +358,12 @@ pub(crate) struct Window {
 pub(crate) struct Batch<'a> {
     cli: &'a GlobalOpts,
     path: PathBuf,
+    root: PathBuf,
+    repo: String,
     scope: Scope,
     window: Window,
     files: Vec<PathBuf>,
+    recovery: Option<String>,
 }
 
 impl<'a> Batch<'a> {
@@ -388,6 +391,12 @@ impl<'a> Batch<'a> {
             .verify_runs(&target.root, &target.repo)
             .map_err(|code| error(cli, code))?;
         prior.verify_sources(&files, &window.sources, cli)?;
+        let recovery = prior.recovery_key();
+        if scope.adapter == Adapter::T3 {
+            prior
+                .recover_commits(&target.root, &target.repo, &window)
+                .map_err(|code| error(cli, code))?;
+        }
         // The underlying selections bind the inspected evidence, including
         // joins outside the batch. Include paths and owners here. Whole-file
         // stamps are for continuity between writes, since an unrelated tail
@@ -400,6 +409,7 @@ impl<'a> Batch<'a> {
                     &selection,
                     &scope,
                     &window.segments,
+                    &recovery,
                     bytes_digest(
                         crate::canonical_root(&target.root)?
                             .as_os_str()
@@ -412,9 +422,12 @@ impl<'a> Batch<'a> {
         Ok(Self {
             cli,
             path,
+            root: target.root.clone(),
+            repo: target.repo.clone(),
             scope,
             window,
             files,
+            recovery,
         })
     }
 }
@@ -425,10 +438,12 @@ pub(super) fn list(cfg: &UserConfig, cli: &GlobalOpts, run: Option<&str>) -> Res
         &crate::repos_dir(&root),
         &resolve_repo_name(cli.repo.as_deref(), cfg),
     )?;
-    if let Some(id) = run {
+    let book = if let Some(id) = run {
         crate::validate_run_id(id).map_err(CliError::Validation)?;
-    }
-    let book = journal::load(&journal::path(&root, &repo), cli)?;
+        journal::load_for_run(&root, &repo, id, cli)?
+    } else {
+        journal::load(&journal::path(&root, &repo), cli)?
+    };
     let rows: Vec<Value> = book
         .entries
         .iter()
@@ -463,7 +478,7 @@ pub(super) fn check(
     files: &[PathBuf],
     cli: &GlobalOpts,
 ) -> Result<Option<Check>, CliError> {
-    let book = journal::load(&journal::path(root, repo), cli)?;
+    let book = journal::load_for_run(root, repo, id, cli)?;
     let Some(entry) = book.entries.iter().find(|e| e.has(id)) else {
         return if files.is_empty() {
             Ok(None)

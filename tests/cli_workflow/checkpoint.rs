@@ -421,15 +421,16 @@ fn checkpoint_60_launches_in_50_header_windows_equal_one_shot() {
     use std::{io::Write, process::Stdio};
     let (w, id) = started("checkpoint-windows");
     let (control, other) = started("checkpoint-all");
-    let import = |first: usize, last: usize, key: Option<&str>| {
-        let mut page = window(&id, last.saturating_sub(49).max(1), last);
+    let import = |first: usize, last: usize, count: usize, key: Option<&str>| {
+        let visible = count.saturating_sub(49).max(1);
+        let mut page = window(&id, visible, count);
         for r in page["recentRuns"].as_array_mut().unwrap() {
             r.as_object_mut().unwrap().remove("fileIndex");
         }
-        assert_eq!(page["recentRuns"].as_array().unwrap().len(), last.min(50));
+        assert_eq!(page["recentRuns"].as_array().unwrap().len(), count.min(50));
         let input = json!({"schema_version":1,"fromOrdinal":first,"toOrdinal":last,
             "pages":[{"thread":page["thread"],"recentRuns":page["recentRuns"],"items":page["items"]}],
-            "bindings":(first..=last).map(|n|json!({"ordinal":n,"driverKind":"codex","source":"cx",
+            "bindings":(first.max(visible)..=last).map(|n|json!({"ordinal":n,"driverKind":"codex","source":"cx",
             "sessionId":"private-session-shared",
             "itemId":format!("turn-item:provider:codex:native-item:msg_private-codex-{n:04}")})).collect::<Vec<_>>()});
         let mut cmd = w.command(&w.tree);
@@ -469,8 +470,16 @@ fn checkpoint_60_launches_in_50_header_windows_equal_one_shot() {
     };
     for (first, last) in [(1, 35), (31, 60)] {
         fs::write(w.tree.join(FILES[0]), history(last)).unwrap();
-        let preview = import(first, last, None);
-        let result = import(first, last, preview["selection"].as_str());
+        if last == 60 {
+            let before = snapshot(&w, std::slice::from_ref(&id));
+            let dry = import(1, 35, 60, None);
+            let replay = import(1, 35, 60, dry["selection"].as_str());
+            assert_eq!(replay["events_written"], 0);
+            assert_eq!(snapshot(&w, std::slice::from_ref(&id)), before);
+            assert_eq!(progress(&w, &id)["confirmed"][0]["gaps"], json!([]));
+        }
+        let preview = import(first, last, last, None);
+        let result = import(first, last, last, preview["selection"].as_str());
         assert_eq!(result["turns"], preview["turns"]);
         let cp = progress(&w, &id);
         if last == 35 {
@@ -540,7 +549,7 @@ fn another(w: &Workspace, name: &str, task: &str) -> (std::path::PathBuf, String
 }
 
 #[test]
-fn checkpoint_partial_multi_run_commit_requires_replay_of_both_owners() {
+fn checkpoint_partial_multi_run_commit_supports_full_replay_and_rejects_an_incomplete_tail() {
     let (w, first) = started("checkpoint-interrupted");
     let (tree, second) = another(&w, "second", "one");
     let ids = [first, second];
@@ -850,6 +859,7 @@ fn checkpoint_capabilities_do_not_promise_completion_for_other_readers() {
         assert_eq!(contract["schema_version"], 1, "{caps}");
         assert_eq!(contract["complete_with_verified_sources"], complete);
         assert_eq!(contract["ended_owner_replay"], harness == T3);
+        assert_eq!(contract["verified_prefix_replay"], harness == T3);
         assert_eq!(contract["batch_auxiliary_logs"], harness == T3 && !complete);
     }
     let incompatible = success(command(

@@ -1720,7 +1720,7 @@ in `checkpoints` has these fields.
 | `scope` | Adapter, opaque source identity, work items and fixed bounds |
 | `confirmed` | Committed intervals with Run ID, storage month, primary `sources` and outstanding gaps. Optional `auxiliary_sources` maps launch ordinals to verified diagnostic file keys. `reassigned` lists former placeholders resolved by another Run |
 | `unconfirmed` | Holes and tail of the authorized interval, excluding committed ranges even when they still have gaps |
-| `in_flight` | Interrupted or ongoing batch. The first `committed` segments committed. The next may also have committed. Re-preview the whole batch |
+| `in_flight` | Interrupted or ongoing batch. `committed` counts confirmed writes. An optional `prepared` fingerprint lets ART check whether the next segment reached its Run |
 | `sources` | Local file identities and verified byte lengths and digests |
 | `next` | Replay a batch, collect a missing range, resolve pending evidence or verify the sources |
 
@@ -1764,13 +1764,23 @@ Start a checkpoint on linked, open Runs. Look for
 `sources[].checkpoint.batch_auxiliary_logs` in the capability response
 before relying on either feature. If one T3 owner ends before
 the collection finishes, preview its original segment again with the
-same bounds, thread, tasks and owner. An interrupted batch still needs
-all segments, including ended owners. For a late turn, replay the
+same bounds, thread, tasks and owner. For a late turn, replay the
 affected range within a recorded segment. An ordinary late import alone
 cannot clear the private gap. Replaying can settle another owner's
 readiness. It cannot change an existing end or give an ended Run a
 new launch. A Code Mode wait that returned a running status counts as
 a resolved poll. The script itself still needs a terminal result.
+
+After an interruption, check that the writer has stopped and preview
+the batch again. When `sources[].checkpoint.verified_prefix_replay` is
+true, you may omit leading T3 segments if ART verifies their committed
+Run prefixes. Keep every remaining segment in its original order,
+including any ended owners. For example, if A covered 1–5 and B was
+interrupted on 6–35, keep `--checkpoint 1 60` and replay B on 6–35.
+If only launches 11–60 remain visible, 6–10 still need evidence.
+An expired header preserves any previous verified result or pending
+tool on its owner. The preview describes the current inputs. Use
+`run checkpoints` after confirmation to inspect cumulative gaps.
 
 Keep the primary transcript for each Run. A later batch may explicitly
 bind an authorized Claude compaction log or Antigravity ACP log, or
@@ -1778,7 +1788,9 @@ omit a diagnostic file it does not use. Preview the new selection.
 Once a launch has a confirmed diagnostic file, use that same file
 when revisiting the launch. Omitting it preserves the binding.
 A different path or changed prefix fails verification. For an interrupted batch,
-preserve the original primary and auxiliary bindings.
+preserve the original primary and auxiliary bindings of each replayed segment.
+If a verified launch has lost its header, ART retains its diagnostic
+binding even though the current page can no longer supply it.
 
 For a separately verified T3 or native Codex child, use its own
 `--agent-ref child-N`, delegation evidence and reviewed selection
@@ -1813,13 +1825,19 @@ Explicit `--run` preserves the pointer.
 
 | Blocker | Recovery |
 | --- | --- |
-| `checkpoint_replay_required` | Check for a live writer. Re-preview the interrupted batch with every original Run and interval |
+| `checkpoint_replay_required` | Check for a live writer. Re-preview the original batch or its remaining T3 segments after a verified prefix |
 | `checkpoint_range_missing`, `checkpoint_pending` | Inspect missing intervals and per-segment gaps. Re-import the affected positions with adequate evidence |
 | `checkpoint_sources_required`, `checkpoint_source_unreadable` | Check access and re-supply the original authorized files |
 | `checkpoint_source_grew` | Re-preview the affected range. Only append-only growth may advance a prior snapshot |
 | `checkpoint_source_changed`, `checkpoint_scope_changed` | Recover the verified source, owners and bounds. A replacement file or changed permission needs separate review |
 | `checkpoint_run_changed` | Check every owner's Run file for lost or replaced records. Restore the original committed data before retrying |
-| `checkpoint_unsupported`, `checkpoint_unavailable`, `checkpoint_missing` | Verify the adapter and private data root. For an ended T3 owner, check the recorded segment. Preserve committed evidence and report any unresolved gap |
+| `checkpoint_unsupported`, `checkpoint_missing` | Verify the adapter and private data root. For an ended T3 owner, check the recorded segment. Preserve committed evidence and report any unresolved gap |
+| `checkpoint_unavailable` | Preserve the Run files. Check write access and restore the matching private journal and owner index if damaged |
+
+If the journal is unreadable, a valid owner index lets unrelated Runs
+continue ordinary imports and ends. An affected Run can still declare
+an explicit partial or unknown end without `--require-ready` or
+`--checkpoint-source`. Ordinary pending-work checks still apply.
 
 A new complete end on a checkpointed Run enforces readiness even
 without `--require-ready`. The Desktop reader always lacks request
@@ -5029,6 +5047,10 @@ verification. Partial results can also contain unknown steps. Both partial
 and unknown outcomes require `verify_target`. A named step may be
 `not_started`, `completed`, `already_done`, `failed` or `unknown`. For a T3
 batch, `steps.targets` gives the completed count, zero-based `failed_index`
-and remaining `not_started` count. A missing step or an empty object gives
+and remaining `not_started` count. If a Run commit succeeds and the
+checkpoint update fails, the outcome is `partial`. The receipt reports
+`steps.records` as `completed` or `already_done` and `steps.checkpoint`
+as `failed`. The event and duplicate counts include that Run as well as
+earlier targets. A missing step or an empty object gives
 no assurance of rollback. Stop automatic writes for an unknown version,
 unrecognized guidance, or a missing or malformed diagnostic.

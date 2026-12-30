@@ -2780,11 +2780,17 @@ impl RunTarget {
         txn.stage(&events)?;
         before_commit()?;
         let pending = checkpoint
-            .map(|(batch, index)| batch.begin(index, txn.contents()))
+            .map(|(batch, index)| {
+                let (len, digest) = txn.staged_fingerprint()?;
+                batch.begin(index, txn.contents(), checkpoint::Stamp { len, digest })
+            })
             .transpose()?;
         let committed = txn.commit()?;
         if let Some(pending) = pending {
-            pending.confirm(&committed.report().path)?;
+            let report = committed.report();
+            pending
+                .confirm(&report.path)
+                .map_err(|e| e.checkpoint_failed(report))?;
         }
         after_commit();
         Ok(committed.into_report())

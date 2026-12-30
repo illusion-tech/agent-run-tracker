@@ -425,6 +425,7 @@ pub(super) fn execute(
                     "requires":["--repo","--data-repo","--run","--checkpoint","--expect-selection"],
                     "complete_with_verified_sources":s.source==CODEX_DESKTOP,
                     "ended_owner_replay":harness==T3,
+                    "verified_prefix_replay":harness==T3,
                     "batch_auxiliary_logs":harness==T3 && matches!(s.source,CLAUDE_TRANSCRIPT | ANTIGRAVITY),
                     "recovery":"run checkpoints"
                 });
