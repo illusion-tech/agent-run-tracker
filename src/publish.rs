@@ -398,6 +398,10 @@ impl Progress {
 
 /// Like [`publish_scoped`], also tracking the attempted steps. The original
 /// report and error types remain usable by existing library clients.
+///
+/// # Errors
+/// Returns the same failures as [`publish_scoped`]. On failure, inspect
+/// `progress` before repeating any write, including a push with no receipt.
 pub fn publish_with_progress(
     request: &Request<'_>,
     forge: &mut dyn Forge,
@@ -424,13 +428,15 @@ pub fn publish_with_progress(
     }
     match &request.unit {
         Unit::Task(task) => {
-            parse_work_item(task).map_err(WriteError::Validation)?;
+            parse_work_item(task)
+                .map_err(|e| progress.failure("invalid_work_item", WriteError::Validation(e)))?;
             let datasets = Datasets::load(request.root).map_err(WriteError::Validation)?;
             if let Some(violation) = work_item_violation(datasets.as_ref(), request.dataset, task) {
                 return Err(WriteError::Validation(violation.to_string()).into());
             }
         }
-        Unit::Run(run) => validate_run_id(run).map_err(WriteError::Validation)?,
+        Unit::Run(run) => validate_run_id(run)
+            .map_err(|e| progress.failure("invalid_run_id", WriteError::Validation(e)))?,
     }
 
     let repo = open_repo(request.root)?;
@@ -513,7 +519,13 @@ pub fn publish_with_progress(
         })
         .filter(PinCheck::needs_notice);
 
-    let selected = select(request.root, &repo, request.dataset, &request.unit)?;
+    let selected = select(
+        request.root,
+        &repo,
+        request.dataset,
+        &request.unit,
+        progress,
+    )?;
     let mut files = Vec::with_capacity(selected.len());
     let mut violations = Vec::new();
     for file in &selected {
@@ -849,6 +861,7 @@ fn check_open_before_update(
     };
     let mut blocked = Vec::new();
     let mut unknown = false;
+    let mut other_base = false;
     for (into, pr) in forge
         .list_open_from(remote_url, branch)
         .map_err(unchecked)?
@@ -865,6 +878,7 @@ fn check_open_before_update(
             Some(false) if state.auto_merge && !allowed => "auto_merge".to_owned(),
             Some(_) => continue,
         };
+        other_base |= into != base;
         blocked.push(format!("{} (base {into}): {reason}", pr.url));
     }
     if blocked.is_empty() {
@@ -873,6 +887,9 @@ fn check_open_before_update(
     }
     progress.code = Some(if unknown {
         "merge_queue_unknown"
+    } else if other_base {
+        // --auto-merge cannot authorize a PR into a different base.
+        "other_base_merge_pending"
     } else {
         "merge_authorization_required"
     });
@@ -1152,6 +1169,7 @@ fn select(
     repo: &Repo,
     dataset: &str,
     unit: &Unit,
+    progress: &mut Progress,
 ) -> Result<Vec<Selected>, WriteError> {
     let repos = repos_dir(root);
     let dir = repos.join(dataset);
@@ -1194,11 +1212,13 @@ fn select(
         }
         let rel = relative(root, path)?;
         if !ended {
+            progress.code = Some("run_not_ended");
             return Err(WriteError::Validation(format!(
                 "{rel}: Run 尚未结束，结束后再发布 (run_not_ended)"
             )));
         }
         if links.is_empty() {
+            progress.code = Some("run_without_work_item");
             return Err(WriteError::Validation(format!(
                 "{rel}: Run 没有关联任何工作项；先用 `art run link-task` 关联 (run_without_work_item)"
             )));
@@ -1240,12 +1260,17 @@ fn select(
         && selected.iter().any(|f| f.kind == FileKind::Links)
     {
         let mut db = crate::store::TelemetryDb::open_in_memory().map_err(WriteError::Runtime)?;
-        db.load_repo_dir(&dir)
-            .map_err(|_| WriteError::Validation("invalid_links".into()))?;
+        db.load_repo_dir(&dir).map_err(|_| {
+            progress.failure(
+                "invalid_links",
+                WriteError::Validation("invalid_links".into()),
+            )
+        })?;
         let report = db
             .report_links(task, None, false)
-            .map_err(|code| WriteError::Validation(code.into()))?;
+            .map_err(|code| progress.failure(code, WriteError::Validation(code.into())))?;
         if report.linked.is_none_or(|s| !s.stale.is_empty()) {
+            progress.code = Some("stale_selection");
             return Err(WriteError::Validation("stale_selection".into()));
         }
     }

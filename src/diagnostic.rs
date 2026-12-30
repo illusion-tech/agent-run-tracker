@@ -57,6 +57,7 @@ fn retry(code: &str) -> &'static str {
         | "auto_merge_check_failed"
         | "pr_check_failed"
         | "merge_queue_unknown"
+        | "other_base_merge_pending"
         | "push_outcome_unknown"
         | "pr_lookup_failed"
         | "pr_create_outcome_unknown"

@@ -1,6 +1,6 @@
 //! `art publish` through the CLI: the JSON of a dry run and of a push to a
 //! bare repository that stands in for the remote.
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Output;
 
 use serde_json::Value;
@@ -19,9 +19,8 @@ fn json(cwd: &Path, args: &[&str]) -> Value {
     serde_json::from_slice(&out.stdout).unwrap()
 }
 
-#[test]
-fn publish_reports_what_it_pushes() {
-    let root = temp_dir("publish-cli");
+fn publication_repo(label: &str) -> (PathBuf, PathBuf, PathBuf) {
+    let root = temp_dir(label);
     let remote = root.join("remote.git");
     run_git(
         &root,
@@ -53,6 +52,95 @@ fn publish_reports_what_it_pushes() {
         &["remote", "add", "origin", remote.to_str().unwrap()],
     );
     run_git(&data, &["push", "--quiet", "origin", "main"]);
+    (root, remote, data)
+}
+
+#[test]
+fn publication_selection_preserves_the_recovery_action() {
+    use std::fs;
+    let (root, _, data) = publication_repo("publish-selection");
+    let task = "gh:illusion-tech/demo#1";
+    let started = json(
+        &data,
+        &[
+            "run",
+            "start",
+            "--harness",
+            "openai/codex/cli",
+            "--task",
+            task,
+        ],
+    );
+    let run = started["run_id"].as_str().unwrap();
+    let check = |unit: [&str; 2], code, retry| {
+        for lang in ["en", "zh-CN"] {
+            let out = art(
+                &data,
+                &[
+                    "--lang",
+                    lang,
+                    "publish",
+                    unit[0],
+                    unit[1],
+                    "--via",
+                    "push",
+                    "--dry-run",
+                ],
+            );
+            assert_eq!(out.status.code(), Some(2), "{out:?}");
+            assert!(out.stdout.is_empty());
+            let diag: Value = serde_json::from_slice(&out.stderr).unwrap();
+            assert_eq!(diag["code"], code, "{diag}");
+            assert_eq!(diag["retry"], retry);
+            assert_eq!(diag["steps"]["push"], "not_started");
+        }
+    };
+    check(["--run", run], "run_not_ended", "verify_target");
+    let ended = json(&data, &["run", "end", "--status", "succeeded"]);
+    let prs = data.join("data/v1/repos/demo/prs/0000-0999");
+    fs::create_dir_all(&prs).unwrap();
+    fs::write(
+        prs.join("pr-7.json"),
+        serde_json::json!({
+            "schema_version":1,"repo":"demo","pr_number":7,"task_id":task,"merged":true,
+            "review_rework_rounds":1,"first_review_passed":false,"commit_mappings":[]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        data.join("batch.json"),
+        serde_json::json!({
+            "schema_version":1,"repo":"demo","task_id":task,"links":[{
+                "id":"101","run":run,"kind":"repair","scope":{"kind":"run"},
+                "source":{"kind":"github_review","pr":7,"round":1,"id":"7001"}
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    json(&data, &["sync", "links", "--file", "batch.json"]);
+    // Change the evidence after binding the link to the original duration.
+    let path = started["jsonl_path"].as_str().unwrap();
+    let raw = fs::read_to_string(path).unwrap();
+    let ms = ended["wall_time_ms"].as_u64().unwrap();
+    let changed = raw.replace(
+        &format!(r#""run_wall_time_ms":{ms}"#),
+        &format!(r#""run_wall_time_ms":{}"#, ms + 1),
+    );
+    assert_ne!(changed, raw);
+    fs::write(path, changed).unwrap();
+    assert_eq!(
+        json(&data, &["report", "links", task])["links"][0]["status"],
+        "stale_selection"
+    );
+    check(["--task", task], "stale_selection", "preview");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn publish_reports_what_it_pushes() {
+    let (root, remote, data) = publication_repo("publish-cli");
 
     let task = "gh:illusion-tech/demo#1";
     json(

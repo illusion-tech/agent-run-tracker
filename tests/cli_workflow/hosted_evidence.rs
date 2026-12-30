@@ -184,6 +184,9 @@ fn an_independent_inventory_can_arrive_first_and_never_creates_a_request() {
         json!(["missing_members"])
     );
     append(&w, &run, &full);
+    crate::diagnostics::check_receipt(&["ingest", "evidence"], &[], &dry);
+    let replay = success(evidence(&w, &run, &full, dry["selection"].as_str()));
+    crate::diagnostics::check_receipt(&["ingest", "evidence"], &["expect_selection"], &replay);
     let counts = |n: usize, gap: &str, affected: usize| {
         let report = task(&w);
         let c = &report["request_coverage"];

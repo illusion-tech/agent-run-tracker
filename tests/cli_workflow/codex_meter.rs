@@ -243,6 +243,14 @@ fn r02_one_meter_for_the_native_and_exec_samples() {
     steps["requests"][0]["response_id"] = json!("private-response");
     steps["run_inventory"]["response_ids"] = json!(["private-response"]);
     cli.append(&w);
+    let preview = success(cli.call(&w, None));
+    crate::diagnostics::check_receipt(&["ingest", "inspect"], &["primary_source"], &preview);
+    let replay = success(cli.call(&w, preview["selection"].as_str()));
+    crate::diagnostics::check_receipt(
+        &["ingest", "codex"],
+        &["primary_source", "expect_selection"],
+        &replay,
+    );
     assert!(amount(&w, "one", 400)["request_coverage"]["exact_request_count"].is_null());
     native.append(&w);
     success(command(&w, &["validate"]));

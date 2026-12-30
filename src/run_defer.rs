@@ -291,7 +291,7 @@ pub(super) fn defer(
     }
     let (tree, active) = lock_active_run(cwd, cli, expected)?;
     let id = active.run_id.clone();
-    validate_run_id(&id).map_err(CliError::Validation)?;
+    validate_run_id(&id).map_err(CliError::invalid_run_id)?;
     let root = active_data_root(cwd, cli, &active, ActiveWrite::Finish)?;
     let (git_dir, common) = git_dirs(cwd)?;
     // No import or end of the Run commits while its records move.
@@ -533,7 +533,7 @@ pub(super) fn finalize(
     run_id: &str,
     allow_partial: bool,
 ) -> Result<(), CliError> {
-    validate_run_id(run_id).map_err(CliError::Validation)?;
+    validate_run_id(run_id).map_err(CliError::invalid_run_id)?;
     let (git_dir, common) = git_dirs(cwd)?;
     let _lock = deferred::lock(&common, run_id).map_err(CliError::Runtime)?;
     let record = deferred::load(&common, run_id)
@@ -579,9 +579,19 @@ pub(super) fn finalize(
     if run_has_ended(txn.contents()) {
         drop(txn);
         // What an earlier attempt here left pending checks no end any more.
-        let _records = pending_state::lock(&git_dir, run_id).map_err(CliError::Runtime)?;
-        pending_state::remove(&git_dir, run_id).map_err(CliError::Runtime)?;
-        deferred::remove(&common, run_id).map_err(CliError::Runtime)?;
+        let cleanup = |err: String, pending: &str, deferred: &str| {
+            CliError::Runtime(err)
+                .partial(
+                    "deferred_cleanup_failed",
+                    json!({"run_end":"already_done","pending_cleanup":pending,"deferred_cleanup":deferred}),
+                )
+                .details(json!({"run_id":run_id,"already_ended":true,"events_written":0}))
+        };
+        let _records = pending_state::lock(&git_dir, run_id)
+            .map_err(|err| cleanup(err, "not_started", "not_started"))?;
+        pending_state::remove(&git_dir, run_id)
+            .map_err(|err| cleanup(err, "failed", "not_started"))?;
+        deferred::remove(&common, run_id).map_err(|err| cleanup(err, "completed", "failed"))?;
         if cli.json {
             println!(
                 "{}",
@@ -720,7 +730,7 @@ pub(super) fn finalize(
                 "deferred_cleanup_failed",
                 json!({"run_end":"completed","deferred_cleanup":"failed"}),
             )
-            .details(json!({"run_id":run_id,"events_written":committed.report().written}))
+            .details(json!({"run_id":run_id,"already_ended":false,"events_written":committed.report().written}))
     })?;
     let (mut written, mut skipped) = (0, 0);
     for (row, (w, s)) in rows

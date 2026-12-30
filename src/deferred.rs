@@ -90,6 +90,8 @@ pub fn path(common_dir: &Path, run_id: &str) -> Result<PathBuf, String> {
     Ok(dir(common_dir).join(format!("{run_id}.json")))
 }
 
+pub(crate) const LOCK_BUSY: &str = "另一进程正在推迟、收尾或结束 Run ";
+
 /// The lock of a Run's record, held while the Run is deferred, closed or
 /// ended. It fails at once when another process holds it, and the operating
 /// system releases it when its holder exits, even after a crash.
@@ -100,7 +102,7 @@ pub fn lock(common_dir: &Path, run_id: &str) -> Result<ProcessLock, String> {
     validate_run_id(run_id)?;
     ProcessLock::try_acquire(
         &dir(common_dir).join(format!("{run_id}.lock")),
-        &format!("另一进程正在推迟、收尾或结束 Run {run_id}"),
+        &format!("{LOCK_BUSY}{run_id}"),
     )
 }
 

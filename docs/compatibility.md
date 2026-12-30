@@ -300,6 +300,12 @@ on the command description. Older binaries can reject the command and emit
 unversioned diagnostics. Preserve their existing exit-code handling and
 stop automated retries when the effect of a write is unclear. In particular,
 absence of `published` does not prove that a push failed to reach the remote.
+In a description, combine common result fields with all matching variants.
+Use `selected_by` for projected reports. Check the full set of constraints
+before assembling a command. For instance, the event names accepted by
+`copilot install-hooks` are now listed by the parser. An unknown event still
+exits with code 2 and is classified as `invalid_value` at parse time.
+
 Rust callers can use `publish_with_progress` for step details. Existing
 publication entry points and receipt types remain available. These CLI
 changes require no record migration or changes to historical validation.

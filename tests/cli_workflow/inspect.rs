@@ -2202,6 +2202,31 @@ fn copilot_install_hooks_writes_a_valid_hook_file() {
     let report: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(report["events"].as_array().unwrap().len(), 2);
     assert_eq!(report["run_id"], run);
+    let path = ["copilot", "install-hooks"];
+    crate::diagnostics::check_receipt(&path, &[], &report);
+    let printed = run_art(
+        &root,
+        &config,
+        &[
+            "--json",
+            "--data-repo",
+            "data-example",
+            "--repo",
+            "example-repo",
+            "copilot",
+            "install-hooks",
+            "--otel-file",
+            "example.jsonl",
+            "--run",
+            run,
+            "--print",
+        ],
+    );
+    assert!(printed.status.success(), "{printed:?}");
+    let preview: Value = serde_json::from_slice(&printed.stdout).unwrap();
+    crate::diagnostics::check_receipt(&path, &["print"], &preview);
+    let cmd = preview["hooks"]["sessionEnd"][0]["bash"].as_str().unwrap();
+    assert!(cmd.contains("example-repo") && cmd.contains("data-example"));
 
     let hook: Value = serde_json::from_str(&fs::read_to_string(&target).unwrap()).unwrap();
     assert_eq!(hook["version"], 1);

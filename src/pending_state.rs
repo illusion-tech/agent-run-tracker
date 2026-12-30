@@ -199,6 +199,8 @@ fn path(git_dir: &Path, run_id: &str) -> Result<PathBuf, String> {
     Ok(dir(git_dir).join(format!("{run_id}.json")))
 }
 
+pub(crate) const LOCK_BUSY: &str = "另一进程正在写 Run ";
+
 /// The lock of a Run's record, held while the record is read and changed.
 ///
 /// # Errors
@@ -207,7 +209,7 @@ pub fn lock(git_dir: &Path, run_id: &str) -> Result<ProcessLock, String> {
     validate_run_id(run_id)?;
     ProcessLock::try_acquire(
         &dir(git_dir).join(format!("{run_id}.lock")),
-        &format!("另一进程正在写 Run {run_id} 的未完成记录"),
+        &format!("{LOCK_BUSY}{run_id} 的未完成记录"),
     )
 }
 

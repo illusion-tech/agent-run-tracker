@@ -11,7 +11,7 @@ are described on their GitHub Release pages.
 
 - **Query the CLI and handle partial failures** (#204). Run
   `art --json describe run end` or name another command to inspect its
-  arguments, results and side effects offline. JSON failures include a
+  arguments, mode-specific results and side effects offline. JSON failures include a
   stable code, retry guidance and known steps, including a push whose
   remote outcome still needs verification. A repeated `run finalize` cleanup
   failure identifies the existing end so callers can avoid a second write.

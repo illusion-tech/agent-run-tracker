@@ -31,6 +31,9 @@ such as `preview`, `guidance`, `refine` and error messages.
 Use `art --json describe` to discover commands without opening a repository,
 logs or credentials. For `schema_version: 1`, follow `subcommands` and check
 the leaf's arguments, groups, constraints, result, streams and effects.
+Check the constraints for the selected adapter and mode. Combine common
+result fields with every matching variant. Honor `selected_by` for a
+projected task report and treat omitted evidence as unknown.
 Read both streams and the exit status. On failure, use the final stderr
 diagnostic and [check the retry guidance](references/reconciliation.md#handle-errors-locally)
 before doing more work. A description never authorizes a write.

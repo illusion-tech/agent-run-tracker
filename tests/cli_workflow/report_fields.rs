@@ -245,6 +245,7 @@ fn empty_and_past_end_pages_are_terminal_and_never_expand_the_query() {
     put(&d, IMPL, &sample(IMPL));
     let max = usize::MAX.to_string();
     let past = read(&d, &["--fields", "runs", "--limit", &max, "--offset", &max]);
+    crate::diagnostics::check_receipt(&["report", "task"], &["fields", "limit", "offset"], &past);
     assert_eq!(
         past,
         json!({"runs":[],"page":{"field":"runs","offset":usize::MAX,"total":1,"returned":0,"next_offset":null}})
@@ -281,9 +282,23 @@ fn selection_errors_are_stable_before_config_or_cache_access() {
         let out = cli(&d, &args);
         assert_eq!(out.status.code(), Some(2), "{args:?} {out:?}");
         assert!(out.stdout.is_empty());
+        let diag = serde_json::from_slice::<Value>(&out.stderr).unwrap();
+        assert!(
+            matches!(
+                diag["code"].as_str(),
+                Some(
+                    "invalid_value" | "argument_conflict" | "missing_argument" | "unknown_argument"
+                )
+            ),
+            "{args:?} {diag}"
+        );
         assert_eq!(
-            serde_json::from_slice::<Value>(&out.stderr).unwrap(),
-            json!({"ok":false,"kind":"validation","error":"invalid_arguments"}),
+            diag,
+            json!({
+                "diagnostic_version":1, "ok":false, "kind":"validation", "phase":"parse",
+                "error":"invalid_arguments", "code":diag["code"], "retry":"never",
+                "outcome":"failed", "steps":{}
+            }),
             "{args:?}"
         );
     }
