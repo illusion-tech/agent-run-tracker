@@ -6,7 +6,7 @@ on:
   pull_request:
 
 jobs:
-  check:
+  workspace:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -15,9 +15,30 @@ jobs:
           components: rustfmt clippy
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+      - run: bash .github/scripts/test_workspace.sh
       # 发布任务只在发布新版本时生成发布说明，这里不发布，只测试并试生成。
       - run: bash .github/scripts/release_test.sh
+
+  cli_workflow:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-rust
+      - run: cargo test --locked --workspace --test cli_workflow
+
+  # 分支规则要求 check。即使上游失败或跳过，也要明确检查两路结果。
+  check:
+    needs: [workspace, cli_workflow]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require both Linux jobs
+        env:
+          WORKSPACE: ${{ needs.workspace.result }}
+          CLI_WORKFLOW: ${{ needs.cli_workflow.result }}
+        run: |
+          echo "workspace=$WORKSPACE cli_workflow=$CLI_WORKFLOW"
+          [[ "$WORKSPACE" == success && "$CLI_WORKFLOW" == success ]]
 
   i18n:
     name: CLI languages (${{ matrix.os }})
