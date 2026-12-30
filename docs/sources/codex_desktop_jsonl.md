@@ -452,15 +452,23 @@ those flat readings follows the ordinary overlap rules.
 Neither `last_token_usage` nor `thread_token_usage` adds a second charge.
 
 The adapter looks for the response in the **whole file** before applying
-the range. If a nonblank ID has no matching record, only Runs whose imported
-ranges include the marker have the gap `missing_compaction_response`. A marker with no usable
-ID may describe retention without a model call and adds no such gap.
+the range. A marker with no usable ID may describe retention without a
+model call and adds no gap. If a selected marker has a nonblank ID with
+no matching record, check the [workflow](../cli-design.md#check-a-workflow-offline).
 
-The gap persists in the latest `desktop_usage` revision even if it carries
-no usage. Repeated markers for one missing response count once. If the
-selection names A, B and A again, it has two gaps. Finding A outside the
-range leaves one. Finding B there clears the last gap. Neither response
-adds a request or tokens to the selection.
+- A T3 launch with a single header (v1) or a revert (v3) rejects the
+  selection with `evidence_request_count_mismatch`. Preview again when
+  the response is available.
+- A verified [child with inherited history](#inherited-native-child-history)
+  (v1), a turn (v4) or a timeline (v5) retains `missing_compaction_response`.
+- Direct Desktop imports record the gap only for Runs whose ranges
+  include the marker.
+
+For direct imports, the latest `desktop_usage` revision retains the gap
+even if it carries no usage. Repeated markers for one missing response
+count once. A selection naming A, B and A again has two gaps. Finding
+A outside the range leaves one. Finding B there clears the last gap.
+Neither response adds a request or tokens to the selection.
 
 Reports retain observed lower bounds and leave full tokens, cost
 and request count unknown, even if the Run was declared complete. No request

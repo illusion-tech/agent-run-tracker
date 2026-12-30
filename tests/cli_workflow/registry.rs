@@ -49,6 +49,38 @@ pub(super) fn workflow(
 }
 
 #[test]
+fn workflow_codex_cli_child_explains_both_import_paths() {
+    let cwd = temp_dir("workflow-cli-child");
+    let harness = "openai/codex/cli";
+    let rows = workflow(&cwd, harness, &[], "native-child", "codex_cli_jsonl");
+    assert_eq!(rows[0]["status"], "unsupported");
+    assert_eq!(rows[0]["via"], "none");
+    for (lang, direct, meter) in [
+        ("en", "CLI output", "root thread"),
+        ("zh-CN", "CLI 输出", "根线程"),
+    ] {
+        let out = super::run_art(
+            &cwd,
+            &cwd,
+            &[
+                "--lang",
+                lang,
+                "ingest",
+                "capabilities",
+                "--harness",
+                harness,
+                "--workflow",
+                "native-child",
+            ],
+        );
+        assert!(out.status.success(), "{out:?}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(text.contains(direct) && text.contains(meter), "{text}");
+    }
+    fs::remove_dir_all(cwd).unwrap();
+}
+
+#[test]
 fn workflow_queries_are_offline_and_do_not_promote_reader_support() {
     let cwd = temp_dir("workflow-offline");
     let t3 = "t3tools/t3code/desktop";

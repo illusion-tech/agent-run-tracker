@@ -89,11 +89,21 @@ requires timeline v5, a delegation receipt and a separate Run with
 in T3. Check `engine-switch` for each segment on the same thread.
 Preserve the exact `threadId` and `runId`, including the host's encoding.
 Never select a `thread:delegated-task:` thread as an independent root.
+Direct Codex CLI output cannot prove a native child relationship.
+For a direct Claude fork or continuation, use `--since-ms` to start at
+the new session's first prompt. Check that the range excludes copied
+requests even if they carry the new session ID.
 
 Query `compaction` separately from the main file. For Claude in T3,
 check for `timeline.compaction_file_index = "enclosed_answered_calls"`
-before adding a separately authorized log to the timeline. Check
-`incremental-replay` before collecting another batch.
+before adding a separately authorized log to the timeline. For Copilot
+OTel, inspect the whole file and select one complete session for import.
+Compactions count as ordinary `chat` spans and cannot be isolated.
+
+Check `incremental-replay` before collecting another batch. For Codex CLI
+work collected with the process meter, require the `process_meter` v1 row
+and matching version. Reuse the Run, launch and `--primary-source`.
+Never fall back to the `direct` row for the same work.
 Before another executor takes over, check [`defer`](#defer-the-end)
 independently. The Run must contain only bound direct Claude transcript
 imports.
@@ -355,6 +365,10 @@ For Antigravity check `position` and `created_at_ms`. A host child needs
 `child_host_thread_id`. A native Codex child needs `native_delegation`
 with `delegation_id`, `parent_thread_id` and `child_thread_id` instead.
 The root has neither. Do not add usage or free text.
+
+For Codex, a selected compaction marker with a response ID missing from
+the whole file blocks a single-header launch v1 or a revert launch v3.
+Wait for the response and preview again.
 
 For a child file with copied parent history, require
 `guarded_import.native_child_history.schema_version = 1`. Verify the

@@ -1409,6 +1409,7 @@ the ART version, a runtime ID or an adapter name.
 ```sh
 art ingest capabilities --harness t3tools/t3code/desktop --runtime openai/codex --workflow inherited-history
 art --json ingest capabilities --harness t3tools/t3code/desktop --runtime openai/codex --workflow incremental-replay --native-version 0.179.0
+art --json ingest capabilities --harness openai/codex/cli --workflow incremental-replay --native-version 0.179.0
 art --json ingest capabilities --harness anthropic/claude-code/desktop --workflow defer
 ```
 
@@ -1448,7 +1449,7 @@ measurement and imposes no minimum.
 
 | Workflow | What to verify |
 | --- | --- |
-| `native-child` | A T3 Codex child shares its parent's host thread, instance and session. Verify `native_delegation` and the single child header. A direct Desktop file can identify a thread without establishing a delegation. |
+| `native-child` | A T3 Codex child shares its parent's host thread, instance and session. Verify `native_delegation` and the single child header. A direct Desktop file can identify a thread without establishing a delegation. CLI output cannot prove a native child relationship. The process meter covers only the root thread. |
 | `inherited-history` | For a [Codex child with two headers](sources/codex_desktop_jsonl.md#inherited-native-child-history), require launch v1 and `guarded_import.native_child_history`. Keep the full file and use the inclusive child boundary. Launch v3 describes a revert. |
 | `host-delegation` | Query the child's runtime. Require distinct host threads and independent delegation evidence. Codex and Antigravity use a [verified launch](#import-a-verified-launch). [Delegated Claude threads](#delegated-claude-code-threads) use timeline v5 and a child Run with a registered parent. |
 | `engine-switch` | Check [timeline v5](#collect-a-t3-task-across-engines) for every measured segment. Start another Run on an engine, instance or native session change, including a return. |
@@ -1456,13 +1457,34 @@ measurement and imposes no minimum.
 | `incremental-replay` | Reuse the original targets and verify overlapping records. Re-preview after changes. Revisit an active prefix after the turn ends. Manual replay provides no automatic checkpoint. |
 | `defer` | Only [bound direct Claude transcript imports](#defer-the-end) qualify. Another executor can finalize after the files stop growing. A replayable source can still lack this operation. |
 
+For a [direct Claude fork or continuation](sources/claude_code_transcript.md#session-and-anchor),
+set `--since-ms` to the timestamp of the first prompt the new session
+wrote. Check that the range excludes copies even if their `sessionId` changed.
+
+For Codex CLI replay, match the original import method. The `direct` row
+applies to the whole execution output with its original `--execution-id`.
+The `process_meter` v1 row requires Codex 0.179.0. Keep the same Run,
+launch and `--primary-source` and preview any changed evidence again.
+Never switch to a direct import to replay metered work.
+
+For [Codex compaction](sources/codex_desktop_jsonl.md#context-compaction),
+check whether a selected marker names a response missing from the whole
+file. Single-header launch v1 and revert launch v3 reject that selection.
+An inherited child on launch v1, turn v4, timeline v5 and direct Desktop
+imports retain a gap.
+
+[Copilot OTel](sources/copilot_otel.md#request-mapping) counts a compaction
+as an ordinary finished `chat` span. The reader cannot identify individual
+compactions. Inspect reports file-wide diagnostics. Import one complete
+session at a time.
+
 For T3 turns and timelines, `encoded_launch_id` requires the exact host
 identifiers. Preserve the encoding of the thread inside `runId`.
 `no_delegate_root` excludes `thread:delegated-task:` threads from
 independent root selection. Check `timeline.delegation` for
 `own_run_with_parent` before importing a Claude delegate. A native
 Claude subagent file alone has only a `preview_only` route in T3.
-For hosted compactions, check that `timeline.compaction_file_index`
+For Claude compactions in T3, check that `timeline.compaction_file_index`
 declares `enclosed_answered_calls`. Keep any `missing_compactions` gaps.
 
 `input_checked` is always false. This command never reads private logs,

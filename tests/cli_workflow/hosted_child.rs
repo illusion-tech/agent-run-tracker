@@ -192,6 +192,19 @@ fn a03_copied_context_without_receipts_still_binds_the_preview() {
 fn a03_only_an_admitted_child_receipt_settles_its_compaction() {
     let (w, id) = started("child-compaction");
     let (mut log, mut proof) = child(&id, "child-1");
+    let routes = workflow(
+        &w.tree,
+        T3,
+        &["--runtime", CX],
+        "compaction",
+        "codex_desktop_jsonl",
+    );
+    let route = routes
+        .iter()
+        .find(|r| r["via"] == "launch" && r["schema_version"] == 1)
+        .unwrap();
+    let limits = route["limits"].as_array().unwrap();
+    assert!(limits.contains(&json!("inherited_marker_gap")), "{route}");
     let marker = json!({"type":"compacted","payload":{"compaction_response_id":"private-later",
         "latest_token_usage_record":log[11]["payload"]}});
     log.extend([marker.clone(), marker]);

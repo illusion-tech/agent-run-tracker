@@ -238,10 +238,12 @@ impl Query {
                         &["launch_items", "compaction_response"],
                         &["marker_only"],
                     );
+                    // Only a v1 child with inherited history can carry an unmatched
+                    // marker on its launch evidence. Other launches must match every row.
                     add(
                         Launch,
                         &["numbered_responses", "compaction_response"],
-                        &["marker_only"],
+                        &["single_header_requires_response", "inherited_marker_gap"],
                     );
                     add(
                         Revert,
@@ -250,7 +252,7 @@ impl Query {
                             "revert_history",
                             "compaction_response",
                         ],
-                        &["marker_only"],
+                        &["unmatched_marker_rejected"],
                     );
                 }
                 (NativeChild, false, CODEX_DESKTOP) => add(
@@ -258,7 +260,9 @@ impl Query {
                     &["child_thread"],
                     &["single_header", "no_delegation"],
                 ),
-                (NativeChild, false, CODEX_CLI) => add(Unsupported, &[], &["root_only"]),
+                (NativeChild, false, CODEX_CLI) => {
+                    add(Unsupported, &[], &["stdout_no_child_link", "root_only"])
+                }
                 (NativeChild, false, CLAUDE_TRANSCRIPT | ANTIGRAVITY) => {
                     add(Direct, &["child_file"], &["no_delegation"])
                 }
@@ -270,6 +274,9 @@ impl Query {
                 }
                 (NativeChild, false, COPILOT_OTEL) => {
                     add(Direct, &["invocation_tree"], &["one_session"])
+                }
+                (InheritedHistory, false, CLAUDE_TRANSCRIPT) => {
+                    add(Direct, &["own_range"], &["exclude_copies"])
                 }
                 (InheritedHistory, false, OPENCODE_SESSION) => {
                     add(Direct, &["fork_session"], &["skip_copies"])
@@ -285,6 +292,11 @@ impl Query {
                 (Compaction, false, CLAUDE_OTLP) => {
                     add(Direct, &["api_request"], &["unclassified_requests"])
                 }
+                (Compaction, false, COPILOT_OTEL) => add(
+                    Direct,
+                    &["chat_span"],
+                    &["unclassified_requests", "one_session", "diagnostic_preview"],
+                ),
                 (Compaction, false, CODEX_DESKTOP) => {
                     add(Direct, &["compaction_response"], &["marker_only"])
                 }
@@ -304,7 +316,17 @@ impl Query {
                     add(Direct, &["same_session"], &["one_session"])
                 }
                 (IncrementalReplay, false, CODEX_CLI) => {
-                    add(Direct, &["same_execution"], &["whole_file"])
+                    add(Direct, &["same_execution"], &["whole_file"]);
+                    add(
+                        Meter,
+                        &[
+                            "verified_process",
+                            "same_launch",
+                            "same_primary_source",
+                            "fresh_selection",
+                        ],
+                        &["root_only", "manual_batches"],
+                    );
                 }
                 (
                     IncrementalReplay,
