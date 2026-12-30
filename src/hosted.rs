@@ -32,6 +32,10 @@ use crate::{
     UserConfig, capabilities, codex, resolve_run_target,
 };
 
+/// T3 reserves this prefix for delegated tasks across all providers.
+/// An automatic selection needs independent evidence of the parent.
+const DELEGATED_THREAD_PREFIX: &str = "thread:delegated-task:";
+
 #[derive(clap::Args, Default)]
 pub(super) struct Import {
     #[arg(long)]

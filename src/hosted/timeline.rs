@@ -68,9 +68,6 @@ struct Delegation {
     child_thread_id: String,
 }
 
-/// T3 reserves this prefix for the threads it creates for delegated tasks.
-const DELEGATED_THREAD: &str = "thread:delegated-task:";
-
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Thread {
@@ -251,18 +248,19 @@ impl Plan {
         }
         // A delegate must never pass as an independent root. The thread name
         // shows that a parent exists. Only the evidence can name it.
-        let mut measured = self.recent_runs.iter().filter(|r| r.file_index.is_some());
         let valid_delegation = match &self.delegation {
             Some(d) => {
                 usable(&d.delegation_id)
                     && usable(&d.parent_thread_id)
                     && d.child_thread_id == *host
                     && d.parent_thread_id != *host
-                    && measured.all(|r| r.engine() == Some(CLAUDE))
+                    && self
+                        .recent_runs
+                        .iter()
+                        .filter(|r| r.file_index.is_some())
+                        .all(|r| r.engine() == Some(CLAUDE))
             }
-            None => {
-                !host.starts_with(DELEGATED_THREAD) || !measured.any(|r| r.engine() == Some(CLAUDE))
-            }
+            None => !host.starts_with(super::DELEGATED_THREAD_PREFIX),
         };
         if !valid_delegation {
             return Err(Reason::Delegation);

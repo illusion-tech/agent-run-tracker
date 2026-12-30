@@ -87,9 +87,12 @@ backfill and replay even when the missing turn later proves to belong
 to that same session. A previously measured middle launch remains valid
 when the host later omits its file. Preserve the earlier Run IDs and
 their months. Only use this procedure for one
-continuous task interval on one thread. Import a delegated Claude Code
-thread [on its own Run](#collect-a-delegated-claude-code-thread). Handle
-other delegated work with its own launch evidence.
+continuous task interval on one thread. Never select a thread starting
+with `thread:delegated-task:` as an independent root in a single turn
+or timeline. Import a delegated Claude Code thread
+[on its own Run](#collect-a-delegated-claude-code-thread). For Codex and
+Antigravity delegates, [verify the launch](#other-hosted-launches).
+Leave a gap when the delegation cannot be verified.
 
 1. From a fresh `t3_thread_read` obtain `thread.threadId`, `thread.runCount`,
    `thread.activeRunId` and `recentRuns`. Set `view: "activity"`,

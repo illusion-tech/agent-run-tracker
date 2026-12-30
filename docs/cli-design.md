@@ -1804,12 +1804,13 @@ A missing parent fails with `missing_member_endpoint` and a mismatch with
 `invalid_member_endpoint`. Publish the parent first or include both Runs
 in the [same publication](#publication-art-publish).
 
-A thread whose ID starts with `thread:delegated-task:` is never imported as an
-independent Claude Code root. Without the relation the import fails with
-`invalid_delegation`, and the work stays a gap until the evidence arrives.
-Never derive the relation from the ID, a model or matching amounts. This
-object covers Claude Code only. For a Codex or Antigravity delegate use a
-[verified launch](#import-a-verified-launch).
+T3 reserves the `thread:delegated-task:` prefix across engines. Neither a
+version 4 single turn nor a version 5 timeline can select such a thread
+as an independent root. Missing delegation evidence fails with
+`invalid_delegation`. Keep the gap until the relation can be verified.
+Never derive the relation from the ID, a model or matching amounts.
+Only the Claude Code timeline accepts the object above. For a Codex or
+Antigravity delegate use a [verified launch](#import-a-verified-launch).
 
 #### Select a Codex turn from T3
 
@@ -2099,7 +2100,7 @@ error formats. Unreadable files still exit 1.
 | --- | --- |
 | `invalid_evidence_format`, `unsupported_evidence_version` | Verify the schema, field types and allowed fields for the selected source. |
 | `evidence_run_mismatch`, `evidence_harness_mismatch`, `evidence_runtime_mismatch` | Match the target Run, host and engine independently. |
-| `evidence_agent_mismatch`, `invalid_delegation` | Verify the subject and both endpoints of a delegation. A delegated Claude Code thread needs `delegation` and a Run registered with `--parent`. |
+| `evidence_agent_mismatch`, `invalid_delegation` | Verify the subject and both endpoints of a delegation. Use a verified launch for Codex or Antigravity delegates. A delegated Claude Code thread needs timeline `delegation` and a Run registered with `--parent`. |
 | `evidence_session_mismatch`, `evidence_thread_mismatch` | Match the native session and thread separately. |
 | `evidence_range_mismatch`, `evidence_request_count_mismatch` | Verify inclusive bounds and the complete ordered request list for those bounds. |
 | `evidence_position_mismatch`, `evidence_response_mismatch` | Compare each ordinal or step and each response ID with the independent record. |

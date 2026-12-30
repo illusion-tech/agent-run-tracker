@@ -214,6 +214,60 @@ fn escaped_threads_import_every_engine_and_reject_other_encodings() {
 }
 
 #[test]
+fn no_engine_can_select_a_t3_delegate_as_an_independent_root() {
+    let (w, runs, full) = fixture("delegate-root");
+    let before = snapshot(&w, &runs);
+    // Isolate each engine so that a Claude launch cannot mask a missing
+    // check for a Codex or Antigravity launch on the same timeline.
+    for index in 0..3 {
+        let mut p = full.clone();
+        let launch = &full["recentRuns"][index];
+        p["run_id"] = json!(runs[index]);
+        p["fromOrdinal"] = launch["ordinal"].clone();
+        p["toOrdinal"] = launch["ordinal"].clone();
+        p["recentRuns"] = json!([launch]);
+        p["recentRuns"][0]["fileIndex"] = json!(0);
+        p["items"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|item| item["runId"] == launch["runId"]);
+        let preview = |(raw, encoded)| {
+            ingest(
+                &w,
+                &runs[index..=index],
+                &rethread(&p, raw, encoded),
+                &FILES[index..=index],
+                None,
+            )
+        };
+        success(preview(THREADS[2]));
+        reject(preview(THREADS[4]), "invalid_delegation");
+    }
+    assert_eq!(snapshot(&w, &runs), before);
+}
+
+#[test]
+fn codex_and_antigravity_delegates_still_accept_verified_launches() {
+    for (engine, file) in [(CX, "cx.json"), (AG, "ag.json")] {
+        let (w, run) = started("verified-delegate");
+        let mut launch = if engine == CX { cx(&run) } else { ag(&run) };
+        launch["host_thread_id"] = json!(TASK_THREAD);
+        launch["agent_ref"] = json!("child-1");
+        launch["delegation"] = json!({
+            "parent_host_thread_id": ROOT, "child_host_thread_id": TASK_THREAD,
+            "delegation_id": "private-delegation"
+        });
+        fs::write(w.tree.join(file), launch.to_string()).unwrap();
+        let import = |token| collect_for(&w, &run, engine, token, Some("child-1"));
+        let dry = success(import(None));
+        assert_eq!(dry["binding"]["delegated"], true);
+        assert_eq!(dry["binding"]["agent_ref"], "child-1");
+        success(import(dry["selection"].as_str()));
+        success(command(&w, &["validate"]));
+    }
+}
+
+#[test]
 fn escaped_threads_persist_replay_and_keep_ordinary_references() {
     let (w, runs, full) = fixture("delegate-replay");
     success(w.run(&w.tree, &["end", "--status", "succeeded"]));
