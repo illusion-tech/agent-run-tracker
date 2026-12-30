@@ -5,201 +5,85 @@ the notes of that version's GitHub Release; the release workflow adds the
 installation steps and the commit it published from. Releases before 0.3.3
 are described on their GitHub Release pages.
 
-## Unreleased
+## 0.13.0
 
 ### Highlights
 
+- **Check the destination before starting work** (#203, #208).
+  `art --json preflight` checks the dataset, work item, pinned release
+  and current Run offline. Use `ingest capabilities --workflow` to check
+  what evidence a specific reader needs for delegation, engine switches
+  or replay.
+- **Retry a write safely** (#200, #202, #204). Save the Run ID and pass
+  it back with `--expect-run` so a delayed retry cannot end a successor's
+  Run. Use `--expect-selection` to confirm an ordinary import against its
+  preview. JSON errors tell you when to retry, check the target or review
+  a fresh preview. Query `art --json describe run end` for the command's
+  arguments, results and side effects.
+- **Resume interrupted collection** (#205, #206). Plan a T3 task across
+  engines with `art ingest t3 --pages --plan`. For Codex Desktop and T3
+  timeline imports, use `--checkpoint FIRST LAST` to save progress locally.
+  `art run checkpoints` shows confirmed ranges, unfinished batches and
+  missing evidence. Recheck the sources before declaring the Run complete.
+- **Account for delegated work** (#197, #198). ART can import a Codex
+  child's own requests without counting copied parent history twice.
+  T3 imports handle escaped thread IDs, keep a Claude Code delegate's
+  work separate and identify compaction calls that lack attribution.
 - **Identify competing Codex imports** (#234). When two Runs compete to
   register the primary source for a process, the rejected import now
   reports `conflicting_host_claim` even if the other Run commits during
   the ownership checks. Check the owning Run before trying again.
-
-- **Resume an interrupted collection** (#206). Use `--checkpoint FIRST LAST`
-  with reviewed Codex Desktop and T3 timeline imports. `art run checkpoints`
-  shows the confirmed ranges, missing tail and interrupted batches in the
-  local data repository. [Recheck the sources](docs/cli-design.md#resume-a-checkpointed-collection)
-  before ending a Run as complete. A T3 owner that already ended can
-  replay its recorded launches to unblock the remaining Runs. Later
-  batches can supply authorized diagnostic logs. Separately reviewed
-  child imports leave the root's progress unchanged. If older T3 headers
-  expire, ART keeps verified results and pending tools. You can preview
-  a window after the entire interrupted batch. ART lists any unwritten
-  segments for later collection and blocks a complete end until they
-  are accounted for. If the Run write fails after ART saves the intent,
-  the diagnostic reports `partial` and `verify_target`. Check the Run and
-  `art run checkpoints` before previewing the batch again.
-
-- **Release a Run without inventing a task** (#207). Preview and confirm
-  `run shelve` or `run abandon`, verify private receipts with `run drafts`
-  and use `run resume` when a real task exists. Drafts retain their
-  evidence and claim ownership outside reports and publication.
-  Linked T3 children remain reportable while their parent is a draft.
-  SQLite rebuilds preserve draft claims. Incremental imports reject
-  batches that replay a draft or reuse its native requests in another Run.
-  If confirmation stops mid-write, JSON diagnostics identify the saved
-  steps and which target to verify before retrying.
-
-- **Check where to record before starting** (#203). Run
-  `art --json --data-repo "$data" --repo "$repo" preflight --task "$task" --harness "$harness" --runtime "$runtime"`
-  to check the destination, local release pin, readers and current Run offline.
-  A conflicting worktree pointer stops the check before ART opens records.
-  Check the decision and verify ownership before continuing a saved Run.
-
-- **Query the CLI and handle partial failures** (#204). Run
-  `art --json describe run end` or name another command to inspect its
-  arguments, mode-specific results and side effects offline. JSON failures include a
-  stable code, retry guidance and known steps, including a push whose
-  remote outcome still needs verification. A repeated `run finalize` cleanup
-  failure identifies the existing end so callers can avoid a second write.
-  Descriptions flag possible Git object downloads by `sync pr`,
-  `validate --base`, `run start`, `run link-commit --oid` and `report doctor`.
-  In partial clones, `publish --dry-run` now leaves missing objects untouched.
-  It reports an unreadable pin as `pin_unavailable` and stops if it cannot
-  compare baseline records.
-- **See why rebased links remain unresolved** (#219). `report doctor`
-  shows the candidate PR, endpoints and whole-chain verdict for each
-  linked earlier version, including intermediate commits. A failed chain
-  leaves the links separate and the landing counts unchanged.
-
-- **Confirm what you reviewed** (#202). Preview an ordinary import with its
-  destination and pass `--expect-selection` to reject changed evidence before
-  appending. Every changed publication now checks its reviewed files,
-  baseline, destination and merge options before pushing.
-
-- **Open a new projection cache faster** (#222). ART creates the layout in
-  one transaction. Repeated reports on the same connection reuse query
-  plans and read fresh evidence, including proofs added by other Runs.
-- **Read selected task fields as JSON** (#209). Use
-  `art --json report task "$task" --fields total_runs,total_tokens,metric_coverage.total_tokens`
-  to check Run count, token bounds and gaps. Page through Run rows,
-  warnings or member assignments with
-  [`--limit` and `--offset`](docs/cli-design.md#select-task-fields).
-- **Plan T3 collection before registering Runs** (#205). Send minimal
-  host pages to `art ingest t3 --pages --plan` with named native files.
-  Check the segments and gaps, then use the same input to preview a
-  single Codex turn or a task across engines. ART rejects conflicting
-  page snapshots and duplicate native planner claims before registration.
-  The portable Skill includes
-  a [runnable example](skills/agent-run-tracker/references/ingestion.md#review-the-plan-and-preview).
-- **Check a collection workflow offline** (#208). Use
-  [`ingest capabilities --workflow`](docs/cli-design.md#check-a-workflow-offline)
-  to check child histories, delegations, engine switches, compaction,
-  incremental replay and deferred closure. Add `--native-version` to
-  check the engine version against each route. Codex CLI replay distinguishes
-  direct imports from verified process metering. T3 Codex queries explain
-  when a missing compaction response blocks a launch. Direct Claude
-  transcript queries explain how to exclude copied history. MiniMax Code
-  queries distinguish replay in the same Run from verifying a separate
-  Run's own range. A deferred closure requires a linked work item.
-  Copilot OTel queries explain how compactions count as ordinary chat requests.
-- **Protect a Run from a previous executor's retries** (#200). Supply the
-  original `--expect-run <RUN_ID>` to `run end`, `run defer`, `run link-task`,
-  `run link-commit` and direct imports that can use the current Run.
-  ART checks ownership under lock. A matching end clears the pointer.
-- **Import Codex children with inherited history in T3** (#197).
-  Supply the complete numbered file and a verified native delegation.
-  ART checks the parent and child headers and counts only the child's
-  selected requests and tools. Conflicting native readings of a copied
-  parent response block the import in either order. A missing compaction
-  response leaves a gap until the child response is imported.
-- **Import T3 threads with escaped IDs** (#198). T3 encodes the thread
-  inside a launch ID. ART compared the raw text, so threads of delegated
-  tasks failed with `unverified_t3_item`. The single-turn and timeline
-  imports now check the exact ID that T3 builds, for all three engines.
-- **Keep delegated Claude Code work apart from its parent** (#198). A
-  delegated thread is imported on its own Run with its parent, its actual
-  engine and the delegation evidence. Its requests never count as work of
-  the parent thread.
-- **Count Claude Code compactions in T3 imports** (#198). Supply the
-  session's compaction log to count each call that a launch encloses.
-  `missing_compactions` shows the ones that remain unattributed.
-- **Check a Run before you end it** (#201). `art run readiness` says,
-  without writing, whether the Run can end, whether its evidence supports
-  `complete`, which metrics are exact, lower bounds or unknown, and what
-  you still have to confirm. It tells measured zero usage from a Run that
-  was never measured and from a child that an ancestor's summary covers.
-- **Refuse an end that hides a known gap** (#201). `art run end
-  --require-ready` applies the same check under the lock of the Run. The
-  receipt now shows the declaration as saved, whether it was reused, and
-  the current coverage.
-- **Find unmeasured Runs** (#201). `art report runs <TASK_ID>
-  --unmeasured` lists them even if they declared `complete`.
+- **Check coverage before ending a Run** (#201). `art run readiness`
+  distinguishes measured zero usage from missing evidence. Find older
+  Runs with no measurements using `art report runs <TASK_ID> --unmeasured`,
+  even if their original declaration was `complete`.
+- **Release a worktree when there is no issue or PR** (#207). Preview
+  and confirm `run shelve` or `run abandon`. Inspect the private receipts
+  with `run drafts` and resume shelved work with `run resume` once it has
+  a task. Drafts keep their evidence outside reports and publication.
+- **Read just the task fields you need** (#209, #219, #222). Select
+  `--fields total_runs,total_tokens,metric_coverage.total_tokens` on a
+  JSON task report and page through details with `--limit` and `--offset`.
+  ART opens new report caches faster and reuses queries on each connection.
+  `report doctor` now explains why an entire commit rewrite chain failed.
 
 ### Upgrading
 
-- Keep a checkpointed collection on a supporting CLI and the original
-  local data repository. Older versions cannot enforce the private
-  checkpoint. Existing records and uncheckpointed workflows need no
-  migration.
-
-- Before using drafts, upgrade readers and writers sharing the checkout.
-  Preserve [private receipts and pending records](docs/compatibility.md)
-  across cache rebuilds. No public data migration is needed.
-- Allow additional diagnostic fields and read JSON warnings on separate
-  stderr lines before the final error. Preserve stdout check results even
-  on failure. See the [CLI migration notes](docs/compatibility.md#cli-diagnostics-and-command-descriptions).
-  The diagnostic changes leave historical data and validation unchanged.
-- Specify `--minify` only once per report. Scripts that passed it both
-  before and after `report` now receive `argument_conflict` and exit code 2.
-  Use the command description's `scope` to place inherited options. Check
-  `retry` when a specific source, Run or publication code replaces a generic
-  failure (#204).
+- **Update publishing scripts first.** Every changed publication requires
+  a fresh `art publish --dry-run` with the intended destination and merge
+  options. Review the files, then replace `--dry-run` with `--expect-scope`
+  and the top-level `selection` value. Renew old member confirmations too.
+  Direct pushes require matching fetch and push repositories. PR retries
+  check the full branch tree even when no push is needed.
+- **Upgrade readers and validators before sharing new evidence.**
+  ART 0.12.1 cannot read `codex_child_history` or validate delegated
+  Claude Code Runs and hosted compactions. Update the data repository's
+  pin after verifying this release. Existing valid records need no edits.
+  Preview previously rejected sessions again from the authorized originals.
+  Verify delegated threads against their parent launches before import.
+- **Rebuild local reports** with `art sync rebuild` for SQLite layout 56.
+  Writers rebuild the local claim catalog at version 22. Resolve duplicate
+  Claude Code compaction claims across Runs before rebuilding. Replays
+  that conflict with inherited Codex evidence now fail the whole batch.
+- **Keep private progress with the original checkout.** Upgrade every
+  reader and writer sharing the checkout before using drafts. Preserve
+  draft receipts, pending records and checkpoint journals. Older clients
+  can count drafts or miss a checkpoint. After an interrupted write, check
+  the saved steps and local status before retrying.
+- **Opt in to guarded writes.** Use `--expect-run` on the first attempt
+  and every retry that targets the active Run. Add `--require-ready` to
+  `run end` to reject an unsupported declaration. Without it, the default
+  remains `complete` even if no usage was recorded. Ordinary imports still
+  support one-step writes.
+- **Update strict JSON and Rust consumers.** Allow the new diagnostic
+  and coverage fields. Read stderr one JSON line at a time and retain
+  stdout on failure. Pass `--minify` only once. Rust publishers must use
+  `publish_scoped` to confirm changes. See the
+  [compatibility guide](https://github.com/illusion-tech/agent-run-tracker/blob/v0.13.0/docs/compatibility.md#rust-and-json-consumers)
+  for changes to public types, receipts and retry handling.
 - **Platform support** (#225). ART officially supports Linux and Windows.
-  Routine CI no longer runs the CLI language tests on macOS. You can still
-  try building from source on macOS, without a compatibility guarantee.
-  The set of prebuilt binaries is unchanged.
-- Run `art sync rebuild` for SQLite layout 56. The new
-  [rewrite diagnostics](docs/cli-design.md#diagnose-a-rewrite-chain) use
-  existing PR and Run records. Accept the optional `rewrite_candidates`
-  array in doctor JSON and update Rust `UnresolvedCommit` literals.
-- Check `timeline.pages.schema_version = 1` before using `--pages`.
-  Existing v4 and v5 evidence still works. Planning requires no data
-  migration or cache rebuild.
-- **Publishing scripts must change.** Review a fresh `publish --dry-run`
-  and pass the top-level `selection` as `--expect-scope` for every change.
-  Direct pushes must go to the same repository as the fetch URL. PR retries
-  now validate the full candidate even without a push and stop if the branch
-  tree differs (`unit_branch_tree_mismatch`). See
-  [compatibility](docs/compatibility.md) for Rust callers. Ordinary imports
-  retain their one-step mode. These checks need no data migration.
-
-- The `--expect-run` guard is optional. Existing calls and stored data keep their
-  behavior. Update scripts that retry after a timeout to
-  [reuse the saved ID and verify the original record](docs/cli-design.md#guard-a-write-to-the-active-run).
-  Explicit `--run` continues to leave the pointer in place.
-- Treat missing workflow rows in older builds as undeclared. A matching
-  reader alone cannot establish that the workflow is available.
-- Upgrade readers and validators before sharing new records. ART 0.12.1
-  cannot read the new `codex_child_history` observation. Older records
-  remain readable without migration. Check for
-  `guarded_import.native_child_history`, then preview the original log
-  again using the [child's inclusive boundary](docs/sources/codex_desktop_jsonl.md#inherited-native-child-history).
-- In Rust, `TelemetryDb::ingest_events` now rejects a changed request
-  under an existing ID when the request belongs to an inherited child
-  or is a parent response the child copied. The entire batch rolls back.
-  Replaying the same evidence from a different producer remains valid.
-- Preview rejected threads again with the T3 identifiers unchanged.
-  Existing references and replays of ordinary threads stay the same.
-- Single-turn and timeline imports reject `thread:delegated-task:` threads
-  as independent roots for every engine. Use a verified launch for Codex
-  or Antigravity delegates. For Claude Code, supply timeline `delegation`
-  and a Run started with `--parent`. Publish the registered T3 parent
-  first or include it with the child.
-- Upgrade the validator of the data repository before you publish
-  delegated Claude Code Runs or hosted compactions. ART 0.12.1 and
-  earlier reject these records. Writers rebuild the local claim catalog
-  at version 22 to prevent a direct import from duplicating a hosted
-  compaction or vice versa.
-- Rebuilding reports and adding events to a local cache now reject a
-  Claude Code compaction claimed by two Runs, even when one copy came
-  through T3. Validate combined datasets before rebuilding and resolve
-  conflicting claims before publication. Valid data needs no migration.
-- `art run end` still declares `complete` by default, even for a Run
-  without usage. Add `--require-ready` to new automation. Record formats
-  and validation are unchanged by this check.
-- The JSON receipts of `art run end` and `art run clear-ended` gain
-  `declaration` and `coverage`, and the rows of `art report runs` gain
-  `measurement`. Rust callers must supply `RunFilter::unmeasured`.
+  macOS source builds remain possible without routine CI coverage or a
+  compatibility guarantee. The prebuilt targets are unchanged.
 
 ## 0.12.1
 

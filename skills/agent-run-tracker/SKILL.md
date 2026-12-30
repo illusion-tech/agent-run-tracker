@@ -126,7 +126,7 @@ release workflow built from the release commit. GitHub attests each archive
 and the executable in it, which proves where a binary came from.
 
 ```sh
-cargo binstall --strategies crate-meta-data agent-run-tracker@0.12.1
+cargo binstall --strategies crate-meta-data agent-run-tracker@0.13.0
 ```
 
 ART officially supports Linux and Windows. Releases include binaries for
@@ -156,7 +156,7 @@ guarantees for that platform.
 From crates.io:
 
 ```sh
-cargo install agent-run-tracker --version 0.12.1 --locked
+cargo install agent-run-tracker --version 0.13.0 --locked
 art --version
 ```
 

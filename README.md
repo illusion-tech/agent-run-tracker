@@ -22,7 +22,7 @@ ART officially supports Linux and Windows. You can try building from source
 on macOS. ART provides no prebuilt binaries, routine CI checks or
 compatibility guarantees for that platform.
 
-**Download a binary.** The [v0.12.1 release][release] has executables for
+**Download a binary.** The [v0.13.0 release][release] has executables for
 Windows (`x86_64`) and Linux (`x86_64` and `aarch64`, glibc 2.35 or later).
 Extract one into a directory on your `PATH`. The release notes show how to
 verify the download.
@@ -30,16 +30,16 @@ verify the download.
 **Install the same binary with cargo-binstall:**
 
 ```sh
-cargo binstall --strategies crate-meta-data agent-run-tracker@0.12.1
+cargo binstall --strategies crate-meta-data agent-run-tracker@0.13.0
 ```
 
 **Build from source.** You need Rust 1.100.0 or later, a C compiler and a linker.
 
 ```sh
-cargo install agent-run-tracker --version 0.12.1 --locked
+cargo install agent-run-tracker --version 0.13.0 --locked
 ```
 
-ART is ready when `art --version` prints a line that starts with `art 0.12.1`.
+ART is ready when `art --version` prints a line that starts with `art 0.13.0`.
 
 ## Try it
 
@@ -53,7 +53,7 @@ git -C laneflow-agent-runs switch --detach 3ab8b05dc3e64a6ed220f5bfb900636e795d7
 art --lang en --repo agent-run-tracker --data-repo laneflow-agent-runs report task 'gh:illusion-tech/agent-run-tracker#135'
 ```
 
-Use `art 0.12.1` and the commit above to reproduce the numbers. If your
+Use `art 0.13.0` and the commit above to reproduce the numbers. If your
 Git cannot clone a SHA-256 repository, download the [same snapshot as a ZIP][snapshot]
 and pass the extracted directory to `--data-repo`.
 
@@ -96,7 +96,7 @@ Requests        429 observed  ·  unknown total  ·  per-request latency unknown
 Records         429 single-request  ·  0 snapshots  ·  0 turn records  ·  0 run-level
 Estimated cost  unknown USD total  ·  35.4727098 USD observed
 Cost basis      pricelist_recomputed  ·  2026-12-29
-Pricelist       anthropic/claude-opus-5-5 @ 2026-12-03 (standard_5m_cache)  ·  checked 2026-12-29  ·  registry 0.12.1
+Pricelist       anthropic/claude-opus-5-5 @ 2026-12-03 (standard_5m_cache)  ·  checked 2026-12-29  ·  registry 0.13.0
 Pricing gaps    incomplete_usage
 Model           anthropic/claude-opus-5-5[xhigh]  ·  411 records
 Model           anthropic/claude-opus-5-5[high]  ·  18 records
@@ -312,7 +312,7 @@ redaction rules.
 [runs]: https://github.com/illusion-tech/laneflow-agent-runs
 [snapshot]: https://github.com/illusion-tech/laneflow-agent-runs/archive/3ab8b05dc3e64a6ed220f5bfb900636e795d752a8209e7a55d0900a9b0231222.zip
 [finish]: skills/agent-run-tracker/references/ingestion.md#finish-once
-[release]: https://github.com/illusion-tech/agent-run-tracker/releases/tag/v0.12.1
+[release]: https://github.com/illusion-tech/agent-run-tracker/releases/tag/v0.13.0
 [releases]: https://github.com/illusion-tech/agent-run-tracker/releases
 [claude]: skills/agent-run-tracker/references/sources/claude_code_transcript.md
 [recovery]: docs/cli-design.md#startup-and-failure-recovery
