@@ -1056,6 +1056,17 @@ pub(crate) fn desktop_tool_claim(call: &str) -> Claim {
     }
 }
 
+/// The direct reader has the upstream request ID. The hosted reader has
+/// already replaced it with the same public digest.
+pub(crate) fn claude_compaction_claim(record: &str) -> Option<PublicAnchor> {
+    let RecordKey::ClaudeTranscript(TranscriptRecord::CompactRequest(id)) =
+        RecordKey::decode(record).ok()?
+    else {
+        return None;
+    };
+    Some(PublicAnchor::parse(&id).unwrap_or_else(|_| crate::execution::claude_compaction(&id)))
+}
+
 /// The claims of one record: its identity, for a per-request delta that names
 /// its upstream message, that message, and for the usage of a turn, that turn.
 /// Cumulative readings make no message claim, because one message may report
@@ -1127,16 +1138,10 @@ pub fn claims(event: &EventEnvelope) -> Vec<Claim> {
         });
     }
     // A compaction names no message. Both readers reserve its request digest.
-    if let Ok(RecordKey::ClaudeTranscript(TranscriptRecord::CompactRequest(id))) =
-        RecordKey::decode(&event.ingest_event_id)
-    {
+    if let Some(digest) = claude_compaction_claim(&event.ingest_event_id) {
         out.push(Claim::Message {
             source: CLAUDE_TRANSCRIPT.into(),
-            message: if PublicAnchor::parse(&id).is_ok() {
-                id
-            } else {
-                crate::execution::claude_compaction(&id).to_string()
-            },
+            message: digest.to_string(),
         });
     }
     if let Ok(RecordKey::ClaudeEvents(SessionEventRecord::Turn { result, .. })) =

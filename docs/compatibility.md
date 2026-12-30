@@ -250,6 +250,11 @@ incomplete batches can fail. Rebuild from complete Run files.
 - Supply a native child member in the same batch as its first child
   history or an earlier batch. A later parent request must agree with
   the usage witnessed in copied history.
+- A Claude Code compaction belongs to one Run across direct and T3
+  imports. A second owner fails with `record_owned_by_other_run` on
+  incremental import and on rebuild. Layout 55 remains valid. When an
+  older cache lacks these claims, the first incremental compaction batch
+  recovers them from the stored requests. Exact replays keep their owner.
 - An exact replay writes zero events. Reusing a scoped end ID for a
   different declaration, including a change of scope, yields
   `conflicting_run_end`. Two unscoped legacy ends retain ID-only replay.

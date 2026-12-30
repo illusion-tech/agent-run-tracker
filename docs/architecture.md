@@ -1424,6 +1424,9 @@ the public message digest. This prevents cross-reader double counting
 without changing the original record. The hosted reader folds all blocks
 of the same message before replacing its ID and drops the raw usage object.
 Compaction calls follow the same rule with a digest of their request ID.
+Both file rebuilds and incremental projection bind that digest to one
+Run. A conflict rolls back the entire load or batch. The cache persists
+the digest and its owner with the other admission checks.
 A matched subset cannot prove transcript completeness. Distinct tool-use
 IDs in one message cannot multiply the token amount.
 

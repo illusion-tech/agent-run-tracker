@@ -16,7 +16,7 @@ use crate::catalog::{StreamView, is_damaged};
 use crate::copilot::NumericConstraint;
 use crate::counter::{Reading, attribute};
 use crate::coverage::{RunNode, RunUsage};
-use crate::identity::{CopilotRecord, DesktopRecord, RecordKey};
+use crate::identity::{CLAUDE_TRANSCRIPT, CopilotRecord, DesktopRecord, PublicAnchor, RecordKey};
 use crate::layout::{
     ReadLayout, Section, SourceError, is_case_alias, is_pr_source, pr_file_path, repo_location,
     repo_sources, repo_sources_partial,
@@ -450,9 +450,23 @@ const ADMISSION: &str = "execution_admission";
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Admission {
     ownership: crate::execution::Ownership,
-    meters: std::collections::HashMap<String, String>,
+    meters: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    compactions: HashMap<PublicAnchor, String>,
 }
 impl Admission {
+    fn compaction_request(event: &EventEnvelope) -> bool {
+        matches!(&event.payload, EventPayload::RequestCompleted {
+            native_message_id: None, provenance, ..
+        } if provenance.source == CLAUDE_TRANSCRIPT)
+            && matches!(
+                RecordKey::decode(&event.ingest_event_id),
+                Ok(RecordKey::ClaudeTranscript(
+                    crate::identity::TranscriptRecord::CompactRequest(_)
+                ))
+            )
+    }
+
     fn relevant(event: &EventEnvelope) -> bool {
         matches!(
             event.source(),
@@ -463,7 +477,8 @@ impl Admission {
                 status: crate::schema::ToolStatus::Pending,
                 ..
             }
-        ) || crate::execution::member(event).is_some()
+        ) || Self::compaction_request(event)
+            || crate::execution::member(event).is_some()
             || crate::codex_meter::fact(event).is_some()
             || crate::observations::planner::origin(event).is_some()
             || crate::observations::planner::binding(event).is_some()
@@ -476,9 +491,44 @@ impl Admission {
             })
     }
 
+    fn claim_compaction(&mut self, run: &str, record: &str) -> Result<(), String> {
+        if let Some(digest) = crate::identity::claude_compaction_claim(record)
+            && self
+                .compactions
+                .insert(digest, run.to_owned())
+                .is_some_and(|owner| owner != run)
+        {
+            return Err("record_owned_by_other_run".into());
+        }
+        Ok(())
+    }
+
+    // Layout 55 can already contain direct requests from an older reader.
+    // Recover their owners before accepting the first compaction batch.
+    fn restore_compactions(&mut self, db: &TelemetryDb) -> Result<(), String> {
+        let mut stmt = db
+            .conn
+            .prepare(
+                "SELECT request_id FROM requests WHERE source = ?1 AND native_message_id IS NULL",
+            )
+            .map_err(|e| e.to_string())?;
+        let ids = stmt
+            .query_map([CLAUDE_TRANSCRIPT], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        for id in ids {
+            if let Some((run, record)) = id.map_err(|e| e.to_string())?.split_once(':') {
+                self.claim_compaction(run, record)?;
+            }
+        }
+        Ok(())
+    }
+
     fn observe(&mut self, event: &EventEnvelope) -> Result<(), String> {
         if !Self::relevant(event) {
             return Ok(());
+        }
+        if Self::compaction_request(event) {
+            self.claim_compaction(&event.run_id, &event.ingest_event_id)?;
         }
         self.ownership.observe(event)?;
         for (src, anchor) in crate::execution::meter_anchors(event) {
@@ -1876,6 +1926,8 @@ impl TelemetryDb {
     /// A Desktop usage revision must match the original evidence except
     /// for the importing producer. A conflict on any revision, including one
     /// superseded by later evidence, aborts the batch with `conflicting_desktop_usage`.
+    /// A direct and a hosted Claude compaction with the same request digest
+    /// must have the same owning Run, including across committed batches.
     pub fn ingest_events(&mut self, events: &[EventEnvelope]) -> Result<usize, String> {
         // Reject the whole batch before projecting any of it.
         for (idx, event) in events.iter().enumerate() {
@@ -1891,6 +1943,9 @@ impl TelemetryDb {
                     .transpose()
                     .map_err(|e| e.to_string())?
                     .unwrap_or_default();
+                if held.compactions.is_empty() && events.iter().any(Admission::compaction_request) {
+                    held.restore_compactions(db)?;
+                }
                 for event in events {
                     held.observe(event)?;
                 }
@@ -3581,7 +3636,7 @@ impl TelemetryDb {
     ) -> Result<usize, String> {
         let mut total = 0;
         let mut admission = Admission::default();
-        let mut tools = crate::rules::ClaimRegistry::default();
+        let mut file_claims = crate::rules::ClaimRegistry::default();
         for file in files {
             let text = fs::read_to_string(file)
                 .map_err(|err| format!("读取 {} 失败: {err}", file.display()))?;
@@ -3597,10 +3652,13 @@ impl TelemetryDb {
                 admission.observe(&ev)?;
                 if (crate::outcomes::fact(&ev).is_some()
                     || crate::adapters::codex::tools::is_direct(&ev)
+                    || Admission::compaction_request(&ev)
                     || crate::observations::planner::binding(&ev).is_some()
                     || crate::observations::planner::origin(&ev).is_some()
                     || crate::execution::member(&ev).is_some())
-                    && let Some(problem) = tools.insert(&crate::identity::claims(&ev), file).first()
+                    && let Some(problem) = file_claims
+                        .insert(&crate::identity::claims(&ev), file)
+                        .first()
                 {
                     return Err(problem.to_string());
                 }
