@@ -1826,8 +1826,11 @@ name a filesystem path. Do not combine `--pages` with `--evidence-file`
 or `--file`.
 
 - When the provider instance is named, include its verified `driverKind`
-  in each binding. Use `codex`, `claudeAgent` or `antigravity`. A named
-  instance without a known driver or file can remain unmeasured.
+  in each binding. Use `codex`, `claudeAgent` or `antigravity`. For an
+  unbound launch the planner can reuse the driver verified for that
+  same instance elsewhere in this input. This only affects segmentation.
+  A launch without a source stays unmeasured. With no verified driver
+  for the instance, its segment has a null `runtime_id`.
 - Copy all thread, launch and item IDs exactly as received, including
   percent escapes. ART checks the host's encoding of each launch ID.
 - For Codex, include the exact `itemId` of a completed local item. The
@@ -1836,12 +1839,21 @@ or `--file`.
   reader uses the matching local activity across pages. For Claude Code
   use `compactionLog` to name a separately authorized compaction log.
   For Antigravity use a named `acpLog` or the independently verified
-  `steps` described below when needed.
-- Overlapping launches must agree on provider, identity and status.
-  Equal item IDs must agree on launch and type. The planner orders the
-  selected launches and items, collapses duplicates and checks each
-  binding against the native source. A missing header cannot be
-  reconstructed from an item. An out-of-range launch supplies no work.
+  `steps` described below when needed. A planner step belongs to one
+  native conversation regardless of the provider instance. The planner
+  rejects duplicate claims on a step, a conflicting source on a selected
+  step, or a response ID shared with another step in the transcript.
+- Each page must be internally consistent. Check its active launch
+  against the statuses on that page. Each local provider item's launch
+  ID must belong to the page's thread and fit its `runCount`.
+  Overlapping launches must agree on provider, identity and status.
+  Equal provider item IDs must agree on launch assignment (including
+  an absent ID), type and whether the item is local. Omitted visibility
+  means local. ART checks overlaps before filtering out ineligible items
+  and stale open launches. The planner sorts the selected launches
+  and items, collapses duplicates and checks each binding against the
+  native source. An item cannot replace a missing header. An out-of-range
+  launch supplies no work.
   On failure, inspect the diagnostic `code` and, when available, the
   offending `ordinal`. Never substitute the nearest item.
 
@@ -1875,6 +1887,12 @@ more segments than the plan when a gap is filled. Review the resulting
 The selection binds the normalized timeline and native evidence. Page
 overlap, input order within a page and model labels do not affect it.
 The planner refuses `--expect-selection`, `--run` and `--year-month`.
+
+On confirmation, [lock conflicts](architecture.md#lock-files) keep their
+`lock_held` or `lock_unverified` code without disclosing a path.
+Other storage failures during append return `host_write_failed`.
+Check the Run files and repeat the preview before retrying. An earlier
+segment may already have been written.
 
 ##### Use an existing v5 projection
 

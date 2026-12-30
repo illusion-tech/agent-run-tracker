@@ -116,7 +116,14 @@ Use only the verified driver (`codex`, `claudeAgent` or `antigravity`).
 Neither the model nor the current thread settings establish a past launch.
 Omit the binding for a missing launch. Withhold the source for an
 unverified, queued, starting, preparing or rolled-back launch. A binding
-can supply just the driver of an unmeasured named instance.
+can supply just the driver of an unmeasured named instance. For
+segmentation ART can reuse a verified driver for the same instance in
+this input. It leaves launches without a source unmeasured.
+
+Refresh inconsistent pages. Check each page's active launch, run count
+and local launch IDs. Copies of a provider item must agree on its type,
+launch assignment and whether it is local. Keep the original visibility
+and launch ID even when another page would give a usable match.
 
 - **Codex** needs one [completed item](#collect-a-t3-codex-turn) per
   measured launch. Set the binding's `itemId` to its exact T3 item ID.
@@ -134,7 +141,9 @@ can supply just the driver of an unmeasured named instance.
   named source. Set `acpLog` to that name. Alternatively use independently
   verified `steps` with `position` and `created_at_ms` pairs. Check
   [message steps and input intervals](sources/antigravity_transcript.md).
-  A session or message alone cannot select a request.
+  A session or message alone cannot select a request. Two instances
+  cannot claim the same conversation step. Check the native source and
+  response IDs if the planner rejects an explicit step.
 
 #### Review the plan and preview
 

@@ -56,7 +56,7 @@ struct Header {
 pub(super) struct Identities {
     codex: HashSet<PublicAnchor>,
     claude: HashSet<TranscriptRecord>,
-    planners: HashSet<(String, String, u64)>,
+    planners: HashSet<(String, u64)>,
     sends: HashSet<PublicAnchor>,
 }
 
@@ -88,14 +88,13 @@ impl Identities {
             }
             Some(ANTIGRAVITY_RUNTIME) => {
                 let selected = antigravity::resolve(run, file, raw, items, diagnostic)?;
+                // Native steps belong to the conversation, even when two
+                // provider instances point at the same file.
                 if selected.send.is_some_and(|id| !self.sends.insert(id))
-                    || selected.steps.iter().any(|&(step, _)| {
-                        !self.planners.insert((
-                            run.provider_instance_id.clone(),
-                            selected.session.clone(),
-                            step,
-                        ))
-                    })
+                    || selected
+                        .steps
+                        .iter()
+                        .any(|&(step, _)| !self.planners.insert((selected.session.clone(), step)))
                 {
                     return Err(Reason::Claim);
                 }
@@ -114,6 +113,12 @@ struct Row {
     #[serde(rename = "type")]
     kind: String,
     visibility: Option<String>,
+}
+
+impl Row {
+    fn local(&self) -> bool {
+        self.visibility.as_deref().is_none_or(|v| v == "local")
+    }
 }
 
 #[derive(Deserialize)]
@@ -192,7 +197,7 @@ impl Request {
             .clone();
         let mut launches = BTreeMap::<u64, Header>::new();
         let mut fresh = HashSet::new();
-        let mut items = BTreeMap::<String, (String, String)>::new();
+        let mut items = BTreeMap::<String, Row>::new();
         for (index, page) in self.pages.drain(..).enumerate() {
             let thread = &page.thread;
             if !usable(&thread.thread_id)
@@ -212,6 +217,8 @@ impl Request {
                 if n == 0
                     || n > thread.run_count
                     || header.run_id != launch_id(&thread.thread_id, n)
+                    || !usable(&header.provider_instance_id)
+                    || !thread.accepts_status(&header.run_id, &header.status)
                 {
                     return Err(at(cli, n, Reason::Activity.error(cli)));
                 }
@@ -232,22 +239,32 @@ impl Request {
                 }
             }
             for row in page.items {
-                let Some(run) = row.run_id else { continue };
-                if row.visibility.as_deref().is_some_and(|v| v != "local")
-                    || !row.item_id.starts_with("turn-item:provider:")
-                {
+                if !row.item_id.starts_with("turn-item:provider:") {
                     continue;
                 }
-                if let Some((old, kind)) = items.get(&row.item_id) {
-                    if old != &run || kind != &row.kind {
-                        let err = Reason::Activity.error(cli);
-                        return Err(match ordinal(thread, &run) {
-                            Some(n) => at(cli, n, err),
-                            None => err,
-                        });
-                    }
-                } else {
-                    items.insert(row.item_id, (run, row.kind));
+                // Check each local reference against its own snapshot. Keep
+                // ineligible copies until we know the overlap is consistent.
+                let prior = items.get(&row.item_id);
+                if (row.local()
+                    && row
+                        .run_id
+                        .as_deref()
+                        .is_some_and(|id| ordinal(thread, id).is_none()))
+                    || prior.is_some_and(|old| {
+                        old.run_id != row.run_id
+                            || old.kind != row.kind
+                            || old.local() != row.local()
+                    })
+                {
+                    let run = row.run_id.as_deref().or_else(|| prior?.run_id.as_deref());
+                    let err = Reason::Activity.error(cli);
+                    return Err(match run.and_then(|id| ordinal(&current, id)) {
+                        Some(n) => at(cli, n, err),
+                        None => err,
+                    });
+                }
+                if prior.is_none() {
+                    items.insert(row.item_id.clone(), row);
                 }
             }
         }
@@ -261,11 +278,12 @@ impl Request {
                 )
         });
         let mut by_run = HashMap::<String, Vec<Item>>::new();
-        for (item_id, (run_id, kind)) in items {
+        for row in items.into_values().filter(Row::local) {
+            let Some(run_id) = row.run_id else { continue };
             by_run.entry(run_id.clone()).or_default().push(Item {
-                item_id,
+                item_id: row.item_id,
                 run_id,
-                kind,
+                kind: row.kind,
                 visibility: None,
             });
         }
@@ -328,6 +346,7 @@ pub(super) fn project(
             acp_log_index: None,
             compaction_file_index: None,
             expected_session: None,
+            instance_runtime: None,
             steps: Vec::new(),
         };
         if let Some(binding) = bindings.remove(&ordinal) {
@@ -341,12 +360,11 @@ pub(super) fn project(
                 .driver_kind
                 .as_deref()
                 .unwrap_or(&run.provider_instance_id);
-            if runtime(driver).is_none()
-                || runtime(&run.provider_instance_id).is_some()
-                    && driver != run.provider_instance_id
+            let engine = runtime(driver).ok_or_else(|| error(Reason::Runtime))?;
+            if runtime(&run.provider_instance_id).is_some() && driver != run.provider_instance_id
                 || drivers
-                    .insert(run.provider_instance_id.clone(), driver.to_owned())
-                    .is_some_and(|old| old != driver)
+                    .insert(run.provider_instance_id.clone(), engine)
+                    .is_some_and(|old| old != engine)
             {
                 return Err(error(Reason::Runtime));
             }
@@ -378,6 +396,10 @@ pub(super) fn project(
         }
         recent_runs.push(run);
     }
+    // Bindings can follow unmeasured launches of the same instance.
+    for run in &mut recent_runs {
+        run.instance_runtime = drivers.get(&run.provider_instance_id).copied();
+    }
     Ok((
         Plan {
             schema_version: 5,
@@ -399,7 +421,7 @@ pub(super) fn describe(segments: &[Plan], result: &mut Value) {
     let mut summary = Vec::new();
     for (index, segment) in segments.iter().enumerate() {
         let mut runs = segment.recent_runs.iter().peekable();
-        let runtime = runs.peek().and_then(|r| r.engine());
+        let runtime = runs.peek().and_then(|r| r.segment_runtime());
         summary.push(json!({
             "index":index, "runtime_id":runtime,
             "from_ordinal":segment.from_ordinal,"to_ordinal":segment.to_ordinal,

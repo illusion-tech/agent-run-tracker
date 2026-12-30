@@ -1044,6 +1044,7 @@ fn private_ingest_args() -> bool {
                         | "--evidence-file"
                         | "--pages"
                         | "--plan"
+                        | "--source"
                         | "--expect-selection"
                 )
             )
