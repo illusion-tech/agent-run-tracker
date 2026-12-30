@@ -174,6 +174,39 @@ pub(super) fn check_run(checker: RunChecker) -> Result<(), Reason> {
     Ok(())
 }
 
+// A native file can also fail to read during the locked recheck. Keep
+// the original runtime envelope distinct from storage failures.
+pub(super) fn read_error(cli: &GlobalOpts) -> CliError {
+    CliError::Detailed(
+        WriteError::Runtime(cli.error_text(
+            "host-read-failed",
+            "无法读取指定的原生文件或本地执行证据 (host_input_unreadable)",
+        )),
+        json!({}),
+    )
+}
+
+pub(super) fn page_write_error(error: CliError, cli: &GlobalOpts) -> CliError {
+    let CliError::Runtime(raw) = error else {
+        return error;
+    };
+    let code = agent_run_tracker::fs_atomic::lock_code(&raw).unwrap_or("host_write_failed");
+    let hint = match code {
+        "lock_held" => "links-lock-held",
+        "lock_unverified" => "host-lock-unverified",
+        _ => "host-write-failed",
+    };
+    let message = cli.error_message(format!("无法写入本地 Run ({code})"), |lang| {
+        msg!(
+            lang,
+            "operation-failed",
+            code = code,
+            hint = lang.text(hint)
+        )
+    });
+    CliError::Detailed(WriteError::Runtime(message), json!({"code":code}))
+}
+
 // Catalog checks in the locked writer report these two violations via
 // rules::describe. Hide the owner's path and use the same code as preview.
 pub(super) fn write_error(error: CliError, cli: &GlobalOpts) -> CliError {

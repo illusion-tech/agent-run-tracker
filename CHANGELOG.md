@@ -17,7 +17,9 @@ are described on their GitHub Release pages.
 - **Plan T3 collection before registering Runs** (#205). Send minimal
   host pages to `art ingest t3 --pages --plan` with named native files.
   Check the segments and gaps, then use the same input to preview a
-  single Codex turn or a task across engines. The portable Skill includes
+  single Codex turn or a task across engines. ART rejects conflicting
+  page snapshots and duplicate native planner claims before registration.
+  The portable Skill includes
   a [runnable example](skills/agent-run-tracker/references/ingestion.md#review-the-plan-and-preview).
 - **Protect a Run from a previous executor's retries** (#200). Supply the
   original `--expect-run <RUN_ID>` to `run end`, `run defer`, `run link-task`,

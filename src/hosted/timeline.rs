@@ -83,6 +83,18 @@ struct Thread {
     run_count: u64,
 }
 
+impl Thread {
+    fn accepts_status(&self, run_id: &str, status: &str) -> bool {
+        let active = self.active_run_id.as_deref() == Some(run_id);
+        match status {
+            "running" => active,
+            "completed" | "failed" | "cancelled" | "interrupted" | "rolled_back" => !active,
+            "starting" | "preparing" | "waiting" | "queued" | "pending" => true,
+            _ => false,
+        }
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Run {
@@ -98,6 +110,10 @@ struct Run {
     steps: Vec<Step>,
     #[serde(skip)]
     expected_session: Option<String>,
+    // Evidence about a named instance can group unmeasured launches.
+    // It does not establish the runtime of an individual launch.
+    #[serde(skip)]
+    instance_runtime: Option<&'static str>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -137,6 +153,10 @@ impl Run {
                 .as_deref()
                 .unwrap_or(&self.provider_instance_id),
         )
+    }
+
+    fn segment_runtime(&self) -> Option<&'static str> {
+        self.engine().or(self.instance_runtime)
     }
 }
 
@@ -213,31 +233,12 @@ impl Plan {
                 || r.driver_kind
                     .as_deref()
                     .is_some_and(|d| !usable(d) || (runtime(provider).is_some() && d != provider))
-                || (r.status == "running" && self.thread.active_run_id.as_ref() != Some(&r.run_id))
-                || (self.thread.active_run_id.as_ref() == Some(&r.run_id)
-                    && !matches!(
-                        r.status.as_str(),
-                        "starting" | "preparing" | "running" | "waiting" | "queued" | "pending"
-                    ))
+                || !self.thread.accepts_status(&r.run_id, &r.status)
                 || (r.file_index.is_some()
                     && matches!(
                         r.status.as_str(),
                         "rolled_back" | "queued" | "preparing" | "starting"
                     ))
-                || !matches!(
-                    r.status.as_str(),
-                    "completed"
-                        | "running"
-                        | "failed"
-                        | "cancelled"
-                        | "interrupted"
-                        | "waiting"
-                        | "pending"
-                        | "rolled_back"
-                        | "queued"
-                        | "starting"
-                        | "preparing"
-                )
             {
                 return Err(pages::at(cli, r.ordinal, Reason::Activity.error(cli)));
             }
@@ -348,7 +349,7 @@ impl Plan {
                 .is_none_or(|prev| {
                     prev.ordinal + 1 != run.ordinal
                         || prev.provider_instance_id != run.provider_instance_id
-                        || prev.engine() != run.engine()
+                        || prev.segment_runtime() != run.segment_runtime()
                 });
             let changed = changed || owner == Some(segments.len());
             if changed {
@@ -1007,10 +1008,7 @@ impl Input {
         let pages = self.pages;
         self.execute_inner(cli, cwd, cfg).map_err(|e| match e {
             CliError::Validation(_) if pages => Reason::Held.error(cli),
-            CliError::Runtime(_) if pages => CliError::Runtime(cli.error_text(
-                "host-read-failed",
-                "无法读取指定的原生文件或本地执行证据 (host_input_unreadable)",
-            )),
+            CliError::Runtime(_) if pages => diagnostic::read_error(cli),
             other => other,
         })
     }
@@ -1192,7 +1190,14 @@ impl Input {
                         || Ok(()),
                         || {},
                     )
-                    .map_err(|e| diagnostic::write_error(e, cli))?;
+                    .map_err(|e| {
+                        let error = diagnostic::write_error(e, cli);
+                        if self.pages {
+                            diagnostic::page_write_error(error, cli)
+                        } else {
+                            error
+                        }
+                    })?;
                 written += stats.written;
                 duplicates += stats.skipped_duplicates;
             }

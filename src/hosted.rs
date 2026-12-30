@@ -53,12 +53,7 @@ fn stale(cli: &GlobalOpts) -> CliError {
 }
 
 fn read(path: &Path, cli: &GlobalOpts) -> Result<String, CliError> {
-    fs::read_to_string(path).map_err(|_| {
-        CliError::Runtime(cli.error_text(
-            "host-read-failed",
-            "无法读取指定的原生文件或本地执行证据 (host_input_unreadable)",
-        ))
-    })
+    fs::read_to_string(path).map_err(|_| diagnostic::read_error(cli))
 }
 
 /// Private operator-supplied observations, never a public record or a
@@ -265,6 +260,25 @@ pub(super) struct Guard {
     acp_send: Option<PublicAnchor>,
 }
 
+// Two unrelated steps may be outside the requested work. A response
+// shared with a selected step is ambiguous in either transcript order.
+#[derive(Default)]
+struct PlannerResponses(HashMap<String, bool>);
+
+impl PlannerResponses {
+    fn check(&mut self, id: Option<&str>, relevant: bool) -> Result<(), Reason> {
+        if let Some(id) = id.filter(|id| !id.is_empty())
+            && self
+                .0
+                .insert(id.to_owned(), relevant)
+                .is_some_and(|prior| prior || relevant)
+        {
+            return Err(Reason::Rule("conflicting_response_binding"));
+        }
+        Ok(())
+    }
+}
+
 // Read only the native identity fields before the guarded adapter
 // removes mutable tool payloads. Both ledger entry points use this join.
 fn planner_origins(
@@ -297,7 +311,7 @@ fn planner_origins(
     let mut input = None;
     let mut interval = None;
     let mut witnessed = None;
-    let mut responses = HashMap::new();
+    let mut responses = PlannerResponses::default();
     let mut origins = BTreeMap::new();
     for line in raw
         .trim_start_matches('\u{feff}')
@@ -322,13 +336,7 @@ fn planner_origins(
             }
             let relevant = selected || same_launch;
             let response = step.response_id.filter(|s| !s.is_empty());
-            if let Some(id) = response.as_ref()
-                && responses
-                    .insert(id.clone(), relevant)
-                    .is_some_and(|prior| prior || relevant)
-            {
-                return Err(Reason::Rule("conflicting_response_binding"));
-            }
+            responses.check(response.as_deref(), relevant)?;
             if !selected && timeline_steps.is_none() {
                 continue;
             }

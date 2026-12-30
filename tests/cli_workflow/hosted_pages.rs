@@ -102,6 +102,13 @@ fn shipped_sample_plans_without_a_repository_and_cannot_confirm() {
         .output()
         .unwrap();
     assert_eq!(rejection(out)["error"], "invalid_arguments");
+    let out = w
+        .command(&w.tree)
+        .args(["ingest", "private-path", "--source", "cx", "private-log"])
+        .output()
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("private-"));
+    assert_eq!(rejection(out)["error"], "invalid_arguments");
     assert!(!w.data.exists());
     for runtime in [CX, CC, AG] {
         let query = success(command(
@@ -301,6 +308,33 @@ fn explicit_planner_steps_must_match_the_native_transcript_before_registration()
     let before = snapshot(&w, &runs);
     let plan = success(pages(&w, &p, &files, &[], None));
     assert_eq!(plan["segments"][0]["runtime_id"], AG);
+    let path = w.tree.join(FILES[2]);
+    let original = fs::read_to_string(&path).unwrap();
+    let mut rows: Vec<Value> = original
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    let write = |rows: &[Value]| {
+        fs::write(
+            &path,
+            rows.iter().map(|r| format!("{r}\n")).collect::<String>(),
+        )
+        .unwrap();
+    };
+    rows[0]["source"] = json!("USER");
+    write(&rows);
+    reject(pages(&w, &p, &files, &[], None), "invalid_planner_evidence");
+    rows[0]["source"] = json!("MODEL");
+    rows[0]["response_id"] = json!("private-duplicate");
+    rows[2]["response_id"] = json!("private-duplicate");
+    write(&rows);
+    for index in [0, 2] {
+        p["bindings"][0]["steps"][0]["position"] = rows[index]["step_index"].clone();
+        let err = rejection(pages(&w, &p, &files, &[], None));
+        assert_eq!(err["code"], "conflicting_response_binding");
+        assert_eq!(err["ordinal"], 3);
+    }
+    fs::write(&path, original).unwrap();
     for (step, created) in [
         (3, 1796351970001_i64),
         (4, 1796351970000),
@@ -311,6 +345,40 @@ fn explicit_planner_steps_must_match_the_native_transcript_before_registration()
         assert_eq!(error["ordinal"], 3);
         assert_eq!(error["code"], "invalid_planner_evidence");
     }
+    assert_eq!(snapshot(&w, &runs), before);
+}
+
+#[test]
+fn planner_requests_belong_to_the_native_session_across_named_instances() {
+    let (w, runs, v5) = fixture_with_last("pages-ag-claim", AG);
+    let sources = [("ag", FILES[2])];
+    let mut p = json!({"schema_version":1,"fromOrdinal":3,"toOrdinal":4,
+        "pages":[{"thread":v5["thread"],"recentRuns":[],"items":[]}],"bindings":[]});
+    for (n, instance) in [(3, "private-blue"), (4, "private-green")] {
+        p["pages"][0]["recentRuns"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "ordinal":n,"runId":host(n),"status":"completed","providerInstanceId":instance
+            }));
+        p["pages"][0]["items"].as_array_mut().unwrap().push(item(
+            n,
+            "antigravity",
+            "dynamic_tool",
+            &format!("provider-instance%3A{instance}%3Aprivate-ag%3Atool%3Aprivate-ag-tool"),
+        ));
+        p["bindings"].as_array_mut().unwrap().push(json!({
+            "ordinal":n,"driverKind":"antigravity","source":"ag"
+        }));
+    }
+    let before = snapshot(&w, &runs);
+    reject(
+        pages(&w, &p, &sources, &runs[2..], None),
+        "conflicting_host_claim",
+    );
+    let err = rejection(pages(&w, &p, &sources, &[], None));
+    assert_eq!(err["code"], "conflicting_host_claim");
+    assert_eq!(err["ordinal"], 4);
     assert_eq!(snapshot(&w, &runs), before);
 }
 
@@ -476,6 +544,201 @@ fn lost_launch_headers_and_out_of_scope_items_never_supply_activity() {
         ),
         "evidence_range_mismatch",
     );
+}
+
+#[test]
+fn page_local_evidence_must_agree_before_filtering_or_confirming() {
+    let (w, id) = started("pages-conflict");
+    let runs = [id];
+    fs::write(w.tree.join("private-cx"), LOG).unwrap();
+    let files = [("cx", "private-cx")];
+    let mut p = sample();
+    p["pages"][0]["thread"]["runCount"] = json!(3);
+    let before = snapshot(&w, &runs);
+    let preview = success(pages(&w, &p, &files, &runs, None));
+    let key = preview["selection"].as_str();
+    let mut old = sample()["pages"][0].take();
+    old["items"][0]["visibility"] = json!("local");
+    p["pages"].as_array_mut().unwrap().push(old);
+    assert_eq!(success(pages(&w, &p, &files, &runs, None)), preview);
+    let invalid = |input: &Value| {
+        for out in [
+            pages(&w, input, &files, &[], None),
+            pages(&w, input, &files, &runs, key),
+        ] {
+            let err = rejection(out);
+            assert_eq!(err["code"], "unverified_t3_item");
+            assert_eq!(err["ordinal"], 2);
+        }
+        assert_eq!(snapshot(&w, &runs), before);
+    };
+    for visibility in ["inherited", "synthetic"] {
+        let mut conflict = p.clone();
+        conflict["pages"][0]["items"][0]["visibility"] = json!(visibility);
+        invalid(&conflict);
+    }
+    let mut unassigned = p.clone();
+    unassigned["pages"][0]["items"][0]["runId"] = Value::Null;
+    invalid(&unassigned);
+    let mut active = p.clone();
+    active["pages"][1]["thread"]["activeRunId"] =
+        active["pages"][1]["recentRuns"][0]["runId"].clone();
+    invalid(&active);
+    p["pages"][0]["items"] = json!([]);
+    p["pages"][1]["recentRuns"] = json!([]);
+    p["pages"][1]["thread"]["runCount"] = json!(1);
+    invalid(&p);
+}
+
+#[test]
+fn a_second_claude_message_cannot_disappear_under_an_invalid_launch_id() {
+    let (w, runs, v5) = fixture("pages-claude-id");
+    let mut header = v5["recentRuns"][1].clone();
+    header.as_object_mut().unwrap().remove("fileIndex");
+    let second = item(
+        2,
+        "claudeAgent",
+        "assistant_message",
+        "msg_private-other%3Atext%3A0",
+    );
+    let mut p = json!({"schema_version":1,"fromOrdinal":2,"toOrdinal":2,
+        "pages":[{"thread":v5["thread"],"recentRuns":[header],"items":[v5["items"][1],second]}],
+        "bindings":[{"ordinal":2,"source":"cc"}]});
+    let sources = [("cc", FILES[1])];
+    let before = snapshot(&w, &runs);
+    let preview = success(pages(&w, &p, &sources, &runs[1..2], None));
+    assert_eq!(preview["turns"][0]["requests"], 2);
+    for invalid in [
+        host(2).replace(ROOT, "other"),
+        host(2).replace("private", "priv%61te"),
+        host(5),
+    ] {
+        p["pages"][0]["items"][1]["runId"] = json!(invalid);
+        reject(pages(&w, &p, &sources, &[], None), "unverified_t3_item");
+        reject(
+            pages(&w, &p, &sources, &runs[1..2], None),
+            "unverified_t3_item",
+        );
+    }
+    assert_eq!(snapshot(&w, &runs), before);
+}
+
+#[test]
+fn older_headers_are_checked_before_dropping_open_launches() {
+    let w = Workspace::new("pages-old");
+    fs::write(w.tree.join("private-cx"), LOG).unwrap();
+    let files = [("cx", "private-cx")];
+    let mut p = sample();
+    p["fromOrdinal"] = json!(1);
+    let id = "run:thread:demo:ordinal:1";
+    p["pages"].as_array_mut().unwrap().push(json!({
+        "thread":{"threadId":"demo","runCount":1,"activeRunId":id},
+        "recentRuns":[{"ordinal":1,"runId":id,"providerInstanceId":"studio","status":"running"}]
+    }));
+    let plan = success(pages(&w, &p, &files, &[], None));
+    assert_eq!(
+        plan["gaps"],
+        json!([{"ordinal":1,"reason":"missing_launch"}])
+    );
+    for (field, value) in [("status", "unknown"), ("providerInstanceId", "")] {
+        let mut bad = p.clone();
+        bad["pages"][1]["recentRuns"][0][field] = json!(value);
+        let err = rejection(pages(&w, &bad, &files, &[], None));
+        assert_eq!(err["code"], "unverified_t3_item");
+        assert_eq!(err["ordinal"], 1);
+    }
+}
+
+#[test]
+fn unmeasured_launches_share_only_the_verified_driver_of_the_same_instance() {
+    let (w, id) = started("pages-driver");
+    fs::write(w.tree.join("private-cx"), LOG).unwrap();
+    let files = [("cx", "private-cx")];
+    let mut p = sample();
+    p["fromOrdinal"] = json!(1);
+    p["toOrdinal"] = json!(3);
+    p["pages"][0]["thread"]["runCount"] = json!(3);
+    for n in [1, 3] {
+        p["pages"][0]["recentRuns"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "ordinal":n,"runId":format!("run:thread:demo:ordinal:{n}"),
+                "providerInstanceId":"studio","status":"completed"
+            }));
+    }
+    let plan = success(pages(&w, &p, &files, &[], None));
+    assert_eq!(plan["required_runs"], 1);
+    assert_eq!(plan["segments"][0]["runtime_id"], CX);
+    assert_eq!(
+        plan["gaps"],
+        json!([{"ordinal":1,"reason":"missing_source"},{"ordinal":3,"reason":"missing_source"}])
+    );
+    let preview = success(pages(&w, &p, &files, &[id], None));
+    assert_eq!(preview["gaps"], plan["gaps"]);
+    for i in [0, 2] {
+        assert!(preview["turns"][i]["runtime_id"].is_null());
+        assert_eq!(preview["turns"][i]["requests"], 0);
+    }
+    p["pages"][0]["recentRuns"][1]["providerInstanceId"] = json!("private-other");
+    let split = success(pages(&w, &p, &files, &[], None));
+    assert_eq!(split["required_runs"], 2);
+    assert!(split["segments"][0]["runtime_id"].is_null());
+}
+
+#[test]
+fn read_lock_and_write_failures_are_distinct_without_exposing_paths() {
+    let (w, id) = started("pages-lock");
+    let lock = w.runs().join(format!(".{id}.jsonl.lock"));
+    let runs = [id];
+    fs::write(w.tree.join("private-cx"), LOG).unwrap();
+    let files = [("cx", "private-cx")];
+    let before = snapshot(&w, &runs);
+    let error = |out: Output| {
+        assert_eq!(out.status.code(), Some(1));
+        let err: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(err["kind"], "runtime");
+        assert!(!err.to_string().contains(&runs[0]));
+        assert!(
+            !err.to_string()
+                .contains(w.root.file_name().unwrap().to_str().unwrap())
+        );
+        assert_eq!(snapshot(&w, &runs), before);
+        err
+    };
+    let missing = error(pages(
+        &w,
+        &sample(),
+        &[("cx", "private-missing")],
+        &runs,
+        None,
+    ));
+    assert!(
+        missing["error"]
+            .as_str()
+            .unwrap()
+            .ends_with("(host_input_unreadable)")
+    );
+    let preview = success(pages(&w, &sample(), &files, &runs, None));
+    let confirm = || {
+        error(pages(
+            &w,
+            &sample(),
+            &files,
+            &runs,
+            preview["selection"].as_str(),
+        ))
+    };
+    fs::write(&lock, "private-owner").unwrap();
+    assert_eq!(confirm()["code"], "lock_unverified");
+    assert_eq!(fs::read_to_string(&lock).unwrap(), "private-owner");
+    fs::remove_file(lock).unwrap();
+    // A directory where the writer needs a file forces an I/O failure
+    // even on systems where the test user can override read-only bits.
+    let guard = w.data.join(".art/ingest.lock");
+    fs::remove_file(&guard).unwrap();
+    fs::create_dir(guard).unwrap();
+    assert_eq!(confirm()["code"], "host_write_failed");
 }
 
 #[test]

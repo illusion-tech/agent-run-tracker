@@ -168,6 +168,7 @@ pub(super) fn select(
     let mut last = None;
     let mut interval = 0_u64;
     let mut witnessed = None;
+    let mut responses = super::super::PlannerResponses::default();
     // Native positions and explicit witnesses are both strictly increasing.
     // Check them together even when planning without a bound Run.
     let mut remaining = steps.iter().peekable();
@@ -212,8 +213,10 @@ pub(super) fn select(
         {
             return Err(Reason::Planner);
         }
-        if matched || explicit.is_some() {
-            if matched && step.source.as_deref().is_some_and(|s| s != "MODEL") {
+        let relevant = matched || explicit.is_some();
+        responses.check(step.response_id.as_deref(), relevant)?;
+        if relevant {
+            if step.source.as_deref().is_some_and(|s| s != "MODEL") {
                 return Err(Reason::Planner);
             }
             let created = step
@@ -464,6 +467,26 @@ mod tests {
             ("ag-session".into(), vec![(3, 1_796_351_970_000)])
         );
         assert!(select(&raw, &[&tool("ag-session%3A3")], "antigravity", &[]).is_err());
+    }
+
+    #[test]
+    fn duplicate_responses_matter_only_when_a_selected_step_is_involved() {
+        let mut first: serde_json::Value = serde_json::from_str(STEP).unwrap();
+        let extra = |n| {
+            serde_json::json!({
+                "type":"PLANNER_RESPONSE", "step_index":n, "response_id":"private-response"
+            })
+        };
+        let tail = format!("{}\n{}", extra(4), extra(5));
+        let items = [&tool("call_1")];
+        let check =
+            |row: &serde_json::Value| select(&format!("{row}\n{tail}"), &items, "antigravity", &[]);
+        assert!(check(&first).is_ok());
+        first["response_id"] = serde_json::json!("private-response");
+        assert!(matches!(
+            check(&first),
+            Err(Reason::Rule("conflicting_response_binding"))
+        ));
     }
 
     #[test]

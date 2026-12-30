@@ -324,7 +324,7 @@ fn lock_unverified(path: &Path) -> String {
 }
 
 /// The stable code of an error of [`SingleWriterLock`], if it is a conflict.
-pub(crate) fn lock_code(err: &str) -> Option<&'static str> {
+pub fn lock_code(err: &str) -> Option<&'static str> {
     ["lock_held", "lock_unverified"]
         .into_iter()
         .find(|code| err.ends_with(&format!(" ({code})")))

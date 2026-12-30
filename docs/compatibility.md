@@ -10,7 +10,10 @@ The next release can [plan from T3 pages](cli-design.md#plan-from-host-pages).
 Check `sources[].timeline.pages.schema_version = 1`. ART 0.12.1
 understands existing v4 and v5 projections but cannot read this new
 private input. Retain an unverified gap if no checked projection is
-available. Planning changes no public records, validators or caches.
+available. Refresh contradictory page snapshots before retrying. The
+page reader checks each launch against its own page before merging
+overlaps and checks native planner identities before registration.
+Planning changes no public records, validators or caches.
 
 The next release adds a schema v3 outcome for
 [native Codex children with inherited history](sources/codex_desktop_jsonl.md#inherited-native-child-history).
