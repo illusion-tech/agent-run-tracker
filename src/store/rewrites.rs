@@ -3,8 +3,8 @@
 use super::{PrSyncRecord, TelemetryDb};
 use crate::schema::{CommitRewrite, RewriteFailure as Failure};
 use rusqlite::{Connection, OptionalExtension, params};
-use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 #[derive(Default, Serialize)]
@@ -14,6 +14,28 @@ pub struct RewriteSummary {
     pub unresolved: Vec<Failure>,
     #[serde(skip)]
     pub(crate) failures: Vec<(CommitRewrite, Failure)>,
+}
+
+/// One candidate explanation for an unresolved link. Neither endpoint
+/// identifies a failed step, even when the Run linked every intermediate.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct RewriteCandidate {
+    pub pr_number: u64,
+    pub first_oid: String,
+    pub final_oid: String,
+    /// Stored Git verdict for the whole chain. None means Git verified it.
+    pub chain_reason: Option<String>,
+    /// A separate obstacle in the current dataset, such as a competing PR.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub projection_reason: Option<String>,
+}
+
+fn code(reason: Failure) -> String {
+    serde_json::to_value(reason)
+        .expect("rewrite failures serialize as unit variants")
+        .as_str()
+        .expect("rewrite failure codes are strings")
+        .to_owned()
 }
 
 impl TelemetryDb {
@@ -171,6 +193,7 @@ pub(super) fn project(
     // before any failed attempts regardless of their order in the file.
     decisions.sort_by_key(|(_, _, result)| result.is_err());
     let mut counted = HashSet::new();
+    let mut failures = Vec::new();
     for (pr, chain, mut outcome) in decisions {
         let run = &chain.run_id;
         let original = &chain.oids[0];
@@ -210,13 +233,50 @@ pub(super) fn project(
                 }
             }
             Err(reason) => {
-                let code = serde_json::to_value(reason).map_err(|e| e.to_string())?;
-                conn.execute(
-                        "UPDATE commit_links SET unresolved_reason=?3
-                         WHERE run_id=?1 AND original_oid=?2 AND main_oid IS NULL AND unresolved_reason IS NULL",
-                        params![run,original,code.as_str()]).map_err(fail)?;
+                let (target, prior) = chain.oids.split_last().expect("validated commit chain");
+                let candidate = RewriteCandidate {
+                    pr_number: pr.pr_number,
+                    first_oid: original.clone(),
+                    final_oid: target.clone(),
+                    chain_reason: chain.unresolved_reason.map(code),
+                    projection_reason: (chain.unresolved_reason != Some(reason))
+                        .then(|| code(reason)),
+                };
+                failures.push((run, prior, candidate));
             }
         }
+    }
+
+    // Wait for every successful collapse. Failed attempts cannot create a
+    // link, claim the final PR commit or overwrite an independent diagnosis.
+    let mut by_link = HashMap::new();
+    for (run, prior, candidate) in &failures {
+        for oid in *prior {
+            by_link
+                .entry((run, oid))
+                .or_insert_with(BTreeSet::new)
+                .insert(candidate);
+        }
+    }
+    for ((run, oid), candidates) in by_link {
+        let reason = if candidates.len() == 1 {
+            let candidate = candidates.first().expect("one candidate");
+            candidate
+                .projection_reason
+                .as_ref()
+                .or(candidate.chain_reason.as_ref())
+                .cloned()
+        } else {
+            Some(code(Failure::RewriteAmbiguous))
+        };
+        let json = serde_json::to_string(&candidates).map_err(|err| err.to_string())?;
+        conn.execute(
+            "UPDATE commit_links SET unresolved_reason=COALESCE(unresolved_reason, ?3),
+                 rewrite_candidates=?4
+             WHERE run_id=?1 AND original_oid=?2 AND main_oid IS NULL",
+            params![run, oid, reason, json],
+        )
+        .map_err(fail)?;
     }
     Ok(())
 }

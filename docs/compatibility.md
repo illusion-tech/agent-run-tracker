@@ -93,7 +93,9 @@ Its absence leaves copied Codex history unverified. Never substitute
    change. Upgrade all writers before sharing new evidence. A reader that
    understands schema v3 can still reject a new event or ignore a new field.
 3. **Rebuild local reports.** Select the same dataset and data directory as
-   before. Run `art sync rebuild` for SQLite layout 55. Writers refresh
+   before. Run `art sync rebuild` for SQLite layout 56, which adds
+   [rewrite diagnostics](cli-design.md#diagnose-a-rewrite-chain) from existing
+   PR records. ART 0.12.1 uses layout 55. Writers refresh
    the claim catalog to version 21 in 0.12.1. The next writer rebuilds it
    at version 22 to reserve compaction request digests across direct and
    hosted imports. Replay needs only the published records.
@@ -347,6 +349,7 @@ and exhaustive matches as applicable.
 
 | Rust type | Required change |
 | --- | --- |
+| `UnresolvedCommit` | Supply `rewrite_candidates: Vec<RewriteCandidate>`. Doctor JSON omits the field when empty. Older reports may suggest `--rewrite` even for intermediate links already covered by a failed chain. |
 | `RunFilter`, `RunDetail` | Supply `unmeasured` and `measurement`. Prefer `..RunFilter::default()`. |
 | `RunListRow`, `Timing` | Supply `timing` and distinguish verified and unverified records in `backfill_coverage`. |
 | `ExecutionFact` | Handle `RunRegistration` and `BackfillImport`. |

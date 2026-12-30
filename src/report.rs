@@ -21,7 +21,7 @@ use std::io::{self, IsTerminal};
 
 use agent_run_tracker::{
     pricing::{CostEvidence, ReportedCostBasis},
-    store::{DoctorReport, GlobalSummary, PrReworkSummary},
+    store::{DoctorReport, GlobalSummary, PrReworkSummary, RewriteCandidate},
 };
 use select::{DIAGNOSTICS, MODELS};
 
@@ -616,6 +616,44 @@ impl Text {
         self.finish()
     }
 
+    fn rewrite_candidates(&mut self, candidates: &[RewriteCandidate]) {
+        self.omitted |= candidates.len() > DIAGNOSTICS;
+        for candidate in candidates.iter().take(DIAGNOSTICS) {
+            let first = field(&candidate.first_oid.chars().take(12).collect::<String>());
+            let last = field(&candidate.final_oid.chars().take(12).collect::<String>());
+            let pr = candidate.pr_number;
+            let projection = candidate.projection_reason.as_deref().map(field);
+            if self.pretty {
+                let verdict =
+                    self.data_field(candidate.chain_reason.as_deref(), "rewrite-verified");
+                let mut line = msg!(
+                    self.lang,
+                    "rewrite-candidate",
+                    pr = pr,
+                    first = first,
+                    last = last,
+                    verdict = verdict
+                );
+                if let Some(reason) = projection {
+                    line.push_str(&msg!(self.lang, "rewrite-projection", reason = reason));
+                }
+                self.lines.push(line);
+            } else {
+                let verdict = candidate
+                    .chain_reason
+                    .as_deref()
+                    .map(field)
+                    .unwrap_or_else(|| "verified".into());
+                let mut line =
+                    format!("candidate_pr={pr} first_oid={first} final_oid={last} chain={verdict}");
+                if let Some(reason) = projection {
+                    line.push_str(&format!(" projection={reason}"));
+                }
+                self.row("Rewrite", line);
+            }
+        }
+    }
+
     pub(super) fn doctor(mut self, d: &DoctorReport) -> String {
         let gaps = d.completeness_gaps.len();
         let lower_bound = d.lower_bound_runs.len();
@@ -850,6 +888,7 @@ impl Text {
                         format!("id={} oid={oid} pr={pr} reason={reason}", c.run_id),
                     );
                 }
+                self.rewrite_candidates(&c.rewrite_candidates);
             }
         }
         if prs > 0 {

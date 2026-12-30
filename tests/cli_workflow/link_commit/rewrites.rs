@@ -3,6 +3,8 @@ use super::{TASK, Workspace, run_git};
 use serde_json::Value;
 use std::fs;
 
+#[path = "rewrites/diagnostics.rs"]
+mod diagnostics;
 #[path = "rewrites/resync.rs"]
 mod resync;
 #[path = "rewrites/shallow.rs"]
@@ -76,10 +78,11 @@ fn rewrite_chain_resolves_one_run_once_and_survives_a_cold_rebuild() {
     assert_eq!(gaps.len(), 2);
     assert!(gaps.iter().any(|item| item["original_oid"] == old));
     assert!(gaps.iter().all(|item| {
-        item["unresolved_reason"]
-            .as_str()
-            .unwrap()
-            .contains("--rewrite")
+        item.get("rewrite_candidates").is_none()
+            && item["unresolved_reason"]
+                .as_str()
+                .unwrap()
+                .contains("--rewrite")
     }));
     let chain = format!("{run}:{old}:{middle}:{tip}");
     let a = format!("{run}:{old}:{tip}");
@@ -202,7 +205,14 @@ fn conflicted_rewrite_requires_explicit_evidence_and_exact_surviving_changes() {
         let result = sync(&w, &tip, given);
         assert_eq!(result["resolved"], 1);
         assert_eq!(result["run_links"]["resolved"], 0);
-        assert_eq!(unresolved(&w)[0]["unresolved_reason"], "rewrite_conflict");
+        let gap = &unresolved(&w)[0];
+        assert_eq!(gap["unresolved_reason"], "rewrite_conflict");
+        assert_eq!(
+            gap["rewrite_candidates"],
+            serde_json::json!([{
+                "pr_number": 175, "first_oid": old, "final_oid": tip, "chain_reason": "rewrite_conflict"
+            }])
+        );
         let result = sync(&w, &tip, &["--rewrite", &chain, "--keep-base", &old]);
         if tamper {
             assert_eq!(result["run_links"]["resolved"], 0);
@@ -265,6 +275,7 @@ fn rewrite_does_not_claim_another_run_or_an_explicitly_different_pr() {
     assert_eq!(gaps.len(), 1);
     assert_eq!(gaps[0]["pr_number"], 176);
     assert_eq!(gaps[0]["unresolved_reason"], "rewrite_owner_conflict");
+    assert_eq!(gaps[0]["rewrite_candidates"][0]["pr_number"], 175);
 }
 
 #[test]
@@ -294,6 +305,7 @@ fn missing_objects_ambiguous_chains_and_identical_patches_do_not_guess_a_link() 
     );
     let res = sync(&w, &tip, &[]);
     assert!(res["run_links"].is_null());
+    assert!(unresolved(&w)[0].get("rewrite_candidates").is_none());
     assert!(
         unresolved(&w)[0]["unresolved_reason"]
             .as_str()

@@ -65,7 +65,16 @@ fn competing_pr_cannot_erase_or_downgrade_stored_proof() {
             "landing^..landing",
         ],
     );
-    assert_eq!(unresolved(&w)[0]["unresolved_reason"], "rewrite_ambiguous");
+    let gap = &unresolved(&w)[0];
+    assert_eq!(gap["unresolved_reason"], "rewrite_ambiguous");
+    assert!(gap["pr_number"].is_null());
+    assert_eq!(
+        gap["rewrite_candidates"],
+        serde_json::json!([{
+            "pr_number": 175, "first_oid": old, "final_oid": tip,
+            "chain_reason": null, "projection_reason": "rewrite_ambiguous"
+        }])
+    );
     check_transient(&sync(&w, &tip, &[]), "rewrite_ambiguous");
     rejected(
         &w,

@@ -62,7 +62,19 @@ unresolved. Never make up a `main_oid` or a review outcome.
 **If the PR branch was itself rebased**, a Run can hold commit names from before
 the rebase. The PR counts do not show such a link, so also compare
 `run_links.resolved` with `run_links.total`. For example, PR commits 2/2 and Run
-links 1/2 with `rewrite_conflict` leave one link open. To resolve these links:
+links 1/2 with `rewrite_conflict` leave one link open.
+
+Read `art --json report doctor` before adding evidence. In `unresolved_commits`,
+match the Run and full OID. Check `rewrite_candidates` for a PR, `first_oid`
+and `final_oid`. The candidate PR is a lead only. Keep the link's own
+`pr_number` and reason separate. A `chain_reason` identifies a failure of
+the whole path. It cannot tell you which step failed. Never append a suffix
+to a chain already supplied for the same Run and final commit.
+
+If `chain_reason` is `null`, Git verified the chain. Check `projection_reason`
+and restore missing data or resolve competing claims before rebuilding.
+With older clients, inspect the PR's `commit_rewrites` directly. For a
+missing or incorrect chain, verify that the commit survived the rebase first.
 
 1. Compare the OID that the Run linked with the commits of the final PR, and keep
    the earlier commits available: save the old tips locally before a force-push.

@@ -20,6 +20,11 @@ are described on their GitHub Release pages.
   In partial clones, `publish --dry-run` now leaves missing objects untouched.
   It reports an unreadable pin as `pin_unavailable` and stops if it cannot
   compare baseline records.
+- **See why rebased links remain unresolved** (#219). `report doctor`
+  shows the candidate PR, endpoints and whole-chain verdict for each
+  linked earlier version, including intermediate commits. A failed chain
+  leaves the links separate and the landing counts unchanged.
+
 - **Confirm what you reviewed** (#202). Preview an ordinary import with its
   destination and pass `--expect-selection` to reject changed evidence before
   appending. Every changed publication now checks its reviewed files,
@@ -96,6 +101,10 @@ are described on their GitHub Release pages.
   Routine CI no longer runs the CLI language tests on macOS. You can still
   try building from source on macOS, without a compatibility guarantee.
   The set of prebuilt binaries is unchanged.
+- Run `art sync rebuild` for SQLite layout 56. The new
+  [rewrite diagnostics](docs/cli-design.md#diagnose-a-rewrite-chain) use
+  existing PR and Run records. Accept the optional `rewrite_candidates`
+  array in doctor JSON and update Rust `UnresolvedCommit` literals.
 - Check `timeline.pages.schema_version = 1` before using `--pages`.
   Existing v4 and v5 evidence still works. Planning requires no data
   migration or cache rebuild.
