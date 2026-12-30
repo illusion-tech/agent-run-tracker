@@ -456,15 +456,19 @@ enum RunCommand {
     Status,
 
     /// 暂存未关联的 Run，保留记录并释放当前指针。
+    #[command(add = describe::draft(describe::Access::Release))]
     Shelve(run_draft::Release),
 
     /// 在本地取消未关联的 Run，保留可恢复的记录。
+    #[command(add = describe::draft(describe::Access::Release))]
     Abandon(run_draft::Release),
 
     /// 查看并核实当前工作树的本地草稿。
+    #[command(add = receipt!(Drafts; drafts: array))]
     Drafts,
 
     /// 关联真实工作项，在原工作树恢复草稿。
+    #[command(add = describe::draft(describe::Access::Resume))]
     Resume {
         #[arg(long, value_name = "RUN_ID")]
         run: String,

@@ -40,6 +40,9 @@ pub(super) enum Access {
     ReadConfig,
     Config,
     ReadRun,
+    Drafts,
+    Release,
+    Resume,
     Preflight,
     Run,
     LinkCommit,
@@ -79,7 +82,7 @@ impl Access {
             Offline => (&[], &[]),
             ReadConfig => (&["config"], &[]),
             Config => (&["config", "records"], &["config"]),
-            ReadRun => (&["config", "worktree", "records", "local_state"], &[]),
+            ReadRun | Drafts => (&["config", "worktree", "records", "local_state"], &[]),
             Preflight => (
                 &["config", "worktree", "records", "local_state", "git"],
                 &[],
@@ -97,11 +100,11 @@ impl Access {
                 &["config", "worktree", "records", "git"],
                 &["records", "pointer", "local_state", "git_objects"],
             ),
-            End => (
+            End | Resume => (
                 &["config", "worktree", "records", "local_state"],
                 &["records", "pointer", "local_state"],
             ),
-            Clear => (
+            Clear | Release => (
                 &["config", "worktree", "records", "local_state"],
                 &["pointer", "local_state"],
             ),
@@ -165,7 +168,7 @@ impl Access {
         };
         let mut effects = json!({"reads":reads, "writes":writes, "network":network});
         match self {
-            Register | Handoff | Evidence | Timeline => {
+            Register | Handoff | Evidence | Timeline | Release | Resume => {
                 effects["writes_if"] = json!({"present":"expect_selection"})
             }
             Links => effects["writes_if"] = json!({"absent":"dry_run"}),
@@ -233,6 +236,18 @@ macro_rules! receipt {
 pub(super) fn import() -> Contract {
     receipt!(Import; ok: boolean, run_id: string, adapter: string, producer_id: string,
         events_written: integer, events_skipped_duplicate: integer)
+}
+
+pub(super) fn draft(access: Access) -> Contract {
+    Contract::new(access, || {
+        json!({
+            "ok":"boolean", "preview":"boolean", "released":"boolean", "resumed":"boolean",
+            "run_id":"string", "year_month":"string", "disposition":"string", "selection":"string",
+            "records":"integer", "commits":"integer", "requests":"integer",
+            "pending_imports":"integer", "pending_requests":"integer", "pending_tools":"integer",
+            "resume_task":"nullable_string"
+        })
+    })
 }
 
 fn value_type(arg: &Arg) -> &'static str {
@@ -491,7 +506,12 @@ fn description(tree: &Command, command: &Command, path: &[String]) -> Value {
                     {"if_value":{"harness":crate::capabilities::T3},"requires_explicit":["runtime"]}
                 ]);
             }
-            Access::Register | Access::Handoff | Access::Evidence => {
+            Access::Register
+            | Access::Handoff
+            | Access::Evidence
+            | Access::Drafts
+            | Access::Release
+            | Access::Resume => {
                 value["constraints"] = json!([{"requires_explicit":["data_repo","repo"]}]);
             }
             Access::Timeline => {

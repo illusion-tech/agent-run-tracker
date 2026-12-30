@@ -26,6 +26,7 @@ fn retry(code: &str) -> &'static str {
         "stale_selection"
         | "preview_changed"
         | "registration_selection_changed"
+        | "draft_selection_changed"
         | "member_scope_changed"
         | "publication_scope_changed"
         | "write_conflict" => "preview",
@@ -35,6 +36,19 @@ fn retry(code: &str) -> &'static str {
         | "active_run_mismatch"
         | "active_run_ended"
         | "handoff_pending"
+        | "interrupted_start"
+        | "run_is_draft"
+        | "invalid_draft"
+        | "invalid_draft_directory"
+        | "draft_deferred"
+        | "draft_destination_required"
+        | "draft_identity_mismatch"
+        | "draft_not_found"
+        | "draft_not_unlinked"
+        | "draft_pending_changed"
+        | "draft_record_changed"
+        | "draft_release_pending"
+        | "draft_target_mismatch"
         | "run_already_ended"
         | "run_status_mismatch"
         | "run_not_ended"
@@ -93,6 +107,14 @@ pub(super) fn rule(message: &str) -> Option<&'static str> {
     // The writer and the baseline checker also return bare rule names.
     match message {
         "invalid_run_record" => return Some("invalid_run_record"),
+        "run_is_draft" => return Some("run_is_draft"),
+        "invalid_draft" => return Some("invalid_draft"),
+        "invalid_draft_directory" => return Some("invalid_draft_directory"),
+        "draft_identity_mismatch" => return Some("draft_identity_mismatch"),
+        "draft_record_changed" => return Some("draft_record_changed"),
+        "draft_target_mismatch" => return Some("draft_target_mismatch"),
+        "draft_not_unlinked" => return Some("draft_not_unlinked"),
+        "missing_member_endpoint" => return Some("missing_member_endpoint"),
         "invalid_session_selector" => return Some("invalid_session_selector"),
         "late_run_registration" => return Some("late_run_registration"),
         "link_record_rewritten" => return Some("link_record_rewritten"),
@@ -244,6 +266,13 @@ impl CliError {
                 code @ ("unsupported_schema_version"
                 | "invalid_root_declaration"
                 | "conflicting_host_binding"
+                | "invalid_draft"
+                | "invalid_draft_directory"
+                | "draft_identity_mismatch"
+                | "draft_record_changed"
+                | "draft_target_mismatch"
+                | "draft_not_unlinked"
+                | "missing_member_endpoint"
                 | "late_run_registration"),
             ) => Self::Runtime(message).coded(code),
             _ => Self::Runtime(message),
