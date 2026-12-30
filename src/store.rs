@@ -653,6 +653,24 @@ fn note_unregistered(found: &mut BTreeSet<String>, model: &crate::model::ModelId
     }
 }
 
+/// Distinct statements that a projection connection keeps prepared. A load
+/// alternates between far more than rusqlite's default of 16.
+const PREPARED_STATEMENTS: usize = 128;
+
+/// Projection writes repeat a fixed set of statements for every record.
+/// Compiling one again costs more than running it.
+trait ExecuteCached {
+    /// [`Connection::execute`] with a statement kept for the next call.
+    /// `sql` must be one of a fixed set, with all values in `params`.
+    fn execute_cached(&self, sql: &str, params: impl rusqlite::Params) -> rusqlite::Result<usize>;
+}
+
+impl ExecuteCached for Connection {
+    fn execute_cached(&self, sql: &str, params: impl rusqlite::Params) -> rusqlite::Result<usize> {
+        self.prepare_cached(sql)?.execute(params)
+    }
+}
+
 /// Drop every table, index, view and trigger of a cache, leaving an empty
 /// schema.
 pub(crate) fn drop_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
@@ -769,6 +787,8 @@ impl TelemetryDb {
             Ok(version == CACHE_SCHEMA_VERSION && id == cache_file::PROJECTION)
         }
 
+        self.conn
+            .set_prepared_statement_cache_capacity(PREPARED_STATEMENTS);
         // Reopening a current cache only needs a reader. For a reset, take
         // the writer slot before deciding what we own. Another opener may
         // have finished rebuilding and ingested events while we waited.
@@ -1659,7 +1679,7 @@ impl TelemetryDb {
 
     fn set_state(&self, key: &str, value: &str) -> Result<(), String> {
         self.conn
-            .execute(
+            .execute_cached(
                 "INSERT INTO projection_state (key, value) VALUES (?1, ?2)
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 params![key, value],
@@ -1698,7 +1718,7 @@ impl TelemetryDb {
             && !provenance.gap_reason.as_deref().is_some_and(lacks_baseline);
         let changed = self
             .conn
-            .execute(
+            .execute_cached(
                 // A reading first seen as context from another business
                 // repository becomes local when its Run is projected here.
                 "INSERT INTO counter_observations (
@@ -1952,7 +1972,7 @@ impl TelemetryDb {
                 continue;
             }
             self.conn
-                .execute(
+                .execute_cached(
                     "UPDATE requests SET
                         input_tokens = ?2, cache_read_input_tokens = ?3,
                         cache_write_input_tokens = ?4, output_tokens = ?5,
@@ -1989,7 +2009,7 @@ impl TelemetryDb {
                 )
                 .map_err(|err| format!("更新累计快照净增量失败: {err}"))?;
             self.conn
-                .execute(
+                .execute_cached(
                     "UPDATE counter_observations SET share_json = ?2 WHERE ingest_event_id = ?1",
                     params![row.id, projected],
                 )
@@ -2147,7 +2167,7 @@ impl TelemetryDb {
         let binding = params![event.ingest_event_id, digest];
         let inserted = self
             .conn
-            .execute(
+            .execute_cached(
                 "INSERT INTO ingested_events (ingest_event_id, replay_digest)
                  VALUES (?1, ?2) ON CONFLICT(ingest_event_id) DO NOTHING",
                 binding,
@@ -2288,7 +2308,7 @@ impl TelemetryDb {
     fn apply_event(&mut self, event: &EventEnvelope) -> Result<(), String> {
         if let Some(source) = crate::identity::retired_source(&event.ingest_event_id) {
             self.conn
-                .execute(
+                .execute_cached(
                     "INSERT OR IGNORE INTO retired_records (ingest_event_id, run_id, source)
                      VALUES (?1, ?2, ?3)",
                     params![event.ingest_event_id, event.run_id, source],
@@ -2307,7 +2327,7 @@ impl TelemetryDb {
                 ..
             } => {
                 self.conn
-                    .execute(
+                    .execute_cached(
                         "INSERT INTO runs (
                             run_id, parent_run_id, role,
                             harness_id, harness_version, started_at_ms, completeness, gap_reason, current_reason
@@ -2335,7 +2355,7 @@ impl TelemetryDb {
                 fact: crate::schema::ExecutionFact::HostedMember(m),
             } => {
                 let entity = RecordKey::decode(&m.record_id)?.entity(&event.run_id);
-                self.conn.execute(
+                self.conn.execute_cached(
                     "INSERT INTO hosted_members (entity, record_id, response, runtime_id, agent_ref, owner, subject)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                     params![
@@ -2354,7 +2374,7 @@ impl TelemetryDb {
             } => {
                 let updated = self
                     .conn
-                    .execute(
+                    .execute_cached(
                         "UPDATE runs SET root_runtime_id = ?2, root_runtime_version = ?3
                      WHERE run_id = ?1 AND root_runtime_id IS NULL AND started_at_ms = ?4",
                         params![
@@ -2375,7 +2395,7 @@ impl TelemetryDb {
                 fact: crate::schema::ExecutionFact::CodexMeter(f),
             } => {
                 self.conn
-                    .execute(
+                    .execute_cached(
                         "INSERT INTO codex_meter_facts (owner, fact) VALUES (?1, ?2)",
                         params![
                             event.run_id,
@@ -2393,7 +2413,7 @@ impl TelemetryDb {
             } => {}
             EventPayload::ExecutionEvidence { fact } => {
                 if let Some(crate::outcomes::Fact::T3Run(r)) = crate::outcomes::fact(event) {
-                    self.conn.execute(
+                    self.conn.execute_cached(
                         "INSERT INTO t3_runs (owner,ordinal,runtime_id,measured,thread,first,last)
                          VALUES (?1,?2,?3,?4,?5,?6,?7)",
                         params![event.run_id, r.ordinal, r.runtime_id, !r.subjects.is_empty(),r.root_thread.as_str(),r.first,r.last]
@@ -2420,7 +2440,7 @@ impl TelemetryDb {
                             .map_err(|e| e.to_string())?;
                     }
                 }
-                self.conn.execute(
+                self.conn.execute_cached(
                     "INSERT INTO execution_observations (owner, inventory, fact) VALUES (?1, ?2, ?3)",
                     params![event.run_id, matches!(fact, crate::schema::ExecutionFact::RunInventory(_)),
                         serde_json::to_string(fact).map_err(|e| e.to_string())?]
@@ -2428,7 +2448,7 @@ impl TelemetryDb {
             }
             EventPayload::TaskLinked { task_id } => {
                 self.conn
-                    .execute(
+                    .execute_cached(
                         "INSERT OR IGNORE INTO run_tasks (run_id, task_id) VALUES (?1, ?2)",
                         params![event.run_id, task_id],
                     )
@@ -2443,7 +2463,7 @@ impl TelemetryDb {
                 ..
             } => {
                 self.conn
-                    .execute(
+                    .execute_cached(
                         "UPDATE runs SET
                             status = ?2,
                             ended_at_ms = ?3,
@@ -2495,7 +2515,7 @@ impl TelemetryDb {
                     && stream.desktop_thread.is_some()
                 {
                     self.conn
-                        .execute(
+                        .execute_cached(
                             "INSERT OR IGNORE INTO codex_cli_threads VALUES (?1)",
                             [&stream.source_anchor],
                         )
@@ -2511,7 +2531,7 @@ impl TelemetryDb {
                 // it, for the checks of `transcript_checks`.
                 if provenance.source == "claude_code_transcript" {
                     self.conn
-                        .execute(
+                        .execute_cached(
                             "INSERT OR IGNORE INTO transcript_requests (request_id, digest)
                              VALUES (?1, ?2)",
                             params![
@@ -2607,7 +2627,7 @@ impl TelemetryDb {
                     Some(missing_compaction_responses.len())
                 };
                 self.conn
-                    .execute(
+                    .execute_cached(
                         "INSERT INTO desktop_usage (
                         run_id, source_anchor, revision, has_summary, completeness, gap_reason,
                         input_tokens, cache_read_input_tokens, cache_write_input_tokens,
@@ -2656,7 +2676,7 @@ impl TelemetryDb {
                 ..
             } => {
                 self.conn
-                    .execute(
+                    .execute_cached(
                         "INSERT INTO tool_calls (
                             tool_call_id, run_id, parent_tool_call_id, tool_name, tool_category,
                             status, attempt_count, started_at_ms, ended_at_ms,
@@ -2705,7 +2725,7 @@ impl TelemetryDb {
                     .as_deref()
                     .ok_or("Copilot primary 缺少 source_anchor")?;
                 self.conn
-                    .execute(
+                    .execute_cached(
                         "INSERT INTO copilot_primary (
                             source_anchor, run_id, primary_meter, key_scheme, ingest_event_id
                         ) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -2729,7 +2749,7 @@ impl TelemetryDb {
                     .as_deref()
                     .ok_or("Copilot ownership 缺少 source_anchor")?;
                 self.conn
-                    .execute(
+                    .execute_cached(
                         "INSERT INTO copilot_unit_ownership (
                             source_anchor, unit_digest, unit_kind, run_id, ingest_event_id
                         ) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -2754,7 +2774,7 @@ impl TelemetryDb {
                     .as_deref()
                     .ok_or("Copilot alias 缺少 source_anchor")?;
                 self.conn
-                    .execute(
+                    .execute_cached(
                         "INSERT INTO copilot_aliases (
                             source_anchor, alias_digest, alias_namespace,
                             call_digest, run_id, ingest_event_id
@@ -2782,7 +2802,7 @@ impl TelemetryDb {
                     .as_deref()
                     .ok_or("Copilot field evidence 缺少 source_anchor")?;
                 self.conn
-                    .execute(
+                    .execute_cached(
                         "INSERT INTO copilot_field_evidence (
                             source_anchor, call_digest, evidence_digest, field,
                             lower_bound, exact, text_value, run_id, ingest_event_id
@@ -2833,7 +2853,7 @@ impl TelemetryDb {
                 let original_oid = crate::commit_oid::normalize_full_oid(original_oid)
                     .map_or(Cow::Borrowed(original_oid.as_str()), Cow::Owned);
                 self.conn
-                    .execute(
+                    .execute_cached(
                         "INSERT INTO commit_links (
                             run_id, original_oid, main_oid, pr_number, link_role, unresolved_reason
                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -2896,7 +2916,7 @@ impl TelemetryDb {
                 _ => None,
             });
         self.conn
-            .execute(
+            .execute_cached(
                 "INSERT INTO requests (
                     request_id, run_id, native_message_id, source, source_anchor, call_digest,
                     raw_model_id,
@@ -2963,7 +2983,7 @@ impl TelemetryDb {
         // Refinement recomputes from this row, so a later batch cannot turn
         // an already-refined value into the baseline.
         self.conn
-            .execute(
+            .execute_cached(
                 "INSERT OR IGNORE INTO copilot_request_original
                     (run_id, request_id, input_tokens, cache_read_input_tokens,
                      cache_write_input_tokens, output_tokens, reasoning_output_tokens,
@@ -3012,7 +3032,7 @@ impl TelemetryDb {
         field: &str,
     ) -> Result<(), String> {
         self.conn
-            .execute(
+            .execute_cached(
                 "INSERT OR IGNORE INTO copilot_request_field_conflict
                     (run_id, request_id, field)
                  VALUES (?1, ?2, ?3)",
@@ -3238,7 +3258,7 @@ impl TelemetryDb {
             }
 
             self.conn
-                .execute(
+                .execute_cached(
                     "UPDATE requests SET
                         input_tokens = ?3,
                         cache_read_input_tokens = ?4,
@@ -3273,7 +3293,7 @@ impl TelemetryDb {
                 // of silently reporting one side. The existing coverage gaps
                 // stay: a delivery gap still means the total is unknown.
                 self.conn
-                    .execute(
+                    .execute_cached(
                         "UPDATE requests
                          SET gap_reason = CASE
                                 WHEN gap_reason IS NULL OR gap_reason = ''
@@ -3434,7 +3454,7 @@ impl TelemetryDb {
             }
         }
         self.conn
-            .execute(
+            .execute_cached(
                 "INSERT OR IGNORE INTO transcript_coverage (
                     ingest_event_id, run_id, source_anchor, file, agent, since_ms, until_ms,
                     cutoff, replaces_until_ms, after_cutoff, published, pending, unanswered,
@@ -3465,7 +3485,7 @@ impl TelemetryDb {
             .map_err(error)?;
         for ((kind, digest), calls) in items {
             self.conn
-                .execute(
+                .execute_cached(
                     "INSERT OR IGNORE INTO transcript_coverage_items (ingest_event_id, kind, digest, calls)
                      VALUES (?1, ?2, ?3, ?4)",
                     params![event.ingest_event_id, kind, digest, calls],
@@ -3474,7 +3494,7 @@ impl TelemetryDb {
         }
         for call in earlier {
             self.conn
-                .execute(
+                .execute_cached(
                     "INSERT OR IGNORE INTO transcript_earlier_calls (ingest_event_id, call, segment, sent_at_ms, answered)
                      VALUES (?1, ?2, ?3, ?4, ?5)",
                     params![event.ingest_event_id, call.call, call.segment, call.sent_at_ms, call.answered],
@@ -3505,7 +3525,7 @@ impl TelemetryDb {
     ) -> Result<(), String> {
         let error = |err: rusqlite::Error| format!("应用锚点佐证失败: {err}");
         self.conn
-            .execute(
+            .execute_cached(
                 "INSERT OR IGNORE INTO anchor_evidence (run_id, record_id, source_anchor)
                  VALUES (?1, ?2, ?3)",
                 params![run_id, record_id, anchor],
@@ -3513,7 +3533,7 @@ impl TelemetryDb {
             .map_err(error)?;
         if let Ok(key) = RecordKey::decode(record_id) {
             self.conn
-                .execute(
+                .execute_cached(
                     "UPDATE requests SET source_anchor = ?3
                      WHERE run_id = ?1 AND request_id = ?2 AND source_anchor IS NULL",
                     params![run_id, key.entity(run_id), anchor],
@@ -3547,7 +3567,7 @@ impl TelemetryDb {
         };
         let delete = |request_id: String, what: &str| {
             self.conn
-                .execute(
+                .execute_cached(
                     "DELETE FROM requests WHERE request_id = ?1 AND run_id = ?2",
                     params![request_id, run],
                 )
@@ -3598,7 +3618,7 @@ impl TelemetryDb {
 
     fn index_pr(tx: &Connection, record: &PrSyncRecord) -> Result<(), String> {
         let pr_number = record.pr_number as i64;
-        tx.execute(
+        tx.execute_cached(
             "INSERT INTO pr_reviews (repo, pr_number, task_id, review_rework_rounds)
              VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(repo, pr_number) DO UPDATE SET
@@ -3621,7 +3641,7 @@ impl TelemetryDb {
             else {
                 continue;
             };
-            tx.execute(
+            tx.execute_cached(
                 "UPDATE commit_links
                  SET main_oid = ?2, pr_number = ?3, unresolved_reason = ?4
                  WHERE original_oid = ?1",
@@ -3708,7 +3728,7 @@ impl TelemetryDb {
             let Some((pr, full, mapping)) = resolved else {
                 // Forty digits that abbreviate nothing are a full SHA-1 OID.
                 if prefix.len() != crate::commit_oid::SHA1_HEX {
-                    conn.execute(
+                    conn.execute_cached(
                         "UPDATE commit_links SET unresolved_reason = ?3
                          WHERE run_id = ?1 AND original_oid = ?2 AND unresolved_reason IS NULL",
                         params![run_id, original_oid, ABBREVIATED_LINK_UNRESOLVED],
@@ -3728,12 +3748,12 @@ impl TelemetryDb {
                 .is_some();
             if joined {
                 // The full link of the same commit already stands for it.
-                conn.execute(
+                conn.execute_cached(
                     "DELETE FROM commit_links WHERE run_id = ?1 AND original_oid = ?2",
                     params![run_id, original_oid],
                 )
             } else {
-                conn.execute(
+                conn.execute_cached(
                     "UPDATE commit_links
                      SET original_oid = ?3, main_oid = ?4, pr_number = ?5, unresolved_reason = ?6
                      WHERE run_id = ?1 AND original_oid = ?2",
