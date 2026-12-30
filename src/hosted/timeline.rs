@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     io::Read,
     path::{Path, PathBuf},
 };
@@ -568,9 +568,10 @@ impl Plan {
 #[derive(Default)]
 struct Checked {
     sources: checkpoint::Sources,
-    auxiliary: checkpoint::Sources,
+    primary: BTreeSet<String>,
+    auxiliary: BTreeMap<u64, String>,
     held: HashMap<String, EventEnvelope>,
-    tasks: std::collections::BTreeSet<String>,
+    tasks: BTreeSet<String>,
     events: Vec<EventEnvelope>,
     turns: Vec<Value>,
     selection: String,
@@ -863,16 +864,18 @@ impl Reader<'_> {
                     self.cli,
                 )?;
             }
-            // A file used as a transcript keeps that role even if another
-            // launch also references it as a diagnostic input.
-            let primary: HashSet<_> = runs.values().filter_map(|r| r.file_index).collect();
+            let mut keys = HashMap::new();
             for (i, raw) in logs {
-                let sources = if primary.contains(&i) {
-                    &mut checked.sources
-                } else {
-                    &mut checked.auxiliary
-                };
-                checkpoint::observe(sources, &files[i], &raw, self.cli)?;
+                let key = checkpoint::observe(&mut checked.sources, &files[i], &raw, self.cli)?;
+                keys.insert(i, key);
+            }
+            for run in runs.values() {
+                if let Some(i) = run.file_index {
+                    checked.primary.insert(keys[&i].clone());
+                }
+                if let Some(i) = run.auxiliary_index() {
+                    checked.auxiliary.insert(run.ordinal, keys[&i].clone());
+                }
             }
         }
         Ok(checked)
@@ -1196,10 +1199,10 @@ impl Input {
                     last: p.to_ordinal,
                 };
                 window.sources.extend(checked.sources.clone());
-                window.sources.extend(checked.auxiliary.clone());
                 let gaps = checked.turns.iter().filter_map(checkpoint_gap).collect();
-                let mut segment = checkpoint::Segment::new(target, range, &checked.sources, gaps);
-                segment.auxiliary_sources = checked.auxiliary.keys().cloned().collect();
+                let mut segment =
+                    checkpoint::Segment::new(target, range, checked.primary.clone(), gaps);
+                segment.auxiliary_sources.clone_from(&checked.auxiliary);
                 window.segments.push(segment);
             }
             Some(checkpoint::Batch::review(
@@ -1262,6 +1265,7 @@ impl Input {
                                 .map_err(|e| Reason::claim(e).error(cli))?;
                                 if &locked.selection != choices[i]
                                     || locked.sources != planned[i].sources
+                                    || locked.primary != planned[i].primary
                                     || locked.auxiliary != planned[i].auxiliary
                                 {
                                     return Err(stale(cli));

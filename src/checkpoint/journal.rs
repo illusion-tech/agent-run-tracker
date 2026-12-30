@@ -125,6 +125,11 @@ impl Book {
                         || (!old.sources.is_empty()
                             && !s.sources.is_empty()
                             && s.sources != old.sources)
+                        || s.auxiliary_sources.iter().any(|(ordinal, source)| {
+                            old.auxiliary_sources
+                                .get(ordinal)
+                                .is_some_and(|bound| bound != source)
+                        })
                     {
                         return Err(error(cli, "checkpoint_scope_changed"));
                     }
@@ -269,11 +274,17 @@ impl Entry {
 
     fn accept(&mut self, window: Window) {
         self.sources.extend(window.sources);
-        for new in window.segments {
+        for mut new in window.segments {
             // A T3 gap is tied to a launch. A direct pending tool is tied
             // to its entire selection and needs a replay covering it.
             if self.scope.adapter == Adapter::T3 {
                 for old in &mut self.confirmed {
+                    // Preserve the bindings of any segment this replay
+                    // replaces, even if it omits a previously selected log.
+                    if old.run_id == new.run_id && new.range.contains(old.range) {
+                        new.sources.append(&mut old.sources);
+                        new.auxiliary_sources.append(&mut old.auxiliary_sources);
+                    }
                     if old.run_id != new.run_id && old.range.overlaps(new.range) {
                         old.reassigned.extend(
                             old.range.first.max(new.range.first)
@@ -391,8 +402,13 @@ fn interruption_before_the_first_commit_requires_a_reviewed_replay() {
             task_ids: BTreeSet::from(["gh:example/demo#1".to_owned()]),
         };
         let mut sources = Sources::new();
-        observe(&mut sources, &file, raw, &cli).unwrap();
-        let segments = vec![Segment::new(&target, bounds, &sources, vec![])];
+        let primary = observe(&mut sources, &file, raw, &cli).unwrap();
+        let segments = vec![Segment::new(
+            &target,
+            bounds,
+            BTreeSet::from([primary]),
+            vec![],
+        )];
         Batch::review(
             &cli,
             &target,

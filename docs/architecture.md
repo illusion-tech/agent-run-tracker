@@ -2340,9 +2340,10 @@ of the interrupted batch. Replaying never rewrites a Run's declaration
 or reclaims a launch assigned elsewhere.
 
 Each segment distinguishes primary source keys from optional diagnostic
-keys. The primary keys stay fixed per owner. A committed batch adds all
-of its fingerprints to the collection, even when a later batch omits an
-auxiliary file. Replaying an interrupted batch still requires the same
+keys. The primary keys stay fixed per owner. The first confirmed
+diagnostic file for a launch binds its key to that launch. A replay
+that omits the file preserves both its binding and its fingerprint.
+Replaying an interrupted batch still requires the same
 inputs in the same roles. Separately bound child imports use their own
 evidence and cannot advance the root thread's launch intervals. The
 journal checksum detects accidental damage. It provides no authorization.
