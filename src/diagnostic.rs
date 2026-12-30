@@ -336,6 +336,38 @@ impl CliError {
         self.details(json!({"code":code, "outcome":"partial", "steps":steps}))
     }
 
+    pub(super) fn checkpoint_failed(self, report: &crate::CommitReport) -> Self {
+        self.details(json!({
+            "outcome":"partial",
+            "events_written":report.written,
+            "events_skipped_duplicate":report.skipped_duplicates,
+            "steps":{"records":if report.written == 0 {"already_done"} else {"completed"},
+                     "checkpoint":"failed"}
+        }))
+    }
+
+    pub(super) fn target_failure(
+        self,
+        index: usize,
+        total: usize,
+        written: usize,
+        duplicates: usize,
+    ) -> Self {
+        if index == 0 {
+            return self;
+        }
+        let (error, mut fields) = self.parts();
+        fields["outcome"] = json!("partial");
+        fields["events_written"] =
+            json!(written as u64 + fields["events_written"].as_u64().unwrap_or(0));
+        fields["events_skipped_duplicate"] =
+            json!(duplicates as u64 + fields["events_skipped_duplicate"].as_u64().unwrap_or(0));
+        fields["steps"]["targets"] = json!({
+            "completed":index, "failed_index":index, "not_started":total-index-1
+        });
+        Self::Detailed(error, fields)
+    }
+
     pub(super) fn publication(err: PublishError, progress: &Progress) -> Self {
         let mut fields = err.report.map_or_else(|| json!({}), |r| json!(r));
         if let Some(code) = progress.code {
@@ -472,6 +504,37 @@ impl GlobalOpts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkpoint_failure_counts_each_durable_target_once() {
+        let failure = |written| {
+            CliError::Validation("checkpoint".into())
+                .coded("checkpoint_unavailable")
+                .checkpoint_failed(&crate::CommitReport {
+                    path: "private".into(),
+                    created: false,
+                    written,
+                    skipped_duplicates: 2,
+                })
+        };
+        let (_, single) = failure(150).target_failure(0, 1, 0, 0).parts();
+        assert_eq!(single["outcome"], "partial");
+        assert_eq!(single["events_written"], 150);
+        assert_eq!(
+            single["steps"],
+            json!({"records":"completed","checkpoint":"failed"})
+        );
+        let (_, multi) = failure(150).target_failure(1, 2, 25, 1).parts();
+        assert_eq!(multi["code"], "checkpoint_unavailable");
+        assert_eq!(multi["events_written"], 175);
+        assert_eq!(multi["events_skipped_duplicate"], 3);
+        assert_eq!(multi["steps"]["records"], "completed");
+        assert_eq!(multi["steps"]["checkpoint"], "failed");
+        assert_eq!(multi["steps"]["targets"]["failed_index"], 1);
+        let (_, duplicate) = failure(0).parts();
+        assert_eq!(duplicate["steps"]["records"], "already_done");
+        assert_eq!(duplicate["events_written"], 0);
+    }
 
     #[test]
     fn a_library_message_cannot_supply_its_own_code_or_retry_instruction() {

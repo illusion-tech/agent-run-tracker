@@ -17,7 +17,9 @@ itself is verified. Uncheckpointed Runs keep the existing end rules.
 An ended T3 owner may replay its recorded segment. A previous partial
 declaration and its gap reasons remain in the public records even
 after a late import resolves a local checkpoint gap.
-The local journal needs no public schema change or cache rebuild.
+Check `sources[].checkpoint.verified_prefix_replay` before resuming
+with only the remaining T3 segments. Keep the local journal and owner
+index together. They need no public schema change or cache rebuild.
 
 The next release supports [local drafts](cli-design.md#local-drafts)
 for existing open, unlinked CLI Runs and new ones. Drafts require no

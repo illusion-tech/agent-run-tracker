@@ -22,6 +22,118 @@ fn partial_end(w: &Workspace) {
     ));
 }
 
+#[test]
+fn a_verified_owner_can_be_omitted_after_its_headers_expire() {
+    let (w, a) = started("checkpoint-owners-slide");
+    let (_, b) = another(&w, "second", "one");
+    let ids = [a, b];
+    let files = &FILES[..2];
+    fs::write(w.tree.join(files[0]), timed(1)).unwrap();
+    let mut later = history(4).replace("private-session-shared", "private-other");
+    for n in (1..=4).rev() {
+        later = later.replace(
+            &format!("msg_private-codex-{n:04}"),
+            &format!("msg_private-codex-{:04}", n + 1),
+        );
+        later = later.replace(
+            &format!("private-response-{n}"),
+            &format!("private-response-{}", n + 1),
+        );
+    }
+    fs::write(w.tree.join(files[1]), later).unwrap();
+    let mut plan = window(&ids[0], 1, 4);
+    for row in &mut plan["recentRuns"].as_array_mut().unwrap()[1..] {
+        row["fileIndex"] = json!(1);
+    }
+    let both = |key| t3(&w, &ids, &plan, files, Some(("1", "5")), key);
+    let dry = success(both(None));
+    let lock = w.runs().join(format!(".{}.jsonl.lock", ids[1]));
+    fs::write(&lock, "").unwrap();
+    assert_eq!(
+        failure(both(dry["selection"].as_str()))["steps"]["targets"]["completed"],
+        1
+    );
+    fs::remove_file(lock).unwrap();
+    let held = snapshot(&w, &ids);
+    let suffix =
+        |p: &Value, key: Option<&str>| t3(&w, &ids[1..], p, &files[1..], Some(("1", "5")), key);
+    // The first two headers have expired. Launch 1 was committed, but
+    // launch 2 belongs to the failed segment and must remain a real gap.
+    let mut remaining = window(&ids[1], 3, 4);
+    assert_eq!(
+        failure(suffix(&remaining, None))["code"],
+        "checkpoint_replay_required"
+    );
+    remaining["fromOrdinal"] = json!(2);
+    let preview = success(suffix(&remaining, None));
+    let first = w.runs().join(format!("{}.jsonl", ids[0]));
+    fs::write(&first, "").unwrap();
+    assert_eq!(
+        failure(suffix(&remaining, preview["selection"].as_str()))["code"],
+        "checkpoint_run_changed"
+    );
+    fs::write(&first, &held[0]).unwrap();
+    success(suffix(&remaining, preview["selection"].as_str()));
+    let state = progress(&w, &ids[1]);
+    assert!(state["in_flight"].is_null());
+    assert_eq!(state["confirmed"][0]["run_id"], ids[0]);
+    assert_eq!(state["confirmed"][0]["gaps"], json!([]));
+    assert_eq!(state["confirmed"][1]["gaps"][0]["ordinal"], 2);
+    assert_eq!(
+        state["confirmed"][1]["gaps"][0]["reason"],
+        "missing_t3_turn"
+    );
+    let tail = window(&ids[1], 5, 5);
+    let dry = success(suffix(&tail, None));
+    success(suffix(&tail, dry["selection"].as_str()));
+    assert_eq!(progress(&w, &ids[1])["next"], "checkpoint_pending");
+    assert_eq!(snapshot(&w, &ids)[0], held[0]);
+}
+
+#[test]
+fn corrupt_progress_does_not_block_other_runs_or_force_a_complete_end() {
+    let (w, owner) = started("checkpoint-damaged");
+    let (tree, other) = another(&w, "other", "one");
+    fs::write(w.tree.join(FILES[0]), timed(1)).unwrap();
+    fs::write(w.tree.join(FILES[1]), timed(2)).unwrap();
+    let ids = [owner.clone()];
+    import(&w, &ids, &window(&owner, 1, 1), &FILES[..1], "1");
+    let journal = fs::read_dir(w.data.join(".art/checkpoints"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    fs::write(&journal, "{").unwrap();
+    let end = || w.run(&w.tree, &["end", "--status", "succeeded"]);
+    assert_eq!(failure(end())["code"], "checkpoint_unavailable");
+    let owner_plan = window(&owner, 1, 1);
+    let before = snapshot(&w, &ids);
+    let direct = |key| ingest(&w, &ids, &owner_plan, &FILES[..1], key);
+    let preview = success(direct(None));
+    assert_eq!(
+        failure(direct(preview["selection"].as_str()))["code"],
+        "checkpoint_unavailable"
+    );
+    assert_eq!(snapshot(&w, &ids), before);
+    let list_other = || w.run(&w.root, &["checkpoints", "--run", &other]);
+    assert_eq!(success(list_other())["checkpoints"], json!([]));
+    let plan = window(&other, 2, 2);
+    let submit = |key| ingest(&w, std::slice::from_ref(&other), &plan, &FILES[1..2], key);
+    let dry = success(submit(None));
+    success(submit(dry["selection"].as_str()));
+    success(w.run(&tree, &["end", "--status", "succeeded"]));
+    let index = w
+        .data
+        .join(".art/checkpoint-owners")
+        .join(journal.file_name().unwrap());
+    fs::write(index, "{}").unwrap();
+    assert_eq!(failure(list_other())["code"], "checkpoint_unavailable");
+    assert_eq!(failure(end())["code"], "checkpoint_unavailable");
+    partial_end(&w);
+    assert_eq!(fs::read_to_string(journal).unwrap(), "{");
+}
+
 fn end_other(w: &Workspace, second: &str) {
     success(w.run(
         &w.tree,

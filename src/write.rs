@@ -600,6 +600,37 @@ impl<'r> RunTxn<'r> {
         })
     }
 
+    fn encoded_tail(&self) -> Result<Vec<u8>, WriteError> {
+        let open = &self.run;
+        let mut tail = Vec::new();
+        if !open.staged.is_empty() && open.contents.as_bytes().last().is_some_and(|&c| c != b'\n') {
+            tail.push(b'\n');
+        }
+        for event in &open.staged {
+            serde_json::to_writer(&mut tail, event)
+                .map_err(|err| runtime(format!("序列化事件失败: {err}")))?;
+            tail.push(b'\n');
+        }
+        Ok(tail)
+    }
+
+    /// Byte length and SHA-256 of the Run after appending the current stage.
+    /// A recovery journal can compare this with the durable prefix after a
+    /// crash. Staging another batch invalidates this prediction.
+    ///
+    /// # Errors
+    /// Fails if a staged event cannot be serialized.
+    pub fn staged_fingerprint(&self) -> Result<(usize, String), WriteError> {
+        use sha2::{Digest, Sha256};
+        let tail = self.encoded_tail()?;
+        let original = self.contents().as_bytes();
+        let digest = Sha256::new()
+            .chain_update(original)
+            .chain_update(&tail)
+            .finalize();
+        Ok((original.len() + tail.len(), format!("{digest:x}")))
+    }
+
     /// Append the staged records. The Run file is replaced atomically after
     /// verifying that it still holds the content read under its lock, so a
     /// failed commit leaves the file as it was.
@@ -612,15 +643,7 @@ impl<'r> RunTxn<'r> {
     /// Fails when the Run file changed or cannot be written.
     pub fn commit(self) -> Result<Committed<'r>, WriteError> {
         let open = &self.run;
-        let mut tail = Vec::new();
-        if !open.staged.is_empty() && open.contents.as_bytes().last().is_some_and(|&c| c != b'\n') {
-            tail.push(b'\n');
-        }
-        for event in &open.staged {
-            serde_json::to_writer(&mut tail, event)
-                .map_err(|err| runtime(format!("序列化事件失败: {err}")))?;
-            tail.push(b'\n');
-        }
+        let tail = self.encoded_tail()?;
         let creates = !open.existed && (!tail.is_empty() || open.mode == RunOpen::Create);
         if open.existed && tail.is_empty() {
             check_original(&open.path, open.contents.as_bytes()).map_err(runtime)?;

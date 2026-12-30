@@ -383,8 +383,16 @@ fn finish(
                 Some(dir) => pending_state::load(dir, id).map_err(CliError::Runtime)?,
                 None => Vec::new(),
             };
-            let checkpoint =
-                crate::checkpoint::check(root, repo, id, &outcome.checkpoint_source, cli)?;
+            // An explicit partial or unknown end makes no claim about
+            // checkpoint coverage. Keep the ordinary pending and tool gates.
+            let checkpoint = if require_ready
+                || outcome.completeness == Completeness::Complete
+                || !outcome.checkpoint_source.is_empty()
+            {
+                crate::checkpoint::check(root, repo, id, &outcome.checkpoint_source, cli)?
+            } else {
+                None
+            };
             let facts = run_readiness::Facts {
                 checkpoint: checkpoint.as_ref(),
                 tools: &unresolved,

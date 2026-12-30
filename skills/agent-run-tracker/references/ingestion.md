@@ -305,9 +305,12 @@ interval.
    same T3 root uses its own delegation and selection. Its work cannot
    advance the root's launch range.
 4. After an interruption, check that the previous writer has stopped.
-   If `in_flight` is present, preview **all** its segments in order,
-   including those already committed. Reuse the verified Runs and the
-   original auxiliary bindings. Include ended T3 owners in that replay.
+   If `in_flight` is present, preview the batch again. If
+   `sources[].checkpoint.verified_prefix_replay` is true, you may omit
+   leading T3 segments whose Run prefixes ART verifies. Keep the same
+   checkpoint bounds. Replay every remaining segment in order with the
+   original range, owner and auxiliary bindings, including ended owners.
+   ART retains the diagnostic binding of a verified launch whose header expired.
    They can refresh recorded launches only. Their end declarations stay
    intact. Check `unconfirmed` and the gaps on each confirmed interval. Replay a
    pending tool's selection after its result arrives. Recheck a running
@@ -321,7 +324,9 @@ interval.
    prefix, inaccessible source, unsupported reader or unverified turn
    requires investigation. Check each closed Desktop turn for usage.
    For `checkpoint_run_changed`, recover the original committed records
-   for all owners before retrying. Keep the earlier evidence and report
+   for all owners before retrying. For `checkpoint_unavailable`, check
+   access and recover the matching local journal and owner index.
+   Keep the earlier evidence and report
    any unresolved gap. Recovery grants no permission to publish.
 
 ### Collect a delegated Claude Code thread

@@ -16,7 +16,9 @@ are described on their GitHub Release pages.
   before ending a Run as complete. A T3 owner that already ended can
   replay its recorded launches to unblock the remaining Runs. Later
   batches can supply authorized diagnostic logs. Separately reviewed
-  child imports leave the root's progress unchanged.
+  child imports leave the root's progress unchanged. If older T3 headers
+  expire, ART keeps verified results and pending tools. You can resume
+  after the last verified segment of an interrupted batch.
 
 - **Release a Run without inventing a task** (#207). Preview and confirm
   `run shelve` or `run abandon`, verify private receipts with `run drafts`

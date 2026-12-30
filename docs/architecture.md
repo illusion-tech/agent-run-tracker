@@ -2324,14 +2324,22 @@ ignores itself through its own `.gitignore`, and nothing in it is published.
   Raw paths, pages, tool arguments, selection tokens
   and conversation text stay out. Deleting the catalog leaves progress
   intact. Publishing or rebuilding JSONL does not transfer the journal.
+- **`checkpoint-owners/`** holds a checksummed set of hashed Run IDs per
+  dataset. The writer adds owners before recording their first intent.
+  If the journal becomes unreadable, the set can exclude unrelated Runs
+  from its checks. It cannot prove coverage. If both files are damaged,
+  ART cannot exclude any Run.
 
-The ingest lock protects both journal updates. After staging, the writer
-atomically records the batch intent before appending any events. It advances
+The ingest lock protects the index and journal updates. After staging,
+the writer atomically records the batch intent with the expected Run
+length and digest before appending each segment. It advances
 the committed segment count under the same lock after each Run commits.
 The last update promotes the batch to confirmed ranges. A failed update
 leaves the earlier state available. Replaying the interrupted batch uses
 the original owners and normal event deduplication, including when a Run
-committed just before the process exited. Before resuming or declaring a
+committed just before the process exited. A matching JSONL prefix proves
+that a prepared segment reached the Run, even if its confirmation failed.
+Before resuming or declaring a
 complete end, ART checks that each owner's JSONL still contains its
 committed prefix and that later task links stay within scope. Other
 owners can link commits or finish independently. An ended T3 owner can
@@ -2343,8 +2351,11 @@ Each segment distinguishes primary source keys from optional diagnostic
 keys. The primary keys stay fixed per owner. The first confirmed
 diagnostic file for a launch binds its key to that launch. A replay
 that omits the file preserves both its binding and its fingerprint.
-Replaying an interrupted batch still requires the same
-inputs in the same roles. Separately bound child imports use their own
+After T3 headers expire, a replay may omit leading segments whose
+commits ART verifies. The remaining suffix must keep the same order,
+owners, ranges and input bindings. A missing launch retains the last
+verified state for that owner, including any pending tool result.
+Previously unseen launches remain gaps. Separately bound child imports use their own
 evidence and cannot advance the root thread's launch intervals. The
 journal checksum detects accidental damage. It provides no authorization.
 
