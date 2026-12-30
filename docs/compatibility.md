@@ -217,6 +217,13 @@ import order.
 
 ## Rust and JSON consumers
 
+[Task field selection](cli-design.md#select-task-fields) is opt-in.
+ART 0.12.1 has no `--fields` option. Check `art report task --help`
+before using it. Existing report commands keep their output. A selected
+object can omit required fields of the full report and include `page`
+metadata. Parse it according to the requested fields. No data or cache
+migration is required for field selection.
+
 Readers with closed schemas must accept the new report fields, end receipt
 counts and v3 variants before writers emit them. Update struct literals
 and exhaustive matches as applicable.

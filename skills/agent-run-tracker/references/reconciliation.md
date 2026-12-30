@@ -141,6 +141,38 @@ partial coverage. Keep observed values apart from unknown totals: an observed
 amount is a lower bound. Pretty and Compact show the same selection of examples,
 so a row that is absent there can still exist.
 
+### Select task fields
+
+Check `art report task --help` for `--fields`. With ART 0.12.1 or an older
+build that lacks it, use [full results](#read-full-results). For a small
+first query on a supported build, select the decision and its evidence
+together.
+
+```sh
+art --json --minify --repo "$repo" --data-repo "$data" report task "$task" --db "$cache" \
+  --fields total_runs,complete_runs,total_tokens,metric_coverage.total_tokens,uncertain_coverage
+```
+
+Read `metric_coverage.total_tokens.state` and `reasons`. A lower bound
+of zero with `total_tokens: null` leaves the total unknown. Only
+`exact` establishes a total. A metric with `unknown` or `not_applicable`
+has no value. An unselected field says nothing.
+
+1. Check warnings with `--fields coverage_warnings --limit 5`.
+2. Find a full ID with `--fields runs --limit 5`. Use
+   `report runs "$task" --run "$run"` with the same dataset for its
+   [Run details](#inspect-one-run).
+3. Check attribution with
+   `--members --fields member_work.tasks,member_work.members --limit 5`.
+   Additional `--include-task` items affect the member union only.
+
+For steps 1 to 3 replace the field list and its flag in the first
+query. Page one collection at a time. Check `page.total` and
+`page.returned`, then repeat with `--offset` set to `page.next_offset`
+until it is null. An empty member list can be absent. Each invocation
+reads the data again. Keep the snapshot and build fixed, and never add
+whole-task amounts across pages. For changing data, take one full report.
+
 ### Read full results
 
 For every row, total and warning in one snapshot, use JSON. `--minify` puts the

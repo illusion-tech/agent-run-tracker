@@ -19,6 +19,7 @@ mod run_defer;
 mod run_end;
 mod run_registration;
 mod run_restore;
+mod task_fields;
 mod version;
 
 use std::borrow::Cow;
@@ -969,6 +970,8 @@ enum ReportCommand {
         members: bool,
         #[arg(long, value_name = "TASK_ID")]
         include_task: Vec<String>,
+        #[command(flatten)]
+        projection: task_fields::Projection,
         #[arg(long)]
         db: Option<PathBuf>,
     },
@@ -1067,6 +1070,18 @@ fn private_report_action() -> Option<&'static str> {
     let mut value = false;
     let mut fallback = None;
     for arg in env::args_os().skip_while(|arg| arg != "report").skip(1) {
+        // Keep legacy task diagnostics unless the caller opts into projection.
+        if !value
+            && arg == "task"
+            && env::args_os().any(|arg| {
+                matches!(
+                    arg.to_string_lossy().split('=').next(),
+                    Some("--fields" | "--limit" | "--offset")
+                )
+            })
+        {
+            return Some("task");
+        }
         if let Some(action) = ["runs", "breakdown", "compare", "links"]
             .into_iter()
             .find(|&a| arg == a)
@@ -1093,7 +1108,7 @@ fn repeated_long_option() -> bool {
             let raw = arg.to_string_lossy();
             let name = raw.split('=').next().unwrap_or_default();
             let name = if name == "-q" { "--quiet" } else { name };
-            name.starts_with("--") && !seen.insert(name.to_owned())
+            name.starts_with("--") && name != "--include-task" && !seen.insert(name.to_owned())
         })
 }
 
@@ -1131,6 +1146,17 @@ fn check_report_flags(mut cli: Cli) -> Result<Cli, clap::Error> {
     {
         // Validate before reading configuration or rebuilding a cache.
         let scoped = match action {
+            ReportCommand::Task {
+                task_id,
+                db,
+                projection,
+                members,
+                ..
+            } if projection.requested() => Some((
+                parse_work_item(task_id).is_err() || !projection.valid(cli.json, *members),
+                db,
+                None,
+            )),
             ReportCommand::Runs {
                 task_id, run, db, ..
             }
@@ -5806,11 +5832,16 @@ impl ReportOutput {
         value: &T,
         render: impl FnOnce(report::Text, &T) -> String,
     ) -> Result<(), CliError> {
+        if let Self::Text(text) = self {
+            print!("{}", render(text, value));
+            return Ok(());
+        }
+        self.print_json(value)
+    }
+
+    fn print_json(self, value: &impl Serialize) -> Result<(), CliError> {
         let json = match self {
-            Self::Text(text) => {
-                print!("{}", render(text, value));
-                return Ok(());
-            }
+            Self::Text(_) => return Err(CliError::Validation("invalid_arguments".into())),
             Self::Json => serde_json::to_string_pretty(value),
             Self::MinifiedJson => serde_json::to_string(value),
         };
@@ -5849,6 +5880,7 @@ fn handle_report(
             db,
             members,
             mut include_task,
+            projection,
         } => {
             let primary = parse_work_item(&task_id).map_err(CliError::Validation)?;
             for extra in &include_task {
@@ -5863,7 +5895,11 @@ fn handle_report(
             let (store, _) = load_db_for_query(&data_repo, &repo, db.as_deref(), cfg)?;
             include_task.push(task_id.clone());
             let summary = store.task_member_summary(&task_id, &include_task, members)?;
-            output.print(&summary, report::Text::task)
+            if projection.requested() {
+                output.print_json(&projection.select(&summary))
+            } else {
+                output.print(&summary, report::Text::task)
+            }
         }
 
         ReportCommand::Runs {

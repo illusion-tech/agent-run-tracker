@@ -9,6 +9,11 @@ are described on their GitHub Release pages.
 
 ### Highlights
 
+- **Read selected task fields as JSON** (#209). Use
+  `art --json report task "$task" --fields total_runs,total_tokens,metric_coverage.total_tokens`
+  to check Run count, token bounds and gaps. Page through Run rows,
+  warnings or member assignments with
+  [`--limit` and `--offset`](docs/cli-design.md#select-task-fields).
 - **Import Codex children with inherited history in T3** (#197).
   Supply the complete numbered file and a verified native delegation.
   ART checks the parent and child headers and counts only the child's

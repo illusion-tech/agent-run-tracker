@@ -3068,8 +3068,8 @@ Every report has four formats. The three flags `--pretty`, `--compact` and
 | --- | --- |
 | None, or `--pretty` | Pretty: sections, status symbols and separated thousands. Only Pretty uses color; pipes and `NO_COLOR` disable it and keep the layout. |
 | `--compact` | One row per fact, with a fixed label, a vertical bar as separator and named fields. Use it for an agent that reads a summary. |
-| `--json` | The full result, indented. |
-| `--json --minify` | The same JSON object on one line with a final newline. All rows, the field order, numbers, nulls and whitespace inside strings are preserved. |
+| `--json` | The full result, indented, unless you [select task fields](#select-task-fields). |
+| `--json --minify` | The same JSON object on one line with a final newline. All selected rows, the field order, numbers, nulls and whitespace inside strings are preserved. |
 
 ```sh
 art --repo "$repo" --data-repo "$data" report task "$task"
@@ -3089,6 +3089,78 @@ the terminal width, destination or caller.
   with code `2`.
 - Errors go to stderr and leave stdout empty. Check the
   [exit code](#5-exit-code-contract) before you parse stdout.
+
+#### Select task fields
+
+For the Run count, token bounds and reasons for gaps, start with a small
+JSON object. Use the same ART build and a frozen copy of the data for
+all the queries below. Each invocation reads the files again.
+
+```sh
+art --json --minify --repo "$repo" --data-repo "$data" report task "$task" --db "$cache" \
+  --fields total_runs,complete_runs,total_tokens,metric_coverage.total_tokens,uncertain_coverage
+```
+
+On the [two example Runs](../examples/first-report) for `demo` and
+`gh:example/widget#42`, the result has `total_runs: 2`, `complete_runs: 0`
+and `uncertain_coverage: true`. The exact `total_tokens` is `null`.
+The nested `metric_coverage.total_tokens` has `state: "lower_bound"`
+and `value: 0`. Its `reasons` include a missing counter baseline.
+Zero here leaves the true amount open. An exact zero requires
+`state: "exact"`. Neither `unknown` nor `not_applicable` has a value.
+See [effective coverage](#effective-coverage).
+
+Use one comma-separated list of distinct names, with no spaces. These
+are the supported selections. Dotted names keep their enclosing JSON
+object. Omitted fields supply no evidence. Selected values retain the
+types, precision, nulls and scope of the full report with the same flags.
+
+| Selection | Names |
+| --- | --- |
+| Work item and Run counts | `task_id`, `total_runs`, `shared_runs`, `complete_runs`, `failed_or_cancelled_runs`, `no_commit_runs` |
+| Token and cost amounts | `input_tokens`, `observed_input_tokens`, `output_tokens`, `observed_output_tokens`, `total_tokens`, `estimated_cost_usd`, `observed_estimated_cost_usd` |
+| Evidence | `uncertain_coverage`, `request_coverage`, either `metric_coverage` or `metric_coverage.total_tokens` |
+| Member scope | `member_work.tasks`, `member_work.total_tokens`, `member_work.gaps` |
+| Collections with optional pagination | `runs`, `coverage_warnings`, `member_work.members` (requires `--members`) |
+
+For example, read the first two warnings, find a Run ID, then look up
+that exact Run and inspect member assignments.
+
+```sh
+art --json --repo "$repo" --data-repo "$data" report task "$task" --db "$cache" --fields coverage_warnings --limit 2
+art --json --repo "$repo" --data-repo "$data" report task "$task" --db "$cache" --fields total_runs,runs --limit 1
+art --json --repo "$repo" --data-repo "$data" report runs "$task" --db "$cache" --run "$run"
+art --json --repo "$repo" --data-repo "$data" report task "$task" --db "$cache" --members --fields member_work.tasks,member_work.members --limit 5
+```
+
+Set `run` to the full `runs[].run_id` from the second query. For the
+example, the first query also returns this metadata.
+
+```json
+{"page":{"field":"coverage_warnings","offset":0,"total":3,"returned":2,"next_offset":2}}
+```
+
+Repeat the first query with `--offset 2` for the remaining warning.
+Follow `page.next_offset` until it is `null`. A positive `--limit` pages
+exactly one selected collection. The zero-based offset defaults to zero.
+At or beyond the end the page returns no rows. An empty member list
+stays absent as in full JSON, with `page.total` zero when paged.
+Without a limit all selected rows are returned and `page` is absent.
+
+Rows follow the original arrays in order. Run rows use Run ID order,
+members use storing Run then record ID, and warnings keep report order.
+Totals and coverage on every page describe the entire selection. Never
+add them across pages. [Additional work items](#member-attribution-and-corrections)
+extend only the member union. To read mutable data in one snapshot, omit
+`--limit` and `--offset`. Projection limits output size. ART still
+computes the task report before selecting fields.
+
+These options require `report task` and `--json`. Unknown, empty, repeated
+or overlapping fields, conflicting formats, a missing `--members` for
+member rows, invalid limits and offsets, or `--offset` without `--limit`
+exit with code 2 before a cache is opened. JSON errors for these options
+use `kind: "validation"` and `error: "invalid_arguments"` on stderr.
+Stdout stays empty.
 
 #### Task, Summary and Doctor
 

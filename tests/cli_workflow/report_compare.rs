@@ -56,7 +56,7 @@ fn read(d: &Path, c: &Value) -> Value {
     serde_json::from_str(&line).unwrap()
 }
 
-fn emit(d: &Path, n: usize, items: &[usize], tokens: u64, status: &str) {
+pub(super) fn emit(d: &Path, n: usize, items: &[usize], tokens: u64, status: &str) {
     let id = format!("run_01m9t077rddcfmcdtb0r{n:06}");
     let mut start = json!(started(&id));
     start["harness_id"] = json!("openai/codex/desktop");
