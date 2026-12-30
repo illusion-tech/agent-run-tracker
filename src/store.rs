@@ -18,8 +18,8 @@ use crate::counter::{Reading, attribute};
 use crate::coverage::{RunNode, RunUsage};
 use crate::identity::{CLAUDE_TRANSCRIPT, CopilotRecord, DesktopRecord, PublicAnchor, RecordKey};
 use crate::layout::{
-    ReadLayout, Section, SourceError, is_case_alias, is_pr_source, pr_file_path, repo_location,
-    repo_sources_partial, report_sources,
+    ReadLayout, RepoSources, Section, SourceError, is_case_alias, is_pr_source, pr_file_path,
+    repo_location, repo_sources, repo_sources_partial,
 };
 use crate::pricing::{
     BasisCost, CostBasisKey, MissingRateGap, PricelistInfo, PricingGap, ReportedCostBasis,
@@ -458,6 +458,12 @@ struct Admission {
     meters: HashMap<String, String>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     compactions: HashMap<PublicAnchor, String>,
+    // A local receipt hides the record from ingested_events too. Keep its
+    // owner and claim digests, never the event, path or receipt itself.
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    draft_owners: HashSet<String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    draft_claims: HashMap<PublicAnchor, String>,
 }
 impl Admission {
     fn compaction_request(event: &EventEnvelope) -> bool {
@@ -528,7 +534,44 @@ impl Admission {
         Ok(())
     }
 
+    fn claim_keys(event: &EventEnvelope) -> impl Iterator<Item = PublicAnchor> {
+        crate::identity::claims(event)
+            .into_iter()
+            .map(|claim| PublicAnchor::derive("art-draft-claim", &claim.key()))
+    }
+
+    /// Called only on the verified original prefix, before any visible file.
+    fn reserve_draft(&mut self, event: &EventEnvelope) -> Result<(), String> {
+        self.observe_native(event)?;
+        self.draft_owners.insert(event.run_id.clone());
+        for key in Self::claim_keys(event) {
+            if self
+                .draft_claims
+                .insert(key, event.run_id.clone())
+                .is_some_and(|owner| owner != event.run_id)
+            {
+                return Err("record_owned_by_other_run".into());
+            }
+        }
+        Ok(())
+    }
+
     fn observe(&mut self, event: &EventEnvelope) -> Result<(), String> {
+        if self.draft_owners.contains(&event.run_id) {
+            return Err("run_is_draft".into());
+        }
+        self.observe_native(event)?;
+        // Even sources without a native ledger can claim a record, message
+        // or turn. Only pay for these lookups when drafts are outstanding.
+        if !self.draft_claims.is_empty()
+            && Self::claim_keys(event).any(|key| self.draft_claims.contains_key(&key))
+        {
+            return Err("record_owned_by_other_run".into());
+        }
+        Ok(())
+    }
+
+    fn observe_native(&mut self, event: &EventEnvelope) -> Result<(), String> {
         if !Self::relevant(event) {
             return Ok(());
         }
@@ -559,7 +602,8 @@ impl Admission {
 const UNAVAILABLE_CONTEXT: &str = "unavailable_context";
 /// `projection_state` key: why a context record was not used.
 const INVALID_CONTEXT: &str = "invalid_context";
-/// Private structural evidence for later incremental graph checks.
+/// Present for any draft in this data root. Only same-dataset endpoints
+/// can witness edges in the local graph, so the map itself may be empty.
 const DRAFT_ENDPOINTS: &str = "draft_delegation_endpoints";
 type DraftEndpoints = BTreeMap<String, crate::attribution::Header>;
 
@@ -1978,8 +2022,9 @@ impl TelemetryDb {
     /// A direct and a hosted Claude compaction with the same request digest
     /// must have the same owning Run, including across committed batches.
     /// A batch naming a draft owner in the loaded snapshot fails atomically
-    /// with `run_is_draft`, including exact replays. Reload the directory
-    /// after a local disposition or resume to refresh that snapshot.
+    /// with `run_is_draft`, including exact replays. Other Runs cannot take
+    /// the draft's native positions, record, message or turn claims. Reload
+    /// the directory after a local disposition or resume to refresh that snapshot.
     pub fn ingest_events(&mut self, events: &[EventEnvelope]) -> Result<usize, String> {
         // Reject the whole batch before projecting any of it.
         for (idx, event) in events.iter().enumerate() {
@@ -1989,27 +2034,32 @@ impl TelemetryDb {
             // File rebuilds already filter verified drafts. An incremental
             // batch must use the same snapshot, even after reopening SQLite
             // and even if no event would trigger a delegation check.
-            let drafts: DraftEndpoints = if db.defer_recompute {
-                BTreeMap::new()
+            let drafts: Option<DraftEndpoints> = if db.defer_recompute {
+                None
             } else {
                 db.state(DRAFT_ENDPOINTS)?
                     .map(|raw| serde_json::from_str(&raw))
                     .transpose()
                     .map_err(|e| e.to_string())?
-                    .unwrap_or_default()
             };
-            if !drafts.is_empty() && events.iter().any(|e| drafts.contains_key(&e.run_id)) {
-                return Err("run_is_draft".into());
-            }
             // During a file rebuild, the caller gathers the very same
             // claims once across all batches, regardless of file order.
-            if !db.defer_recompute && events.iter().any(Admission::relevant) {
+            if !db.defer_recompute && (drafts.is_some() || events.iter().any(Admission::relevant)) {
                 let mut held: Admission = db
                     .state(ADMISSION)?
                     .map(|raw| serde_json::from_str(&raw))
                     .transpose()
                     .map_err(|e| e.to_string())?
                     .unwrap_or_default();
+                // An older endpoint-only snapshot cannot establish ownership.
+                if drafts.is_some()
+                    && (held.draft_claims.is_empty() || held.draft_owners.is_empty())
+                {
+                    return Err("draft_admission_missing".into());
+                }
+                if events.iter().any(|e| held.draft_owners.contains(&e.run_id)) {
+                    return Err("run_is_draft".into());
+                }
                 if held.compactions.is_empty() && events.iter().any(Admission::compaction_request) {
                     held.restore_compactions(db)?;
                 }
@@ -2018,7 +2068,7 @@ impl TelemetryDb {
                 }
                 held.finish(db)?;
             }
-            db.ingest_batch(events, drafts)
+            db.ingest_batch(events, drafts.unwrap_or_default())
         })
     }
 
@@ -3721,12 +3771,12 @@ impl TelemetryDb {
     fn load_run_files(
         &mut self,
         files: &[PathBuf],
+        mut admission: Admission,
         dataset: &str,
         datasets: Option<&crate::work_item::Datasets>,
         inspect: &mut impl FnMut(&EventEnvelope, bool),
     ) -> Result<usize, String> {
         let mut total = 0;
-        let mut admission = Admission::default();
         let mut file_claims = crate::rules::ClaimRegistry::default();
         for file in files {
             let text = fs::read_to_string(file)
@@ -3921,30 +3971,44 @@ impl TelemetryDb {
         let (repos, key) = repo_location(repo_data_dir)?;
         self.meter_context = Some(repos.to_path_buf());
         let repo_data_dir = repos.join(&key);
-        if !repo_data_dir
+        let exists = repo_data_dir
             .try_exists()
-            .map_err(|err| format!("访问 {} 失败: {err}", repo_data_dir.display()))?
-        {
-            return Ok(0);
-        }
+            .map_err(|err| format!("访问 {} 失败: {err}", repo_data_dir.display()))?;
         let mut layout = ReadLayout::new(repos);
-        let sources =
-            report_sources(&mut layout, Some(&repo_data_dir)).map_err(SourceError::into_message)?;
-        if !sources.draft_endpoints.is_empty() {
+        let mut sources = if exists {
+            repo_sources(&mut layout, Some(&repo_data_dir)).map_err(SourceError::into_message)?
+        } else {
+            RepoSources::default()
+        };
+        // A new dataset can still receive an incremental batch. Reserve
+        // claims across the data root even before its first file exists.
+        let mut admission = Admission::default();
+        let endpoints = sources.exclude_drafts(&layout, |event| admission.reserve_draft(event))?;
+        if !admission.draft_owners.is_empty() {
             self.set_state(
                 DRAFT_ENDPOINTS,
-                &serde_json::to_string(&sources.draft_endpoints).map_err(|e| e.to_string())?,
+                &serde_json::to_string(&endpoints).map_err(|e| e.to_string())?,
             )?;
+        }
+        if !exists {
+            admission.finish(self)?;
+            return Ok(0);
         }
         // Project each Run file as it is read. Only counter readings wait for
         // the end, so memory does not grow with the data repository.
         self.defer_recompute = true;
         let datasets = crate::layout::data_root_of(repos)
             .and_then(|root| crate::work_item::Datasets::load(root).ok().flatten());
-        let loaded = self.load_run_files(&sources.runs, &key, datasets.as_ref(), &mut inspect);
+        let loaded = self.load_run_files(
+            &sources.runs,
+            admission,
+            &key,
+            datasets.as_ref(),
+            &mut inspect,
+        );
         self.defer_recompute = false;
         let total = loaded?;
-        self.check_member_graph(sources.draft_endpoints)?;
+        self.check_member_graph(endpoints)?;
         // A counter can continue in a Run of another business repository.
         // Only streams that this repository reports are read there. Every
         // readable reading is used; an unreadable part leaves the shares of
@@ -4841,7 +4905,7 @@ fn context_files(
         }
     };
     if let Some(root) = crate::layout::data_root_of(repos) {
-        crate::write::drafts::exclude(root, &mut files)?;
+        crate::write::drafts::exclude(root, &mut files, |_| Ok(()))?;
     }
     Ok((files, unreadable))
 }

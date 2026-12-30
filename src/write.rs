@@ -171,7 +171,7 @@ impl DataRepo {
         }
         // A catalog refresh forgets claims when a file disappears or shrinks.
         // Require the evidence behind every outstanding receipt first.
-        drafts::verify_claim_sources(&self.root)?;
+        drafts::verify_claim_sources(&self.root, |_| Ok(()))?;
         let catalog = Catalog::open_complete(&self.root, &state).map_err(|err| match err {
             CatalogError::Invalid(message) => WriteError::Validation(message),
             other => runtime(other.message()),

@@ -511,12 +511,22 @@ pub(crate) fn run_source_repo<'a>(
 #[derive(Default)]
 pub(crate) struct RepoSources {
     pub runs: Vec<PathBuf>,
-    /// Same-dataset witnesses for local delegation checks only.
-    pub draft_endpoints: BTreeMap<String, crate::attribution::Header>,
     pub records: Vec<PathBuf>,
     /// Directories and entries that could not be read, when the walk was
     /// asked to continue past them.
     pub unreadable: Vec<String>,
+}
+
+impl RepoSources {
+    /// Reserve claims from verified original prefixes without routing them
+    /// through a report or publication. Only local endpoints witness edges.
+    pub(crate) fn exclude_drafts(
+        &mut self,
+        layout: &ReadLayout<'_>,
+        reserve: impl FnMut(&crate::schema::EventEnvelope) -> Result<(), String>,
+    ) -> Result<BTreeMap<String, crate::attribution::Header>, String> {
+        crate::write::drafts::exclude(layout.root, &mut self.runs, reserve).map_err(String::from)
+    }
 }
 
 /// 目录无法读取时校验不能完成。能确认的归档冲突则属于布局违规。
@@ -554,8 +564,7 @@ pub(crate) fn report_sources(
     repo: Option<&Path>,
 ) -> Result<RepoSources, SourceError> {
     let mut sources = repo_sources(layout, repo)?;
-    sources.draft_endpoints =
-        crate::write::drafts::exclude(layout.root, &mut sources.runs).map_err(String::from)?;
+    sources.exclude_drafts(layout, |_| Ok(()))?;
     Ok(sources)
 }
 

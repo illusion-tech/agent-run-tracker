@@ -2352,9 +2352,20 @@ for delegation and ancestry checks, including incremental replay after
 reopening the cache. Rebuilding replaces these witnesses atomically with
 the rest of the projection. They create no Run, member, usage or link rows
 and cannot satisfy a work result, registration or publication dependency.
-Incremental admission checks all event owners against this same snapshot
-before admitting any claims or projecting any events, independently of
-whether the batch affects the delegation graph.
+Ownership has a wider scope than delegation. As the reader verifies the
+original prefixes across the data repository, it feeds their events into
+the same native ownership checks as visible files. It also reserves the
+Run IDs and digests of record, message and turn claims. These checks do
+not depend on the presence of a visible Run or a delegation edge. The
+optional first task link of an interrupted resume is outside the prefix.
+
+The reader checks visible files against those reservations and saves the
+combined admission state in the same SQLite transaction. Incremental
+batches use that snapshot even after reopening the cache. A draft owner
+cannot submit new events. A different owner cannot take a reserved
+position, even with a different revision ID. Conflicts roll back the
+entire load or batch. The reservations supply no counter readings, usage,
+links or publication evidence.
 
 The [local draft commands](cli-design.md#local-drafts) preview without
 writing. Confirmation rechecks the exact scope under the worktree lock,

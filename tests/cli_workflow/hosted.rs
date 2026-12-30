@@ -19,7 +19,7 @@ const AG: &str = "google/antigravity";
 const SESSION: &str = "private-session";
 const ROOT: &str = "private-root-thread";
 const CHILD: &str = "private-child-thread";
-const CODEX: &str = r#"{"ordinal":0,"type":"session_meta","payload":{"session_id":"private-session","id":"private-session","cli_version":"0.179.0"}}
+pub(super) const CODEX: &str = r#"{"ordinal":0,"type":"session_meta","payload":{"session_id":"private-session","id":"private-session","cli_version":"0.179.0"}}
 {"ordinal":1,"type":"token_usage_record","payload":{"session_id":"private-session","thread_id":"private-session","response_id":"private-response","model":"gpt-5.4","usage":{"input_tokens":300,"output_tokens":100}}}
 "#;
 const ANTI: &str = r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-04T02:39:30Z","model":"gemini-4-neon-medium","input_tokens":500,"output_tokens":100}

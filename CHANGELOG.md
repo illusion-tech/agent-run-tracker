@@ -14,7 +14,8 @@ are described on their GitHub Release pages.
   and use `run resume` when a real task exists. Drafts retain their
   evidence and claim ownership outside reports and publication.
   Linked T3 children remain reportable while their parent is a draft.
-  Incremental SQLite imports reject batches containing a draft Run.
+  SQLite rebuilds preserve draft claims. Incremental imports reject
+  batches that replay a draft or reuse its native requests in another Run.
   If confirmation stops mid-write, JSON diagnostics identify the saved
   steps and which target to verify before retrying.
 
