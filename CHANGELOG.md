@@ -17,8 +17,10 @@ are described on their GitHub Release pages.
   replay its recorded launches to unblock the remaining Runs. Later
   batches can supply authorized diagnostic logs. Separately reviewed
   child imports leave the root's progress unchanged. If older T3 headers
-  expire, ART keeps verified results and pending tools. You can resume
-  after the last verified segment of an interrupted batch.
+  expire, ART keeps verified results and pending tools. You can preview
+  a window after the entire interrupted batch. ART lists any unwritten
+  segments for later collection and blocks a complete end until they
+  are accounted for.
 
 - **Release a Run without inventing a task** (#207). Preview and confirm
   `run shelve` or `run abandon`, verify private receipts with `run drafts`

@@ -549,6 +549,7 @@ fn description(tree: &Command, command: &Command, path: &[String]) -> Value {
                 ]);
             }
             Access::Timeline => {
+                result["optional_fields"] = json!({"checkpoint_recovery":"object"});
                 result["variants"] = json!([
                     {"if_absent":"plan","fields":{"run_id":"string","selection":"string","turns":"array"}},
                     {"if_present":"pages","fields":{"required_runs":"integer","segments":"array","gaps":"array"}},

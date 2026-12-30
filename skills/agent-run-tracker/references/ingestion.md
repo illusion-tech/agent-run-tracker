@@ -310,9 +310,21 @@ interval.
    leading T3 segments whose Run prefixes ART verifies. Keep the same
    checkpoint bounds. Replay every remaining segment in order with the
    original range, owner and auxiliary bindings, including ended owners.
-   ART retains the diagnostic binding of a verified launch whose header expired.
-   They can refresh recorded launches only. Their end declarations stay
-   intact. Check `unconfirmed` and the gaps on each confirmed interval. Replay a
+   Ended owners can refresh recorded launches only. Their end declarations
+   stay intact. ART retains the diagnostic binding of a verified launch
+   whose header expired.
+
+   If the entire remaining batch has expired, check
+   `sources[].checkpoint.resume_after_interruption`. Preview a legal
+   window strictly after the batch with the same authorized bounds.
+   Review `checkpoint_recovery.verified` and `checkpoint_recovery.deferred`
+   before supplying the new `--expect-selection`. For example, after
+   losing headers 1–10, preview 11–60 with `--checkpoint 1 60`.
+   Check `run checkpoints` again after confirmation. Backfill any
+   deferred ranges with the original owners and files when available.
+   They remain unconfirmed and prevent a complete end.
+
+   Check `unconfirmed` and the gaps on each confirmed interval. Replay a
    pending tool's selection after its result arrives. Recheck a running
    T3 turn after it closes, even if ordinary late ingestion already
    appended the records. A returned Code Mode poll needs no additional

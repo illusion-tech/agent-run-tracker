@@ -257,7 +257,7 @@ pub(crate) fn observe(
 
 // No path from disk is ever opened. The caller must supply the files again.
 // A newer batch may extend a verified prefix. An end needs the exact snapshot.
-fn verify(paths: &[PathBuf], current: &Sources, previous: &Sources) -> Result<(), &'static str> {
+fn verify(paths: &[PathBuf], current: &Sources, previous: &[&Sources]) -> Result<(), &'static str> {
     let mut seen = BTreeSet::new();
     for path in paths {
         let id = key(path)?;
@@ -267,8 +267,9 @@ fn verify(paths: &[PathBuf], current: &Sources, previous: &Sources) -> Result<()
         }
         let raw = fs::read(path).map_err(|_| "checkpoint_source_unreadable")?;
         if previous
-            .get(&id)
-            .is_some_and(|old| !old.matches_prefix(&raw))
+            .iter()
+            .filter_map(|map| map.get(&id))
+            .any(|old| !old.matches_prefix(&raw))
         {
             return Err("checkpoint_source_changed");
         }
@@ -348,7 +349,7 @@ pub(crate) struct Scope {
     pub bounds: Bounds,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Window {
     pub segments: Vec<Segment>,
@@ -363,10 +364,14 @@ pub(crate) struct Batch<'a> {
     scope: Scope,
     window: Window,
     files: Vec<PathBuf>,
-    recovery: Option<String>,
+    recovery: Option<journal::Recovery>,
 }
 
 impl<'a> Batch<'a> {
+    pub(crate) fn recovery_summary(&self) -> Option<Value> {
+        self.recovery.as_ref()?.summary()
+    }
+
     pub fn review(
         cli: &'a GlobalOpts,
         target: &RunTarget,
@@ -387,16 +392,7 @@ impl<'a> Batch<'a> {
         let path = journal::path(&target.root, &target.repo);
         let mut book = journal::load(&path, cli)?;
         let prior = book.entry(&scope, &window, cli)?;
-        prior
-            .verify_runs(&target.root, &target.repo)
-            .map_err(|code| error(cli, code))?;
-        prior.verify_sources(&files, &window.sources, cli)?;
-        let recovery = prior.recovery_key();
-        if scope.adapter == Adapter::T3 {
-            prior
-                .recover_commits(&target.root, &target.repo, &window)
-                .map_err(|code| error(cli, code))?;
-        }
+        let recovery = prior.prepare(&target.root, &target.repo, &files, &window, cli)?;
         // The underlying selections bind the inspected evidence, including
         // joins outside the batch. Include paths and owners here. Whole-file
         // stamps are for continuity between writes, since an unrelated tail
@@ -489,7 +485,7 @@ pub(super) fn check(
     let blocker = entry
         .blocker()
         .or_else(|| entry.verify_runs(root, repo).err())
-        .or_else(|| verify(files, &entry.sources, &Sources::new()).err());
+        .or_else(|| verify(files, &entry.sources, &[]).err());
     Ok(Some(Check {
         tasks: entry.scope.task_ids.clone(),
         summary: entry.summary(),

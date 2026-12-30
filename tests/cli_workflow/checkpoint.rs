@@ -383,14 +383,17 @@ pub(super) fn t3(
 }
 
 fn history(count: usize) -> String {
+    history_from(1, count, "private-session-shared")
+}
+
+fn history_from(first: usize, last: usize, session: &str) -> String {
     let mut raw = String::new();
-    for n in 1..=count {
-        for line in timed(n).lines().skip(usize::from(n > 1)) {
-            let mut row: Value = serde_json::from_str(
-                &line.replace(&format!("private-session-{n}"), "private-session-shared"),
-            )
-            .unwrap();
-            row["ordinal"] = json!(row["ordinal"].as_u64().unwrap() + 4 * (n as u64 - 1));
+    for n in first..=last {
+        for line in timed(n).lines().skip(usize::from(n > first)) {
+            let mut row: Value =
+                serde_json::from_str(&line.replace(&format!("private-session-{n}"), session))
+                    .unwrap();
+            row["ordinal"] = json!(row["ordinal"].as_u64().unwrap() + 4 * (n - first) as u64);
             raw.push_str(&format!("{row}\n"));
         }
     }
@@ -860,6 +863,7 @@ fn checkpoint_capabilities_do_not_promise_completion_for_other_readers() {
         assert_eq!(contract["complete_with_verified_sources"], complete);
         assert_eq!(contract["ended_owner_replay"], harness == T3);
         assert_eq!(contract["verified_prefix_replay"], harness == T3);
+        assert_eq!(contract["resume_after_interruption"], harness == T3);
         assert_eq!(contract["batch_auxiliary_logs"], harness == T3 && !complete);
     }
     let incompatible = success(command(

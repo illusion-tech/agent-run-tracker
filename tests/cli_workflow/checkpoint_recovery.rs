@@ -23,23 +23,140 @@ fn partial_end(w: &Workspace) {
 }
 
 #[test]
+fn an_expired_unwritten_owner_stays_unconfirmed_while_new_launches_continue() {
+    let (w, first) = started("checkpoint-expired-suffix");
+    let (second_tree, second) = another(&w, "second", "one");
+    let ids = [first, second];
+    let files = &FILES[..2];
+    fs::write(w.tree.join(files[0]), history(5)).unwrap();
+    let later = |last| history_from(6, last, "private-other");
+    fs::write(w.tree.join(files[1]), later(10)).unwrap();
+    let mut initial = window(&ids[0], 1, 10);
+    for row in &mut initial["recentRuns"].as_array_mut().unwrap()[5..] {
+        row["fileIndex"] = json!(1);
+    }
+    let both = |key| t3(&w, &ids, &initial, files, Some(("1", "60")), key);
+    let dry = success(both(None));
+    let lock = w.runs().join(format!(".{}.jsonl.lock", ids[1]));
+    fs::write(&lock, "").unwrap();
+    assert_eq!(
+        failure(both(dry["selection"].as_str()))["steps"]["targets"]["completed"],
+        1
+    );
+    fs::remove_file(lock).unwrap();
+    let prior = progress(&w, &ids[1]);
+    let held = snapshot(&w, &ids);
+    fs::write(w.tree.join(files[1]), later(60)).unwrap();
+    let fresh = window(&ids[1], 11, 60);
+    let resume = |key| t3(&w, &ids[1..], &fresh, &files[1..], Some(("1", "60")), key);
+    let dry = success(resume(None));
+    assert_eq!(
+        dry["checkpoint_recovery"]["verified"],
+        json!([{"first":1,"last":5}])
+    );
+    assert_eq!(
+        dry["checkpoint_recovery"]["deferred"],
+        json!([{"first":6,"last":10}])
+    );
+    assert_eq!(progress(&w, &ids[1]), prior);
+    assert_eq!(snapshot(&w, &ids), held);
+    // Even if the native session still matches, the path and prefix
+    // are bound to the original review of the interrupted segment.
+    fs::write(w.tree.join("substitute.jsonl"), later(60)).unwrap();
+    let wrong = t3(
+        &w,
+        &ids[1..],
+        &fresh,
+        &["substitute.jsonl"],
+        Some(("1", "60")),
+        None,
+    );
+    assert_eq!(failure(wrong)["code"], "checkpoint_scope_changed");
+    fs::write(
+        w.tree.join(files[1]),
+        later(60).replacen("private-reply", "changed", 1),
+    )
+    .unwrap();
+    assert_eq!(
+        failure(resume(dry["selection"].as_str()))["code"],
+        "checkpoint_source_changed"
+    );
+    fs::write(w.tree.join(files[1]), later(60)).unwrap();
+    assert_eq!(progress(&w, &ids[1]), prior);
+    let result = success(resume(dry["selection"].as_str()));
+    assert_eq!(result["checkpoint_recovery"], dry["checkpoint_recovery"]);
+    let state = progress(&w, &ids[1]);
+    assert!(state["in_flight"].is_null());
+    assert_eq!(state["next"], "checkpoint_range_missing");
+    assert_eq!(state["unconfirmed"], json!([{"first":6,"last":10}]));
+    assert_eq!(state["deferred"][0]["run_id"], ids[1]);
+    assert_eq!(state, progress(&w, &ids[0]));
+    assert_eq!(snapshot(&w, &ids)[0], held[0]);
+    assert_eq!(compare(&w)["requests"], 55);
+    assert_eq!(
+        failure(resume(dry["selection"].as_str()))["code"],
+        "stale_selection"
+    );
+    assert_eq!(
+        failure(w.run(&second_tree, &["end", "--status", "succeeded"]))["code"],
+        "run_not_ready"
+    );
+    assert_eq!(
+        import(&w, &ids[1..], &fresh, &files[1..], "60")["events_written"],
+        0
+    );
+    let mut overlap = fresh.clone();
+    overlap["fromOrdinal"] = json!(6);
+    import(&w, &ids[1..], &overlap, &files[1..], "60");
+    assert_eq!(
+        progress(&w, &ids[1])["unconfirmed"],
+        json!([{"first":6,"last":10}])
+    );
+    // Restored headers can close the hole in pieces, on the original owner.
+    import(&w, &ids[1..], &window(&ids[1], 8, 10), &files[1..], "60");
+    assert_eq!(
+        progress(&w, &ids[1])["unconfirmed"],
+        json!([{"first":6,"last":7}])
+    );
+    import(&w, &ids[1..], &window(&ids[1], 6, 7), &files[1..], "60");
+    let final_state = progress(&w, &ids[0]);
+    assert_eq!(final_state["next"], "verify_sources");
+    assert_eq!(final_state["unconfirmed"], json!([]));
+    assert_eq!(final_state["deferred"], json!([]));
+    for id in &ids {
+        end_other(&w, id);
+    }
+    let final_report = compare(&w);
+    assert_eq!(final_report["requests"], 60);
+    assert_eq!(final_report["total"], 24000);
+
+    let (control, first) = started("checkpoint-expired-control");
+    let (tree, second) = another(&control, "second", "one");
+    let owners = [first, second];
+    let mut whole = window(&owners[0], 1, 60);
+    for row in &mut whole["recentRuns"].as_array_mut().unwrap()[5..] {
+        row["fileIndex"] = json!(1);
+    }
+    for file in files {
+        fs::copy(w.tree.join(file), control.tree.join(file)).unwrap();
+    }
+    let submit = |key| ingest(&control, &owners, &whole, files, key);
+    let preview = success(submit(None));
+    success(submit(preview["selection"].as_str()));
+    for cwd in [&control.tree, &tree] {
+        success(control.run(cwd, &["end", "--status", "succeeded"]));
+    }
+    assert_eq!(final_report, compare(&control));
+}
+
+#[test]
 fn a_verified_owner_can_be_omitted_after_its_headers_expire() {
     let (w, a) = started("checkpoint-owners-slide");
     let (_, b) = another(&w, "second", "one");
     let ids = [a, b];
     let files = &FILES[..2];
     fs::write(w.tree.join(files[0]), timed(1)).unwrap();
-    let mut later = history(4).replace("private-session-shared", "private-other");
-    for n in (1..=4).rev() {
-        later = later.replace(
-            &format!("msg_private-codex-{n:04}"),
-            &format!("msg_private-codex-{:04}", n + 1),
-        );
-        later = later.replace(
-            &format!("private-response-{n}"),
-            &format!("private-response-{}", n + 1),
-        );
-    }
+    let later = history_from(2, 5, "private-other");
     fs::write(w.tree.join(files[1]), later).unwrap();
     let mut plan = window(&ids[0], 1, 4);
     for row in &mut plan["recentRuns"].as_array_mut().unwrap()[1..] {
