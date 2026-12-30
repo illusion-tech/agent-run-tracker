@@ -308,6 +308,8 @@ a possible continuation, an ended Run awaiting cleanup and a conflict.
 - Check the declared repository in `target`. An empty report cannot confirm
   the dataset. For `target_conflict`, leave both destinations alone.
   `run status` can open the pointer's destination even with explicit flags.
+- For `draft_pending`, stop and [check the local confirmation](references/reconciliation.md#release-an-unlinked-run-locally).
+  A task link alone cannot confirm that recovery finished.
 - Check `art_pin.status`. `absent` means no pin was found. A matching
   version alone does not establish provenance. Resolve `unconfirmed`,
   `mismatched` or `invalid` before tracking. The check reads only available

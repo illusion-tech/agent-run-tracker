@@ -780,15 +780,35 @@ fn replay_each_interrupted_prefix_including_a_link_already_appended() {
     success(confirmed(&w, &release, &key));
     let receipt = w.data.join(format!(".art/drafts/{a}.json"));
     let frozen = fs::read_to_string(&receipt).unwrap();
+    let task = work_item("one");
+    let check_pending = || {
+        let result = success(art(
+            &w,
+            &[
+                "preflight",
+                "--task",
+                &task,
+                "--harness",
+                "openai/codex/desktop",
+                "--expect-run",
+                &a,
+            ],
+        ));
+        assert_eq!(result["decision"], "stop", "{result}");
+        assert_eq!(result["reasons"][0], "draft_pending");
+        assert_eq!(result["pointer"]["state"], "draft_pending");
+        assert!(result["pointer"]["task_linked"].is_null());
+        assert!(!result.to_string().contains(&key));
+    };
 
     // The receipt was published and the process stopped before clear.
     fs::write(w.pointer(), &owner).unwrap();
     assert_eq!(run(&w, &["status"])["pointer_state"], "draft_pending");
+    check_pending();
     refused(
         w.run(&w.tree, &["link-task", "--task", &work_item("one")]),
         "run_is_draft",
     );
-    let task = work_item("one");
     let resume = ["resume", "--run", &a, "--task", &task];
     refused(w.run(&w.tree, &resume), "draft_release_pending");
     success(confirmed(&w, &release, &key));
@@ -808,6 +828,8 @@ fn replay_each_interrupted_prefix_including_a_link_already_appended() {
         fs::write(&file, if has_link { &linked } else { &open }).unwrap();
         if !has_pointer {
             fs::remove_file(w.pointer()).unwrap();
+        } else {
+            check_pending();
         }
         assert_eq!(summary(&w)["total_runs"], 0);
         assert_eq!(run(&w, &["drafts"])["drafts"][0]["resume_task"], task);
