@@ -103,6 +103,34 @@ fn bounded_growth_needs_fresh_review_and_replays_exactly() {
 }
 
 #[test]
+fn active_run_and_reviewed_evidence_are_independent_preconditions() {
+    let cli = Cli::new();
+    let started = start(&cli);
+    let file = Path::new(started["jsonl_path"].as_str().unwrap());
+    let run = started["run_id"].as_str().unwrap();
+    let args = ["mcode", "--file", "messages.jsonl", "--run", run];
+    let active = ["mcode", "--file", "messages.jsonl", "--expect-run", run];
+    mcode(&cli, 3);
+    let initial = preview(&cli, &args);
+    mcode(&cli, 6);
+    stale(&cli, &confirm(&active, &initial), file);
+
+    let current = preview(&cli, &args);
+    let mut wrong_owner = active;
+    wrong_owner[4] = "run_01kbg8m2q4r6t8v9x0z2b4d6f8";
+    let before = fs::read(file).unwrap();
+    let rejected = cli.art(&confirm(&wrong_owner, &current));
+    assert_eq!(rejected.status.code(), Some(1), "{rejected:?}");
+    let error: Value = serde_json::from_slice(&rejected.stderr).unwrap();
+    assert_eq!(error["code"], "active_run_mismatch", "{error}");
+    assert_eq!(fs::read(file).unwrap(), before);
+
+    let write = confirm(&active, &current);
+    assert_eq!(cli.json(&write)["events_written"], 7);
+    assert_eq!(cli.json(&write)["events_skipped_duplicate"], 7);
+}
+
+#[test]
 fn same_counts_changed_evidence_session_file_bounds_or_run_cannot_confirm() {
     let cli = Cli::new();
     let started = start(&cli);

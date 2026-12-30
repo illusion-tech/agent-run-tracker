@@ -2909,6 +2909,11 @@ art --json --data-repo "$data" --repo "$repo" ingest mcode \
   --expect-selection "$selection"
 ```
 
+For an import that must still own the active Run, keep `--run` on the
+preview and replace it with [`--expect-run`](#guard-a-write-to-the-active-run)
+on the write. Keep `--expect-selection` on that write as well. The first
+guard checks the worktree pointer and the second checks the reviewed batch.
+
 The preview reads the target Run without creating a producer or reserving
 claims. It uses the import projection, including Claude coverage proofs,
 prior Codex Desktop admissions and any registered backfill interval.
