@@ -1,7 +1,7 @@
 //! A second view over the existing request projection. Membership never
 //! creates a usage row, changes a native key or feeds the v1 link digest.
 pub mod analysis;
-use super::{RunFilter, TelemetryDb, breakdown::Amount, outcomes::Accumulator};
+use super::{ExecuteCached, RunFilter, TelemetryDb, breakdown::Amount, outcomes::Accumulator};
 use crate::{
     attribution::{Cursor, Graph, Run, Value},
     coverage::{Cost, RunNode, walk_forest},
@@ -92,7 +92,7 @@ impl TelemetryDb {
     pub(super) fn refresh_timing(&self, id: &str) -> Result<(), String> {
         let run = self.member_scope(id)?;
         self.conn
-            .execute(
+            .execute_cached(
                 "UPDATE member_scopes SET timing=?2 WHERE owner=?1",
                 params![id, self.timing_json(id, &run)?],
             )
@@ -103,7 +103,7 @@ impl TelemetryDb {
     pub(super) fn save_scope(&self, id: &str, run: &Run) -> Result<(), String> {
         let encoded = serde_json::to_string(run).map_err(|e| e.to_string())?;
         self.conn
-            .execute(
+            .execute_cached(
                 "INSERT OR REPLACE INTO member_scopes VALUES (?1,?2,?3,?4)",
                 params![
                     id,
@@ -117,7 +117,7 @@ impl TelemetryDb {
             .map_err(sql)?;
         for task in run.linked.union(&run.affected) {
             self.conn
-                .execute(
+                .execute_cached(
                     "INSERT OR IGNORE INTO member_tasks VALUES (?1,?2)",
                     params![task, id],
                 )

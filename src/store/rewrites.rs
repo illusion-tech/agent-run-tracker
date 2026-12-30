@@ -1,6 +1,6 @@
 //! Run-specific rewrites are applied only after *all* PRs and direct links
 //! are known. Do not extend prefix matching to old commit names.
-use super::{PrSyncRecord, TelemetryDb};
+use super::{ExecuteCached, PrSyncRecord, TelemetryDb};
 use crate::schema::{CommitRewrite, RewriteFailure as Failure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -216,7 +216,7 @@ pub(super) fn project(
         }
         match outcome {
             Ok(main) => {
-                conn.execute(
+                conn.execute_cached(
                     "UPDATE commit_links SET main_oid=?3, pr_number=?4, unresolved_reason=NULL
                          WHERE run_id=?1 AND original_oid=?2",
                     params![run, original, main, pr.pr_number],
@@ -225,7 +225,7 @@ pub(super) fn project(
                 // Preserve the first link in this cache, even if the Run
                 // recorded every rebase. The JSONL keeps all original facts.
                 for oid in &chain.oids[1..] {
-                    conn.execute(
+                    conn.execute_cached(
                         "DELETE FROM commit_links WHERE run_id=?1 AND original_oid=?2",
                         params![run, oid],
                     )
@@ -270,7 +270,7 @@ pub(super) fn project(
             Some(code(Failure::RewriteAmbiguous))
         };
         let json = serde_json::to_string(&candidates).map_err(|err| err.to_string())?;
-        conn.execute(
+        conn.execute_cached(
             "UPDATE commit_links SET unresolved_reason=COALESCE(unresolved_reason, ?3),
                  rewrite_candidates=?4
              WHERE run_id=?1 AND original_oid=?2 AND main_oid IS NULL",

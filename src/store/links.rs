@@ -4,7 +4,7 @@ mod project;
 mod record;
 mod sync;
 
-use super::TelemetryDb;
+use super::{ExecuteCached, TelemetryDb};
 use crate::layout::{self, ReadLayout, Section, thousand_bucket};
 use crate::work_item::{Datasets, parse_work_item, work_item_violation};
 use project::Evidence;
@@ -129,7 +129,7 @@ impl TelemetryDb {
             return Ok(());
         }
         self.conn
-            .execute(
+            .execute_cached(
                 "INSERT INTO task_links(task_id,record) VALUES(?1,?2)",
                 rusqlite::params![
                     record.task_id,

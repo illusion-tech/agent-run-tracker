@@ -1,6 +1,6 @@
 //! Derived Codex rows. Raw process endpoints live in the immutable facts,
 //! independently of request rows, including across business repositories.
-use super::{RequestFact, TelemetryDb};
+use super::{ExecuteCached, RequestFact, TelemetryDb};
 use crate::codex_meter::{self, Fact, Ledger};
 use crate::identity::{CODEX_CLI, CODEX_DESKTOP, RecordKey};
 use crate::request_coverage::RunProof;
@@ -73,7 +73,7 @@ impl TelemetryDb {
                         .iter()
                         .all(|&i| bounds.lower[i].unwrap_or_default() == 0);
                 self.conn
-                    .execute(
+                    .execute_cached(
                         "INSERT INTO codex_meter_rows(entity,subset_only) VALUES(?1,?2)",
                         params![entity, subset_only],
                     )

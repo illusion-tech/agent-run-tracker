@@ -1,6 +1,6 @@
 //! A snapshot is certified against the prefix, before any later observations
 //! of the same (Run, attempt). Receipt timestamps need not be append times.
-use super::TelemetryDb;
+use super::{ExecuteCached, TelemetryDb};
 use crate::outcomes::{ToolGap, ToolProgress};
 use crate::schema::{EventEnvelope, EventPayload};
 use rusqlite::params;
@@ -104,7 +104,7 @@ impl<'a> Batch<'a> {
                 .collect::<Vec<_>>()
                 .join(",");
             db.conn
-                .execute(
+                .execute_cached(
                     "UPDATE runs SET hosted_tool_gaps=NULLIF(?2,''),
                     end_tool_gaps=?3,
                     current_reason=CASE WHEN ?4 THEN NULLIF(?5,'') ELSE gap_reason END

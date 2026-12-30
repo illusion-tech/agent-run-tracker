@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use rusqlite::params;
 
-use super::{CounterObservation, INVALID_CONTEXT, TelemetryDb, UNAVAILABLE_CONTEXT};
+use super::{CounterObservation, ExecuteCached, INVALID_CONTEXT, TelemetryDb, UNAVAILABLE_CONTEXT};
 use crate::adapters::codex::{DESKTOP_SOURCE, complete_summary_usage};
 use crate::counter;
 use crate::coverage::{
@@ -539,7 +539,7 @@ impl TelemetryDb {
                     b.exact[usage::INPUT].is_some() && b.exact[usage::OUTPUT].is_some()
                 });
                 self.conn
-                    .execute(
+                    .execute_cached(
                         if known {
                             "INSERT OR IGNORE INTO settled_usage VALUES (?1)"
                         } else {
