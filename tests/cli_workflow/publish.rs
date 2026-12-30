@@ -72,6 +72,7 @@ fn publish_reports_what_it_pushes() {
     let mut dry = publish.to_vec();
     dry.push("--dry-run");
     let preview = json(&data, &dry);
+    crate::diagnostics::check_receipt(&["publish"], &["dry_run"], &preview);
     assert_eq!(preview["ok"], true);
     assert_eq!(preview["dry_run"], true);
     assert_eq!(preview["published"], false);
@@ -80,9 +81,34 @@ fn publish_reports_what_it_pushes() {
     assert_eq!(preview["files"][0]["status"], "added");
     assert!(preview.get("commit").is_none());
 
+    // A read-only retry is distinct from an attempted write. An error
+    // from the Git process cannot in general rule out a remote update.
+    let missing = root.join("absent.git");
+    run_git(
+        &data,
+        &["remote", "set-url", "origin", missing.to_str().unwrap()],
+    );
+    for lang in ["en", "zh-CN"] {
+        let mut args = dry.clone();
+        args.extend(["--lang", lang, "--base-branch", "main"]);
+        let out = art(&data, &args);
+        assert_eq!(out.status.code(), Some(1));
+        let v: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(v["code"], "preview_remote_read_failed", "{v}");
+        assert_eq!(v["retry"], "retry");
+        assert_eq!(v["steps"]["fetch_base"], "not_started");
+        assert_eq!(v["steps"]["push"], "not_started");
+    }
+    run_git(
+        &data,
+        &["remote", "set-url", "origin", remote.to_str().unwrap()],
+    );
     let refused = art(&data, &publish);
     assert_eq!(refused.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("publication_scope_changed"));
+    let diag: Value = serde_json::from_slice(&refused.stderr).unwrap();
+    assert_eq!(diag["code"], "publication_scope_changed");
+    assert_eq!(diag["retry"], "preview");
+    assert_eq!(diag["steps"]["push"], "not_started");
     for (lang, hint) in [
         ("zh-CN", "复核文件和目标"),
         ("en", "Review the files and destination"),
@@ -105,7 +131,31 @@ fn publish_reports_what_it_pushes() {
     }
     let mut confirmed = publish.to_vec();
     confirmed.extend(["--expect-scope", preview["selection"].as_str().unwrap()]);
+
+    // Deny the actual update in the disposable bare repository. A separate
+    // push URL would instead be refused during destination verification.
+    run_git(&remote, &["config", "receive.hideRefs", "refs/heads/main"]);
+    for lang in ["en", "zh-CN"] {
+        let mut args = confirmed.clone();
+        args.extend(["--lang", lang]);
+        let out = art(&data, &args);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        let v: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(v["code"], "push_outcome_unknown", "{v}");
+        assert_eq!(v["retry"], "verify_target");
+        assert_eq!(v["outcome"], "unknown");
+        assert_eq!(v["branch"], "main");
+        assert!(v["attempted_commit"].as_str().is_some());
+        assert!(v.get("published").is_none() && v.get("commit").is_none());
+        assert_eq!(v["steps"]["local_commit"], "completed");
+        assert_eq!(v["steps"]["fetch_base"], "completed");
+        assert_eq!(v["steps"]["push"], "unknown");
+        assert_eq!(v["steps"]["pr_lookup"], "not_started");
+    }
+    run_git(&remote, &["config", "--unset", "receive.hideRefs"]);
     let pushed = json(&data, &confirmed);
+    crate::diagnostics::check_receipt(&["publish"], &["expect_scope"], &pushed);
     assert_eq!(pushed["selection"], preview["selection"]);
     assert_eq!(pushed["published"], true);
     assert_eq!(pushed["task"], task);
@@ -196,6 +246,10 @@ case "$*" in
     echo "$branch" > "$state/open"
     own "$branch" ;;
   *"--method GET repos/example/data/pulls "*)
+    if [ -f "$state/lookup-failure" ]; then
+      echo "lookup timed out" >&2
+      exit 1
+    fi
     if [ "$page" != 1 ]; then
       echo "[]"
     elif [ "$(cat "$state/open" 2>/dev/null)" = "$branch" ]; then
@@ -386,6 +440,38 @@ exec sh -c "$command"
     impl Drop for Forge {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn lookup_failure_preserves_the_push_receipt_in_both_languages() {
+        for lang in ["en", "zh-CN"] {
+            let forge = Forge::new();
+            let task = "gh:illusion-tech/demo#1";
+            forge.ended_run(task);
+            fs::write(forge.state.join("lookup-failure"), "").unwrap();
+            let out = forge.art(lang, true, &["publish", "--task", task, "--via", "pr"]);
+            assert_eq!(out.status.code(), Some(1), "{out:?}");
+            assert!(out.stdout.is_empty());
+            let v: Value = serde_json::from_slice(&out.stderr).unwrap();
+            assert_eq!(v["kind"], "runtime");
+            assert_eq!(v["code"], "pr_lookup_failed", "{v}");
+            assert_eq!(v["outcome"], "partial");
+            assert_eq!(v["retry"], "verify_target");
+            assert_eq!(v["published"], true);
+            assert_eq!(v["pull_request_unknown"], true);
+            assert_eq!(
+                v["commit"],
+                run_git(&forge.remote, &["rev-parse", "art/demo/task-1"])
+            );
+            assert_eq!(
+                v["steps"],
+                serde_json::json!({
+                    "fetch_base":"completed","fetch_branch":"not_started",
+                    "local_commit":"completed","push":"completed","pr_lookup":"failed",
+                    "pr_create":"not_started","auto_merge":"not_started","merge_state":"not_started"
+                })
+            );
         }
     }
 

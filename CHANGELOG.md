@@ -9,6 +9,12 @@ are described on their GitHub Release pages.
 
 ### Highlights
 
+- **Query the CLI and handle partial failures** (#204). Run
+  `art --json describe run end` or name another command to inspect its
+  arguments, results and side effects offline. JSON failures include a
+  stable code, retry guidance and known steps, including a push whose
+  remote outcome still needs verification. A repeated `run finalize` cleanup
+  failure identifies the existing end so callers can avoid a second write.
 - **Confirm what you reviewed** (#202). Preview an ordinary import with its
   destination and pass `--expect-selection` to reject changed evidence before
   appending. Every changed publication now checks its reviewed files,
@@ -72,6 +78,15 @@ are described on their GitHub Release pages.
 
 ### Upgrading
 
+- Allow additional diagnostic fields and read JSON warnings on separate
+  stderr lines before the final error. Preserve stdout check results even
+  on failure. See the [CLI migration notes](docs/compatibility.md#cli-diagnostics-and-command-descriptions).
+  The diagnostic changes leave historical data and validation unchanged.
+- Specify `--minify` only once per report. Scripts that passed it both
+  before and after `report` now receive `argument_conflict` and exit code 2.
+  Use the command description's `scope` to place inherited options. Check
+  `retry` when a specific source, Run or publication code replaces a generic
+  failure (#204).
 - Check `timeline.pages.schema_version = 1` before using `--pages`.
   Existing v4 and v5 evidence still works. Planning requires no data
   migration or cache rebuild.

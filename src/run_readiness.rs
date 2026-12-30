@@ -19,7 +19,7 @@ use agent_run_tracker::schema::{Completeness, has_declared_usage_gap};
 use agent_run_tracker::store::TelemetryDb;
 use agent_run_tracker::store::metrics::Estimate;
 use agent_run_tracker::store::run_state::{Measurement, RunState};
-use agent_run_tracker::write::{WriteError, resolve_run_file};
+use agent_run_tracker::write::resolve_run_file;
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -378,12 +378,11 @@ impl Readiness {
         } else {
             self.reasons.join(",")
         };
-        Err(CliError::Detailed(
-            WriteError::Validation(format!(
+        Err(CliError::Validation(format!(
                 "Run `{id}` 的声明与已知证据不符，未写入终态。请补导用量，或以 --completeness partial --gap-reason `{reasons}` 结束 (run_not_ready)"
-            )),
-            self.report,
-        ))
+            ))
+            .details(self.report)
+            .coded("run_not_ready"))
     }
 
     fn print(&self, cli: &GlobalOpts) {
@@ -514,7 +513,7 @@ pub(super) fn project(root: &Path, repo: &str, id: &str) -> Result<RunState, Cli
     let mut db = TelemetryDb::open_in_memory()?;
     db.load_repo_dir(&repos_dir(root).join(repo))?;
     db.run_state(id)?
-        .ok_or_else(|| CliError::Runtime(format!("数据集中没有 Run `{id}`")))
+        .ok_or_else(|| CliError::Runtime(format!("数据集中没有 Run `{id}`")).coded("run_not_found"))
 }
 
 /// `art run readiness`. It takes no lock and writes nothing.
@@ -540,7 +539,7 @@ pub(super) fn show(
             ErrorKind::NotFound => CliError::Runtime(format!(
                 "找不到 Run `{id}` 在 `{}` 的记录，请核对 --run、--repo 与 --year-month (run_not_found)",
                 target.month
-            )),
+            )).coded("run_not_found"),
             _ => CliError::Runtime(format!("读取 {} 失败: {err}", path.display())),
         })
     };
@@ -576,5 +575,6 @@ pub(super) fn show(
     }
     Err(CliError::Runtime(format!(
         "Run `{id}` 在预检期间持续变化，请在写入停止后重试 (run_changed_during_check)"
-    )))
+    ))
+    .coded("run_changed_during_check"))
 }

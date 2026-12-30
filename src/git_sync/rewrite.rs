@@ -72,6 +72,21 @@ pub fn verify_rewrites(
     keep_base: &[String],
     verified: &[CommitRewrite],
 ) -> Result<Vec<CommitRewrite>, String> {
+    verify_rewrites_with_diagnostics(repo, commits, chains, keep_base, verified, |message| {
+        eprintln!("{message}");
+    })
+}
+
+/// Like [`verify_rewrites`], with a caller-supplied destination for local
+/// Git replay diagnostics. These messages never belong in a public record.
+pub fn verify_rewrites_with_diagnostics(
+    repo: &Path,
+    commits: &[GitCommitInfo],
+    chains: &[String],
+    keep_base: &[String],
+    verified: &[CommitRewrite],
+    mut diagnostic: impl FnMut(String),
+) -> Result<Vec<CommitRewrite>, String> {
     let keep = keep_base
         .iter()
         .map(|s| full_oid(s))
@@ -113,6 +128,7 @@ pub fn verify_rewrites(
                     &pair[0],
                     &pair[1],
                     retained || keep.contains(&pair[0]),
+                    &mut diagnostic,
                 );
                 let kept = match result {
                     // Only the exact, previously verified path can stand in
@@ -293,7 +309,13 @@ fn retained_parent(
     Ok(())
 }
 
-fn verify_step(repo: &Path, old: &str, new: &str, keep: bool) -> Result<bool, Failure> {
+fn verify_step(
+    repo: &Path,
+    old: &str,
+    new: &str,
+    keep: bool,
+    diagnostic: &mut impl FnMut(String),
+) -> Result<bool, Failure> {
     let src = read(repo, old)?;
     let dst = read(repo, new)?;
     if src.identity != dst.identity {
@@ -315,10 +337,10 @@ fn verify_step(repo: &Path, old: &str, new: &str, keep: bool) -> Result<bool, Fa
         ReplaySource::LocalRewrite,
     );
     if let Some(detail) = outcome.diagnostic {
-        eprintln!(
+        diagnostic(format!(
             "art: replay of {} could not be completed: {detail}",
             &old[..12]
-        );
+        ));
     }
     match outcome.verdict {
         ReplayVerdict::Matched => Ok(false),

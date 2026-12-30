@@ -20,6 +20,8 @@ mod claude_events;
 mod claude_range;
 #[path = "cli_workflow/codex_desktop.rs"]
 mod codex_desktop;
+#[path = "cli_workflow/diagnostics.rs"]
+mod diagnostics;
 #[path = "cli_workflow/direct.rs"]
 mod direct;
 #[path = "cli_workflow/i18n.rs"]

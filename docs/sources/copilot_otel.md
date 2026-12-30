@@ -293,6 +293,14 @@ records repeatedly. Each round reads the whole file again, imports the session
 when it has [something to import](#pending-units), and then saves its state.
 `--once` runs a single round.
 
+With `--json`, each completed import writes one stdout line. Recovery
+warnings on stderr include a `warning` code and a `count`. If the watcher
+fails after an import, retain the earlier receipts. The final
+[diagnostic](../cli-design.md#json-streams-and-failures) gives
+`outcome: "partial"` and `imports_completed`, including imports that only
+found duplicates. For `watch_state_failed`, check the Run and the private
+state before resuming. Saving the state happens after the records commit.
+
 A round without anything to import succeeds. The first round needs a file that
 names a session. With [`--hook`](#hooks), so does the first round of each
 session. Tools of a new session can finish before its

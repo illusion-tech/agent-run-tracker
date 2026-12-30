@@ -32,6 +32,13 @@ in ID order. If a model alias also matches a short name, the result reports
 search fragments. It never chooses a candidate. See the
 [CLI response and exit codes](cli-design.md#registry-discovery-and-checks).
 
+Use `art --json describe registry check` to inspect the accepted arguments
+offline. When a supplied ID fails an exact check, the final stderr diagnostic
+has `code: "unregistered_id"` and retains the registry version and the results
+for **all** supplied fields. Read those results before correcting an ID.
+Do not automatically substitute a candidate. A syntax error has
+`phase: "parse"` and runs no registry check.
+
 ### Declarations and observations
 
 - **Run and commit declarations.** `run start` and `run restore` require an

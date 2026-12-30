@@ -825,7 +825,11 @@ fn undeclared_dataset_and_invalid_cohort_have_distinct_private_diagnostics() {
         assert!(out.stdout.is_empty());
         assert_eq!(
             serde_json::from_slice::<Value>(&out.stderr).unwrap(),
-            json!({"ok":false,"kind":"validation","error":code})
+            json!({
+                "ok":false,"kind":"validation","error":code,
+                "diagnostic_version":1,"code":code,"phase":"execute",
+                "retry":"never","outcome":"failed","steps":{}
+            })
         );
         assert!(!d.join("new.db").exists());
     }

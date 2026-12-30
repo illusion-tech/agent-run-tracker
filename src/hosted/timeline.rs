@@ -12,7 +12,7 @@ use super::{
 };
 use crate::{
     CliAdapterKind, CliError, CopilotScope, GlobalOpts, RunTarget, Selection, SourceLog,
-    UserConfig, resolve_run_target,
+    UserConfig, describe::Relations, resolve_run_target,
 };
 use agent_run_tracker::{
     execution::{self, ANTIGRAVITY_RUNTIME, CLAUDE, CODEX, HostedMember, T3Run},
@@ -33,17 +33,17 @@ use std::{
 
 #[derive(clap::Args)]
 pub(crate) struct Input {
-    #[arg(long, required_unless_present = "plan")]
+    #[arg(long, unless = "plan")]
     run: Vec<String>,
     #[arg(long)]
     year_month: Vec<String>,
-    #[arg(long, required_unless_present = "pages", conflicts_with = "pages")]
+    #[arg(long, unless = "pages", conflicts_with = "pages")]
     evidence_file: Option<PathBuf>,
     #[arg(long)]
     pages: bool,
-    #[arg(long, requires = "pages", conflicts_with_all = ["run", "year_month", "expect_selection"])]
+    #[arg(long, needs = &["pages"], conflicts_with_all = ["run", "year_month", "expect_selection"])]
     plan: bool,
-    #[arg(long, requires = "pages", num_args = 2, value_names = ["NAME", "PATH"])]
+    #[arg(long, needs = &["pages"], num_args = 2, value_names = ["NAME", "PATH"])]
     source: Vec<PathBuf>,
     #[arg(long, conflicts_with = "pages")]
     file: Vec<PathBuf>,
@@ -1036,7 +1036,13 @@ impl Input {
                     .get(i)
                     .or_else(|| self.year_month.first())
                     .cloned();
-                resolve_run_target(cwd, cfg, cli, id.clone(), month)
+                let target = resolve_run_target(cwd, cfg, cli, id.clone(), month);
+                if self.pages {
+                    // Even typed target errors can quote private IDs and paths.
+                    target.map_err(|error| diagnostic::page_target_error(error, cli))
+                } else {
+                    target
+                }
             })
             .collect::<Result<_, _>>()?;
         let evidence_file = self
@@ -1193,12 +1199,24 @@ impl Input {
                         || {},
                     )
                     .map_err(|e| {
-                        let error = diagnostic::write_error(e, cli);
-                        if self.pages {
-                            diagnostic::page_write_error(error, cli)
+                        let err = diagnostic::write_error(e, cli);
+                        let err = if self.pages {
+                            diagnostic::page_write_error(err, cli)
                         } else {
-                            error
+                            err
+                        };
+                        if i == 0 {
+                            return err;
                         }
+                        // Each earlier transaction is durable. Do not expose
+                        // the proof, filenames or even the list of Run IDs.
+                        err.details(json!({
+                            "outcome":"partial", "events_written":written,
+                            "events_skipped_duplicate":duplicates,
+                            "steps":{"targets":{
+                                "completed":i, "failed_index":i, "not_started":targets.len()-i-1
+                            }}
+                        }))
                     })?;
                 written += stats.written;
                 duplicates += stats.skipped_duplicates;

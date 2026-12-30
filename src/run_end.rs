@@ -18,7 +18,7 @@ use agent_run_tracker::schema::{
     Completeness, EVENT_SCHEMA_VERSION, EventEnvelope, EventPayload, MetricMode, MetricScope,
     Provenance, RunStatus,
 };
-use agent_run_tracker::write::{DataRepo, RunOpen, RunRef, RunTxn, WriteError};
+use agent_run_tracker::write::{DataRepo, RunOpen, RunRef, RunTxn};
 use serde_json::{Value, json};
 
 use super::{
@@ -134,7 +134,7 @@ impl Outcome {
             return Err(CliError::Validation(cli.error_message(
                 format!("工具结果待定 {pending}，状态未知 {unknown}，冲突 {conflicts}。请补导结果，或以 --completeness partial --gap-reason unresolved_tool_results 收尾 (unresolved_tools_at_end)。"),
                 |lang| msg!(lang,"unresolved-tools-at-end",pending=pending,unknown=unknown,conflicts=conflicts),
-            )));
+            )).coded("unresolved_tools_at_end"));
         }
         Ok(())
     }
@@ -266,7 +266,7 @@ pub(super) fn active(
                 } else {
                     msg!(cli.lang, "bad-pointer", id = expected)
                 };
-                return Err(detail.into());
+                return Err(CliError::Runtime(detail).coded("active_run_mismatch"));
             }
             // 旧指针可能保留两层年月。仅在显式清理时定位移走的记录。
             let month = active.year_month.replace(['/', '\\'], "-");
@@ -347,7 +347,7 @@ fn finish(
             if matches!(pointer, Pointer::Keep(_)) {
                 return Err(CliError::Validation(cli.error_message(format!(
                     "{id} 已有 run_ended。如原工作树仍有匹配指针，请核对后用 art run clear-ended {id}"
-                ),|lang|msg!(lang,"exists-end",id=id))));
+                ),|lang|msg!(lang,"exists-end",id=id))).coded("run_already_ended"));
             }
             if outcome.is_some_and(|(o, _)| o.status != saved.status) {
                 let status = format!("{:?}", saved.status);
@@ -355,20 +355,18 @@ fn finish(
                     format!("{id} 已有终态 {status}，与 --status 不符。核对后用 art run clear-ended {id} 清理指针"),
                     |lang| msg!(lang, "wrong-end", id = id, status = status),
                 );
-                return Err(CliError::Detailed(
-                    WriteError::Runtime(message),
-                    json!({ "code": "run_status_mismatch" }),
-                ));
+                return Err(CliError::Runtime(message).coded("run_status_mismatch"));
             }
             txn.verify_unchanged()?;
             saved
         }
         None => {
             let (outcome, require_ready) = outcome.ok_or_else(|| {
-                cli.error_message(
+                CliError::Runtime(cli.error_message(
                     format!("{id} 尚无 run_ended，保留活动指针"),
                     |lang| msg!(lang, "missing-end", id = id),
-                )
+                ))
+                .coded("run_not_ended")
             })?;
             let imports = match git_dir {
                 Some(dir) => pending_state::load(dir, id).map_err(CliError::Runtime)?,
@@ -395,61 +393,74 @@ fn finish(
     // 提交后仍持有锁，直到指针清理完成。
     let committed = txn.commit()?;
     if let Pointer::Clear(tree, active) = pointer {
-        if active.year_month != month {
-            // 原始年月经验证只可能是 YYYY/MM 或 YYYY\\MM。两处都有文件时无法确认迁移。
-            let runs = path.ancestors().nth(2).ok_or_else(|| {
-                cli.error_message(
-                    format!("缺少 Run 月份目录: {}", path.display()),
-                    |lang| msg!(lang, "no-month-dir", path = path.display()),
-                )
-            })?;
-            let old = runs.join(&active.year_month).join(format!("{id}.jsonl"));
-            match fs::symlink_metadata(&old) {
-                Err(err) if err.kind() == ErrorKind::NotFound => {}
-                Err(err) => {
-                    return Err(cli
-                        .error_message(
-                            format!("无法核对旧记录 {}: {err}", old.display()),
-                            |lang| msg!(lang, "verify-old", path = old.display(), reason = err),
-                        )
-                        .into());
-                }
-                Ok(_) => {
-                    return Err(cli
-                        .error_message(
-                            format!(
-                                "{} 与 {} 同时存在，保留活动指针",
-                                old.display(),
-                                path.display()
-                            ),
-                            |lang| {
-                                msg!(
-                                    lang,
-                                    "two-records",
-                                    old = old.display(),
-                                    new = path.display()
-                                )
-                            },
-                        )
-                        .into());
+        let clear = || -> Result<(), CliError> {
+            if active.year_month != month {
+                // 原始年月经验证只可能是 YYYY/MM 或 YYYY\\MM。两处都有文件时无法确认迁移。
+                let runs = path.ancestors().nth(2).ok_or_else(|| {
+                    cli.error_message(
+                        format!("缺少 Run 月份目录: {}", path.display()),
+                        |lang| msg!(lang, "no-month-dir", path = path.display()),
+                    )
+                })?;
+                let old = runs.join(&active.year_month).join(format!("{id}.jsonl"));
+                match fs::symlink_metadata(&old) {
+                    Err(err) if err.kind() == ErrorKind::NotFound => {}
+                    Err(err) => {
+                        return Err(cli
+                            .error_message(
+                                format!("无法核对旧记录 {}: {err}", old.display()),
+                                |lang| msg!(lang, "verify-old", path = old.display(), reason = err),
+                            )
+                            .into());
+                    }
+                    Ok(_) => {
+                        return Err(cli
+                            .error_message(
+                                format!(
+                                    "{} 与 {} 同时存在，保留活动指针",
+                                    old.display(),
+                                    path.display()
+                                ),
+                                |lang| {
+                                    msg!(
+                                        lang,
+                                        "two-records",
+                                        old = old.display(),
+                                        new = path.display()
+                                    )
+                                },
+                            )
+                            .into());
+                    }
                 }
             }
-        }
-        tree.clear(active).map_err(|err| cli.error_message(format!(
+            tree.clear(active).map_err(|err| cli.error_message(format!(
             "{id} 已有 run_ended，但{err}。核对 art run status 并修复后，用 art run clear-ended {id} 清理"
         ),|lang|msg!(lang,"failed-clear",id=id,reason=lang.diagnostic(&err))))?;
+            Ok(())
+        };
+        clear().map_err(|err| err.partial("pointer_cleanup_failed",json!({
+            "run_end":if already_ended {"already_done"} else {"completed"},
+            "clear_pointer":"failed","pending_cleanup":"not_started","deferred_cleanup":"not_started"
+        })).details(json!({"run_id":id,"already_ended":already_ended})))?;
     }
     if let Some((dir, _lock)) = &records
         && let Err(err) = pending_state::remove(dir, id)
     {
-        eprintln!("{}", msg!(cli.lang, "notice", notice = err));
+        cli.warning(
+            "pending_cleanup_failed",
+            msg!(cli.lang, "notice", notice = err),
+        );
     }
     // An ended Run waits for no `art run finalize`; one that holds its
     // record's lock removes the record itself as well.
     if let Some(common) = &common
         && let Err(err) = deferred::remove(common, id)
     {
-        eprintln!("{}", msg!(cli.lang, "notice", notice = err));
+        cli.warning(
+            "deferred_cleanup_failed",
+            msg!(cli.lang, "notice", notice = err),
+        );
     }
     // The end stands whether or not the dataset can be projected now.
     drop(committed);

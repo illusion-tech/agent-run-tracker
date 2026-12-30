@@ -45,7 +45,7 @@ disabled-strategies = ["quick-install"]
 
 [dependencies]
 agent-run-registry.workspace = true
-clap = { version = "4", features = ["derive", "string", "unicode"] }
+clap = { version = "4", features = ["derive", "string", "unicode", "unstable-ext"] }
 fluent-bundle = "0.16"
 sys-locale = "0.3.2"
 unic-langid = "0.9"

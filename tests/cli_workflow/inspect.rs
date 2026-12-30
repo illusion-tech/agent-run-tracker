@@ -2224,23 +2224,32 @@ fn copilot_install_hooks_writes_a_valid_hook_file() {
         }
     }
     // A second install refuses to overwrite without --force.
-    let refused = run_art(
-        &root,
-        &config,
-        &[
-            "copilot",
-            "install-hooks",
-            "--otel-file",
-            otel.to_str().unwrap(),
-            "--run",
-            run,
-            "--output",
-            target.to_str().unwrap(),
-        ],
-    );
+    let install = [
+        "copilot",
+        "install-hooks",
+        "--otel-file",
+        otel.to_str().unwrap(),
+        "--run",
+        run,
+        "--output",
+        target.to_str().unwrap(),
+    ];
+    let refused = run_art(&root, &config, &install);
     assert!(!refused.status.success());
     let error = String::from_utf8_lossy(&refused.stderr);
     assert!(error.contains("--force"), "{error}");
+    let before = fs::read(&target).unwrap();
+    for lang in ["en", "zh-CN"] {
+        let args = [&["--lang", lang, "--json"][..], &install].concat();
+        let out = run_art(&root, &config, &args);
+        assert_eq!(out.status.code(), Some(2));
+        assert!(out.stdout.is_empty());
+        let diag: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(diag["code"], "overwrite_authorization_required");
+        assert_eq!(diag["retry"], "authorize");
+        assert_eq!(diag["outcome"], "failed");
+        assert_eq!(fs::read(&target).unwrap(), before);
+    }
 
     // Unknown events are rejected before any file is written.
     let unknown = run_art(

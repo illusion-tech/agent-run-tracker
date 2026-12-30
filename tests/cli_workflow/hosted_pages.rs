@@ -1,5 +1,6 @@
 //! Synthetic host pages only. Compare the public result with the v5 reader.
 use super::*;
+use crate::diagnostics::check_receipt;
 use std::{io::Write, process::Stdio};
 
 const SAMPLE: &str =
@@ -80,6 +81,7 @@ fn shipped_sample_plans_without_a_repository_and_cannot_confirm() {
     let input = sample();
     let files = [("cx", "t3-codex.jsonl")];
     let plan = success(pages(&w, &input, &files, &[], None));
+    check_receipt(&["ingest", "t3"], &["pages", "plan"], &plan);
     assert_eq!(
         plan,
         json!({
@@ -260,6 +262,8 @@ fn overlapping_pages_and_engine_returns_match_existing_preview_and_replay() {
     }
     let dry = success(pages(&w, &input, &sources, &runs, None));
     let existing = success(ingest(&w, &runs, &v5, &FILES, None));
+    check_receipt(&["ingest", "t3"], &["pages"], &dry);
+    check_receipt(&["ingest", "t3"], &["evidence_file"], &existing);
     assert_eq!(dry["turns"], existing["turns"]);
     assert_eq!(snapshot(&w, &runs), before);
     let mut mismatch = input.clone();
@@ -279,7 +283,27 @@ fn overlapping_pages_and_engine_returns_match_existing_preview_and_replay() {
     input["pages"][0]["recentRuns"][0]["model"] = json!("private-model");
     sources.reverse();
     let key = dry["selection"].as_str();
+    let lock =
+        agent_run_tracker::write::acquire_run_write_lock(&w.data, "demo", MONTH, &runs[1]).unwrap();
+    let out = pages(&w, &input, &sources, &runs, key);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    let diag: Value = serde_json::from_slice(&out.stderr).unwrap();
+    // acquire_run_write_lock has no ingest guard to prove its owner.
+    assert_eq!(diag["code"], "lock_unverified", "{diag}");
+    assert_eq!(diag["outcome"], "partial");
+    assert_eq!(diag["retry"], "verify_target");
+    assert_eq!(
+        diag["steps"]["targets"],
+        json!({"completed":1,"failed_index":1,"not_started":2})
+    );
+    assert!(!diag.to_string().contains(&runs[1]));
+    let after = snapshot(&w, &runs);
+    assert_ne!(after[0], before[0]);
+    assert_eq!(&after[1..], &before[1..]);
+    drop(lock);
     let written = success(pages(&w, &input, &sources, &runs, key));
+    check_receipt(&["ingest", "t3"], &["pages", "expect_selection"], &written);
     assert_eq!(written["turns"], existing["turns"]);
     assert_eq!(
         success(pages(&w, &input, &sources, &runs, key))["events_written"],
@@ -687,6 +711,31 @@ fn unmeasured_launches_share_only_the_verified_driver_of_the_same_instance() {
 }
 
 #[test]
+fn typed_target_errors_do_not_echo_private_ids_or_months() {
+    let (w, id) = started("pages-invalid-target");
+    for (run, month) in [("private-run", MONTH), (id.as_str(), "private-month")] {
+        let out = w
+            .command(&w.tree)
+            .args(["--repo", "demo", "--data-repo"])
+            .arg(&w.data)
+            .args([
+                "ingest",
+                "t3",
+                "--pages",
+                "--run",
+                run,
+                "--year-month",
+                month,
+            ])
+            .output()
+            .unwrap();
+        assert!(out.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("private-"));
+        reject(out, "invalid_stored_evidence");
+    }
+}
+
+#[test]
 fn read_lock_and_write_failures_are_distinct_without_exposing_paths() {
     let (w, id) = started("pages-lock");
     let lock = w.runs().join(format!(".{id}.jsonl.lock"));
@@ -713,6 +762,8 @@ fn read_lock_and_write_failures_are_distinct_without_exposing_paths() {
         &runs,
         None,
     ));
+    assert_eq!(missing["code"], "host_input_unreadable");
+    assert_eq!(missing["phase"], "execute");
     assert!(
         missing["error"]
             .as_str()
@@ -730,7 +781,10 @@ fn read_lock_and_write_failures_are_distinct_without_exposing_paths() {
         ))
     };
     fs::write(&lock, "private-owner").unwrap();
-    assert_eq!(confirm()["code"], "lock_unverified");
+    let locked = confirm();
+    assert_eq!(locked["code"], "lock_unverified");
+    assert_eq!(locked["retry"], "verify_target");
+    assert_eq!(locked["outcome"], "failed");
     assert_eq!(fs::read_to_string(&lock).unwrap(), "private-owner");
     fs::remove_file(lock).unwrap();
     // A directory where the writer needs a file forces an I/O failure

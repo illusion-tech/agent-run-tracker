@@ -471,9 +471,20 @@ fn private_help_uses_the_report_action_instead_of_an_option_value() {
         );
         assert!(out.stdout.is_empty());
         assert_eq!(out.status.code(), Some(2));
+        // A global option can consume the command name. Keep the
+        // parser's classification without returning any supplied value.
+        let code = if args == ["--data-repo", "report", "compare"] {
+            "invalid_subcommand"
+        } else {
+            "unknown_argument"
+        };
         assert_eq!(
             serde_json::from_slice::<Value>(&out.stderr).unwrap(),
-            json!({"ok":false,"kind":"validation","error":"invalid_arguments"})
+            json!({
+                "ok":false,"kind":"validation","error":"invalid_arguments",
+                "diagnostic_version":1,"phase":"parse","code":code,
+                "retry":"never","outcome":"failed","steps":{}
+            })
         );
     }
 }

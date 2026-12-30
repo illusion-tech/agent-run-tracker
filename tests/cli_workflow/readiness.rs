@@ -57,6 +57,7 @@ fn an_unmeasured_run_is_found_before_and_after_its_end() {
     let (id, file) = cli.start();
     let before = fs::read(&file).unwrap();
     let ready = cli.ready();
+    crate::diagnostics::check_receipt(&["run", "readiness"], &[], &ready);
     assert_eq!(ready["state"], "open");
     assert_eq!(ready["can_end"], true);
     assert_eq!(ready["can_declare_complete"], false);
@@ -98,11 +99,16 @@ fn an_unmeasured_run_is_found_before_and_after_its_end() {
             (&json!(false), &json!("validation"))
         );
         assert_eq!(err["blockers"], ready["blockers"]);
+        assert_eq!(err["code"], "run_not_ready");
+        assert_eq!(err["retry"], "verify_target");
+        assert_eq!(err["outcome"], "failed");
+        assert_eq!(err["suggested_declaration"], ready["suggested_declaration"]);
     }
     assert_eq!(fs::read(&file).unwrap(), before);
     assert_eq!(cli.json(&["run", "status"])["active"]["run_id"], json!(id));
 
     let ended = cli.json(&["run", "end", "--status", "succeeded"]);
+    crate::diagnostics::check_receipt(&["run", "end"], &[], &ended);
     assert_eq!(
         ended["declaration"],
         json!({"source":"written","completeness":"complete","gap_reason":null})
@@ -133,6 +139,7 @@ fn an_unmeasured_run_is_found_before_and_after_its_end() {
     assert_eq!(end(&fs::read_to_string(&file).unwrap()), declared);
     assert_eq!(cli.unmeasured()["matched_runs"], 0);
     let after = cli.json(&["run", "readiness", "--run", &id]);
+    crate::diagnostics::check_receipt(&["run", "readiness"], &["run"], &after);
     assert_eq!(
         (&after["state"], &after["can_end"]),
         (&json!("ended"), &json!(false))
@@ -281,6 +288,9 @@ fn a_run_without_a_work_item_or_a_record_cannot_end() {
     let missing = cli.art(&["run", "readiness", "--run", &run(9)]);
     assert_eq!(missing.status.code(), Some(1), "{missing:?}");
     assert!(String::from_utf8_lossy(&missing.stderr).contains("run_not_found"));
+    let error: Value = serde_json::from_slice(&missing.stderr).unwrap();
+    assert_eq!(error["code"], "run_not_found");
+    assert_eq!(error["retry"], "verify_target");
 }
 
 /// A subtree summary covers a child only where the ancestor links the same

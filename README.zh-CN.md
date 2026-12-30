@@ -103,6 +103,9 @@ PR 返工         0 个无返工  ·  1 个有返工  ·  0 个未知  ·  已�
 脚本可用 `art --json` 并检查[退出码][exit]和 [`metric_coverage`](docs/cli-design.md#effective-coverage)。
 查询成功时，未知总量仍可能是 `null`。加 `--compact` 可查看[简报][reports]，也可以[比较同类工作项](docs/cli-design.md#comparing-work-items)。
 
+用 [`art --json describe run end`](docs/cli-design.md#offline-command-description) 离线查看当前版本的命令说明，也可以换成其他命令路径。
+写入失败时，先从标准错误的[诊断](docs/cli-design.md#json-streams-and-failures)中核对已完成的步骤和重试建议。
+
 ## 用到自己的项目
 
 一个 **Run** 记录同一执行者的一段工作。一个**工作项**对应一个 GitHub Issue 或 PR，可以关联多次 Run。

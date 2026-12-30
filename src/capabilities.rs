@@ -341,6 +341,7 @@ pub(super) fn execute(
         "harness_id": harness,
     });
     if let Err(err) = registry.check(harness) {
+        report["code"] = json!("unregistered_harness");
         report["candidates"] = json!(err.candidates);
         return Err(CliError::Detailed(
             WriteError::Validation(if opts.json {

@@ -173,8 +173,21 @@ pub(super) fn ingest(
     files: &[&str],
     selection: Option<&str>,
 ) -> Output {
+    ingest_in(w, runs, proof, files, selection, "en")
+}
+
+fn ingest_in(
+    w: &Workspace,
+    runs: &[String],
+    proof: &Value,
+    files: &[&str],
+    selection: Option<&str>,
+    lang: &str,
+) -> Output {
     fs::write(w.tree.join("t3.json"), proof.to_string()).unwrap();
     let mut args = vec![
+        "--lang",
+        lang,
         "ingest",
         "t3",
         "--year-month",
@@ -226,6 +239,61 @@ fn observed(w: &Workspace, runs: &[String], requests: usize, input: u64, output:
         &["report", "runs", &work_item("one"), "--run", &runs[1]],
     ))
     .to_string()
+}
+
+#[test]
+fn diagnostics_distinguish_a_stale_preview_from_a_later_locked_target() {
+    let (w, runs, proof) = fixture("timeline-diagnostics");
+    let before = snapshot(&w, &runs);
+    for lang in ["en", "zh-CN"] {
+        let out = ingest_in(
+            &w,
+            &runs,
+            &proof,
+            &FILES,
+            Some("private-old-selection"),
+            lang,
+        );
+        assert!(out.stdout.is_empty());
+        let diag = rejection(out);
+        assert_eq!(
+            diag,
+            json!({
+                "diagnostic_version":1,"ok":false,"kind":"validation","phase":"execute",
+                "code":"stale_selection","error":"执行证据校验失败 (stale_selection)",
+                "retry":"preview","outcome":"failed","steps":{}
+            })
+        );
+    }
+    assert_eq!(snapshot(&w, &runs), before);
+    let dry = success(ingest(&w, &runs, &proof, &FILES, None));
+    let lock =
+        agent_run_tracker::write::acquire_run_write_lock(&w.data, "demo", MONTH, &runs[1]).unwrap();
+    let out = ingest(&w, &runs, &proof, &FILES, dry["selection"].as_str());
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(out.stdout.is_empty());
+    let diag: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(diag["outcome"], "partial", "{diag}");
+    assert_eq!(diag["retry"], "verify_target");
+    assert_eq!(
+        diag["steps"]["targets"],
+        json!({"completed":1,"failed_index":1,"not_started":2})
+    );
+    let after = snapshot(&w, &runs);
+    assert_eq!(&after[1..], &before[1..]);
+    let added = after[0].lines().count() - before[0].lines().count();
+    assert!(added > 0);
+    assert_eq!(diag["events_written"], added);
+    drop(lock);
+    let again = success(ingest(&w, &runs, &proof, &FILES, None));
+    success(ingest(
+        &w,
+        &runs,
+        &proof,
+        &FILES,
+        again["selection"].as_str(),
+    ));
+    assert_eq!(snapshot(&w, &runs)[0], after[0]);
 }
 
 #[test]

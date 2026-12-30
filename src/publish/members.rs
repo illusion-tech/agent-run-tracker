@@ -18,8 +18,24 @@ pub struct MemberScope {
     pub selection: String,
 }
 
-fn invalid(code: &str) -> WriteError {
-    WriteError::Validation(code.to_owned())
+/// Carry the rule separately from the legacy message, which may also
+/// contain a Run ID. Storage and Git failures have no member rule.
+pub(super) struct ReviewError {
+    pub code: Option<&'static str>,
+    pub error: WriteError,
+}
+
+impl From<WriteError> for ReviewError {
+    fn from(error: WriteError) -> Self {
+        Self { code: None, error }
+    }
+}
+
+fn invalid(code: &'static str) -> ReviewError {
+    ReviewError {
+        code: Some(code),
+        error: WriteError::Validation(code.to_owned()),
+    }
 }
 
 fn inspect(
@@ -30,7 +46,7 @@ fn inspect(
     graph: &mut Graph,
     tasks: &mut BTreeSet<String>,
     required: &mut BTreeSet<String>,
-) -> Result<(), WriteError> {
+) -> Result<(), ReviewError> {
     let file_id = file
         .file_stem()
         .and_then(|s| s.to_str())
@@ -100,7 +116,7 @@ pub(super) fn review(
     base: &str,
     files: &[Selected],
     selection: &str,
-) -> Result<Option<MemberScope>, WriteError> {
+) -> Result<Option<MemberScope>, ReviewError> {
     let changed = files
         .iter()
         .filter(|f| f.kind == FileKind::Run)
@@ -156,7 +172,10 @@ pub(super) fn review(
             }
         }
         while let Some(id) = required.difference(&checked).next().cloned() {
-            let missing = || invalid(&format!("missing_member_endpoint: {id}"));
+            let missing = || ReviewError {
+                code: Some("missing_member_endpoint"),
+                error: WriteError::Validation(format!("missing_member_endpoint: {id}")),
+            };
             let path = tracked_path(
                 &super::real_path(&repo.top)?,
                 paths.get(&id).ok_or_else(missing)?,

@@ -374,8 +374,10 @@ ID with the one from a later status check. If the pointer still names
 the ended Run, a retry with the same status returns `already_ended: true`,
 preserves the original end declaration and clears the matching pointer.
 
-These refusals exit with code 1 and include a stable `code` in JSON.
-They leave Run files and pointer ownership unchanged.
+Malformed IDs in `--expect-run` return `invalid_expected_run` with exit
+code 2 and `retry: "never"`. Correct the ID before trying again.
+The following refusals exit with code 1 and return `retry: "verify_target"`
+in JSON. They leave Run files and pointer ownership unchanged.
 
 | Code | Recovery |
 | --- | --- |
@@ -571,6 +573,7 @@ bypass a check.
 
 | Reference | Commands |
 | --- | --- |
+| [Command description](#offline-command-description) | `describe [COMMAND]...` |
 | [Setup and validation](#top-level-setup--validation) | `init`, `new-id`, `validate`, `version` |
 | [`registry`](#registry) | `lookup`, `check`, `pricelist` |
 | [`run`](#run-lifecycle-art-run) | `start`, `status`, `handoff`, `backfill`, `link-task`, `link-commit`, `readiness`, `end`, `defer`, `finalize`, `deferred`, `clear-ended`, `restore`, `list` |
@@ -579,6 +582,88 @@ bypass a check.
 | [`sync`](#synchronization-art-sync) | `pr`, `task`, `links`, `rebuild` |
 | [`report`](#reporting--diagnostics-art-report) | `task`, `runs`, `links`, `breakdown`, `compare`, `summary`, `doctor` |
 | [`publish`](#publication-art-publish) | `publish --via pr` or `publish --via push` |
+
+### Offline command description
+
+Give the command path as separate words, without option values. Omit the
+path for the root. Without `--json`, this prints the selected help in the
+display language.
+
+```sh
+art --json describe
+art --json describe run
+art --json describe run end
+art --json describe publish
+```
+
+Description runs before configuration or repository discovery. It needs no
+Git, credentials, logs, network or data directory. An unknown path exits
+with code `2` and diagnostic `unknown_command`. The description reflects the
+installed binary, even if a different release wrote the data.
+
+- `schema_version: 1` versions this interface independently of `art_version`,
+  the diagnostic version and the event schema. `path` and `subcommands` let
+  a caller walk the command tree. Help is available separately via `--help`.
+- `arguments` and `groups` come from the built clap parser. Refer to arguments
+  by `id` in relationships and use `long`, `short` or the one-based `position`
+  to construct a command. Check the root and intermediate levels for options
+  scoped to those levels. Each argument describes its type, arity per occurrence
+  (null maximum means unbounded), repetition, defaults and enumerated `values`.
+  An empty enumeration leaves the value to the parser and domain checks.
+  For multi-value arguments, `value_names` lists the roles in order when
+  supplied by the parser. Each `ingest t3 --source` takes a name and a path.
+  `value_delimiter` separates items within one argument. `minimum` is inclusive.
+- Apply `required`, `required_unless_present`, `conflicts_with`, `requires`
+  and group membership together. A required group needs at least one member,
+  and `multiple: false` allows at most one. With
+  `requires_policy: "transitive_except_conflicting"`, dependencies include
+  transitive requirements. An explicitly supplied conflicting argument can
+  excuse a missing dependency. `only_for` and `constraints` describe additional
+  dispatch rules. The command still checks actual inputs, ownership and state.
+- Leaves include `result.format` and a non-exhaustive map of common
+  `result.fields`. Add the `fields` of **every** matching `result.variants`
+  entry. For an array these are row fields. For example, the two modes of
+  `copilot install-hooks` have no common fields. With `--print`, expect
+  `hooks` and `version`. With `selected_by`, build the projection from the
+  named argument as in [task field selection](#select-task-fields). See the
+  command sections for nested and optional data. Check `result.optional_fields`
+  when present. An `ingest inspect` preview can return a `selection` for a
+  specific destination. Passing it to a direct importer does not by itself
+  select hosted mode. A successful confirmation echoes the selection.
+  `diagnostic` and `streams` describe the [process contract](#5-exit-code-contract).
+- `effects.reads` and `effects.writes` list possible resources. Apply
+  `writes_if` and the matching `dry_run` or `plan` override when present.
+  For `ingest t3 --pages --plan`, only source inputs are read. Planning
+  requires no repository and returns no Run ID or selection. Preview with
+  Run IDs omits `--expect-selection` and writes no records. A publication
+  preview can read the network. A real publication may update a branch, a
+  pull request and auto-merge. Capabilities grant no permission to use them.
+  `local_state` includes transaction locks and the local claims cache.
+  `sources` includes input files such as the cohort of `report compare`.
+  `git` includes local queries such as the pin check of `report doctor`.
+
+#### Applying constraints
+
+Apply all rules whose conditions hold. Conditions in a rule are cumulative.
+Presence refers to explicit arguments. Compare values after parsing, including
+defaults. For example, `--interval-ms 0` requires `--once` or `--hook`.
+
+| Key | How to apply it |
+| --- | --- |
+| `if_present`, `if_absent` | Test whether the caller supplied the named argument. |
+| `if_any_present`, `if_none_present` | Test a list of argument IDs for any or no supplied arguments. |
+| `if_files_changed: true` | For publication, apply the rule if any preview file has a status other than `unchanged`. Confirm the preview with its top-level `selection`. |
+| `if_value` | Match each argument to the specified value, such as the adapter of `ingest inspect`. |
+| `if_contains` | Match an item in a list. For `gap_reason`, split on commas and trim each item. |
+| `requires_explicit`, `requires_any` | Supply all or at least one of the listed arguments, respectively. |
+| `requires_value`, `conflicts_with` | Match the required values or omit every conflicting argument, respectively. |
+| `unique_values` | Supply each value of the named argument at most once. |
+| `exclusive_values`, `requires_exactly_one` | Select at most one or exactly one member of the given set for each named argument. |
+
+For example, `ingest inspect codex` accepts ordinal bounds. A T3 proof
+also rules out `--execution-id` and requires the default counter start.
+The direct Codex CLI meter selected by `--primary-source` has its own
+rules. For JSON reports `--minify` conflicts with `--compact` and `--pretty`.
 
 ### Top-level setup & validation
 
@@ -1064,8 +1149,9 @@ supports the harness, declare `unsupported_harness_adapter` in place of the
 suggested `missing_usage`.
 
 A Run whose file or local records change during the check is read again, and
-`run_changed_during_check` (exit code `1`) reports one that does not settle.
-`run_not_found` (exit code `1`) means that the month holds no such Run.
+`run_changed_during_check` (exit code `1`, retry `wait`) reports one that does
+not settle. `run_not_found` (exit code `1`, retry `verify_target`) means that
+the selected dataset or month holds no such Run.
 
 #### End a Run
 
@@ -1085,9 +1171,10 @@ art run end --status <STATUS> [--completeness <LEVEL>] [--gap-reason <TEXT>]
 - `--require-ready` also refuses a declaration that hides a known gap:
   `complete` with any blocker, `partial` without a gap reason, and `partial`
   for an unmeasured or deferred Run without a reason that names missing usage.
-  `unknown` hides nothing. The refusal is `run_not_ready` (exit code `2`), its
-  JSON error carries the fields of the readiness report, and nothing is
-  written. If the dataset cannot be projected, the end fails with exit code `1`.
+  `unknown` hides nothing. The refusal is `run_not_ready` (exit code `2`,
+  retry `verify_target`). Its JSON error includes the readiness report with
+  `ok: false`. Nothing is written. If the dataset cannot be projected, the
+  end fails with exit code `1`.
   New automation should always pass this option. When the Run already has an
   end, the option checks nothing.
 - `--require-ready` does not check which Run this is. Combine it with
@@ -3479,10 +3566,25 @@ afterwards. When GraphQL cannot be read, `auto_merge` is read through REST and
 `in_merge_queue` is `null`, never `false`, with the reason in
 `merge_queue_unknown`; the text output says that the merge queue is unknown.
 
-**Errors after the push.** Such an error still exits with code `1`. With
-`--json`, its object on stderr also holds the fields above as far as they are
-known. A retry that verifies the same candidate tree pushes nothing and
-reuses an open pull request.
+**Publication failures** still exit with code `1` for runtime errors. The
+JSON diagnostic retains all known receipt fields. A failed push can leave the
+remote state unknown. In that case `push_outcome_unknown` supplies `branch`
+and `attempted_commit`, omits `published` and sets `steps.push` to `unknown`.
+Compare the remote head with that commit before deciding what to do.
+`fetch_base` and `fetch_branch` track local remote-tracking updates.
+They can complete before validation or authorization fails. `local_commit`
+tracks preparing the candidate in a temporary worktree. None of these
+steps implies a remote write.
+
+After a confirmed push, a failed PR lookup returns `pr_lookup_failed`,
+`published: true`, `commit`, `pull_request_unknown: true` and the file receipt.
+The steps show a completed push, a failed lookup and no PR creation attempt.
+Reusing an existing branch can also return a `commit`, with `published: false`
+and `steps.push: "not_started"`. Check the branch, PR head and merge settings
+before continuing. A failed PR creation or auto-merge request can itself have
+an unknown outcome. Recheck the authorization for any remaining write.
+A retry can reuse the branch and open PR without another push only after
+ART validates the candidate and verifies the entire tree.
 
 ### Reporting & diagnostics (`art report`)
 
@@ -4401,6 +4503,51 @@ records, never the declaration, and `validate --base` reports any change to it
 | `1` | Runtime error | No data repository or active Run, unreadable input, a Git or SQLite error, a `validate --base` revision that names no commit, a rejected push or a `gh` failure in `publish` |
 | `2` | Validation failure or argument parsing error | An invalid ID or option value, conflicting events, a redaction violation, a published record rewritten or removed against `validate --base` or `publish`, or a Run that is not ready to publish |
 
-With `--json`, application errors are objects on stderr whose `kind` is
-`runtime` or `validation`. Invalid arguments also produce a validation
-diagnostic. Check the diagnostic locally, and stop publication on any error.
+### JSON streams and failures
+
+Read the exit status and keep the two streams separate. In JSON mode, ART
+writes each warning as one stderr object with `diagnostic_version` and
+`warning`. On failure the last diagnostic line is a single JSON object,
+even after earlier warnings. `--quiet` preserves JSON receipts. Explicit help
+and version flags still request text. Use `art --json version` for version data.
+
+| Invocation in JSON mode | stdout | stderr |
+| --- | --- | --- |
+| Successful command unless listed below | One command-specific object, possibly pretty-printed | Optional warnings |
+| Successful `run list` | One array | Optional warnings |
+| `copilot watch` | Zero or more completed import receipts, one per line, including before a later failure | Warnings and, on failure, a final diagnostic |
+| Invalid arguments | Empty | A parse diagnostic |
+| Failed `validate` or `ingest inspect` with completed checks | The existing detailed check result when available | A diagnostic with `stdout: "receipt"` when present |
+| Other failures, including partial writes | Empty | A diagnostic with known receipt fields, including registry, source, selection, finalization and publication details where applicable |
+
+Success shapes are unchanged. Some omit `ok`. In particular, an ended Run
+with partial measurement coverage can be a successful command. Check its
+coverage separately. Keep diagnostic text and local receipts private.
+
+Every failure has `diagnostic_version: 1`, `ok: false`, `kind`, `phase`
+(`parse` or `execute`), `code`, `retry`, `outcome`, `steps` and the historical
+`error` text. Use the machine fields to branch. Parsing retains exit `2`
+and `kind: "validation"` with codes such as `missing_argument`,
+`argument_conflict` and `invalid_value`. An idle `run end` exits `1` with
+`no_active_run`. A Run without a linked work item exits `2` with
+`run_without_work_item`. A failed dataset check retains the validation
+receipt and can also list recognized `violation_codes`.
+
+| `retry` | Caller action | Example code |
+| --- | --- | --- |
+| `retry` | Retry the same operation within a bounded retry budget. | `preview_remote_read_failed` |
+| `wait` | Wait for the condition to clear. Keep existing locks intact. | `lock_held` |
+| `preview` | Obtain a fresh preview and review the new selection before confirming. | `stale_selection`, `publication_scope_changed`, `member_scope_changed` |
+| `verify_target` | Reconcile the intended target and the completed steps before any further write. | `no_active_run`, `pr_lookup_failed` |
+| `authorize` | Obtain the required authorization for that exact operation, or stop. | `merge_authorization_required` |
+| `never` | Stop automatic retries. Correct the inputs or investigate locally. | `run_without_work_item`, `validation_failed`, `runtime_error` |
+
+`outcome` is `failed` for an ordinary failure, `partial` when a known step
+has taken effect before a later failure, or `unknown` when a write needs
+verification. Partial results can also contain unknown steps. Both partial
+and unknown outcomes require `verify_target`. A named step may be
+`not_started`, `completed`, `already_done`, `failed` or `unknown`. For a T3
+batch, `steps.targets` gives the completed count, zero-based `failed_index`
+and remaining `not_started` count. A missing step or an empty object gives
+no assurance of rollback. Stop automatic writes for an unknown version,
+unrecognized guidance, or a missing or malformed diagnostic.

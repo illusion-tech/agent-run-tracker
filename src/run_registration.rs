@@ -474,7 +474,15 @@ fn transfer(
         tree.transfer(&state, &prepared)?;
         checkpoint(Step::Prepared)?;
     }
-    let saved = txn.commit()?;
+    let saved = txn.commit().map_err(|e| {
+        CliError::from(e).partial(
+            "handoff_incomplete",
+            json!({
+                "ticket":if resume {"already_done"} else {"completed"},
+                "successor":"failed", "activate":"not_started"
+            }),
+        )
+    })?;
     checkpoint(Step::Recorded)?;
     tree.transfer(
         &prepared,
@@ -482,7 +490,16 @@ fn transfer(
             active: next.clone(),
             pending_handoff: None,
         },
-    )?;
+    )
+    .map_err(|err| {
+        CliError::Runtime(err).partial(
+            "handoff_incomplete",
+            json!({
+                "ticket":if resume {"already_done"} else {"completed"},
+                "successor":"completed","activate":"failed"
+            }),
+        )
+    })?;
     checkpoint(Step::Published)?;
     done(
         cli,

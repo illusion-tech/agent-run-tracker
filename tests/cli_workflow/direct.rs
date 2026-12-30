@@ -31,6 +31,11 @@ fn mcode(cli: &Cli, lines: usize) {
 
 fn preview(cli: &Cli, args: &[&str]) -> Value {
     let result = cli.json(&[&["ingest", "inspect"][..], args].concat());
+    crate::diagnostics::check_receipt(
+        &["ingest", "inspect"],
+        &["run", "repo", "data_repo"],
+        &result,
+    );
     assert_eq!(result["dry_run"], true);
     assert_eq!(result["redaction_violations"].as_array().unwrap().len(), 0);
     assert!(result["selection"].as_str().unwrap().starts_with("sel_"));
@@ -52,6 +57,7 @@ fn stale(cli: &Cli, args: &[&str], path: &Path) {
     assert_eq!(out.status.code(), Some(2), "{out:?}");
     let error: Value = serde_json::from_slice(&out.stderr).unwrap();
     assert_eq!(error["code"], "stale_selection", "{error}");
+    assert_eq!(error["retry"], "preview");
     assert_eq!(fs::read(path).unwrap(), before);
 }
 
@@ -301,6 +307,7 @@ fn direct_readers_confirm_and_replay_their_own_projection() {
         let reviewed = preview(&cli, &args);
         let write = confirm(&args, &reviewed);
         let result = cli.json(&write);
+        crate::diagnostics::check_receipt(&["ingest", adapter], &["expect_selection"], &result);
         assert!(
             result["events_written"].as_u64().unwrap() > 0,
             "{adapter}: {result}"
