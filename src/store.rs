@@ -735,6 +735,8 @@ impl TelemetryDb {
                     fact TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_observations_run ON execution_observations(owner, inventory);
+                CREATE INDEX IF NOT EXISTS idx_child_history ON execution_observations(owner)
+                    WHERE inventory=0 AND json_extract(fact, '$.observation')='codex_child_history';
                 -- Records of retired sources: never usage, only a usage gap
                 -- of their Run.
                 CREATE TABLE IF NOT EXISTS retired_records (
@@ -1377,9 +1379,16 @@ impl TelemetryDb {
                 -- Repeated snapshots can name the same missing response. Only
                 -- a receipt from the same owner can settle that identity.
                 CREATE TEMP VIEW IF NOT EXISTS missing_hosted_compactions AS
+                    WITH markers AS (
+                        SELECT owner, compaction FROM hosted_turns WHERE compaction IS NOT NULL
+                        UNION ALL
+                        SELECT e.owner, c.value FROM execution_observations e,
+                            json_each(e.fact, '$.compactions') c
+                        WHERE e.inventory=0 AND json_extract(e.fact, '$.observation')='codex_child_history'
+                    )
                     SELECT t.owner, COUNT(DISTINCT t.compaction) AS missing
-                    FROM hosted_turns t
-                    WHERE t.compaction IS NOT NULL AND NOT EXISTS (
+                    FROM markers t
+                    WHERE NOT EXISTS (
                         SELECT 1 FROM hosted_members m WHERE m.response=t.compaction AND m.owner=t.owner
                     ) GROUP BY t.owner;
                 CREATE TEMP VIEW IF NOT EXISTS run_gaps AS
@@ -2054,9 +2063,10 @@ impl TelemetryDb {
         }
         if !self.defer_recompute {
             for (id, scope) in &scopes {
-                // A later declaration can also contradict an earlier attempt.
-                if hosted_tools.contains(id.as_str()) || scope.has_native_attempts() {
-                    self.check_tool_bindings(id, scope)?;
+                // A later declaration can also contradict an earlier attempt
+                // or a response previously witnessed in a child's history.
+                if hosted_tools.contains(id.as_str()) || scope.needs_native_checks() {
+                    self.check_native_bindings(id, scope)?;
                 }
             }
         }

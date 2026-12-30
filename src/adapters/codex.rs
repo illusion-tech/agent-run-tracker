@@ -170,6 +170,9 @@ struct CompactionMarker {
 /// Non-sensitive diagnostics shared by preview and import.
 #[derive(Debug, Default, Serialize)]
 pub struct Diagnostics {
+    /// A guarded projection still needs the matching independent delegation.
+    #[serde(skip)]
+    pub child_history: Option<crate::outcomes::CodexChildHistory>,
     /// Captured before the compatibility label falls back to turn context.
     #[serde(skip)]
     pub sampling: BTreeMap<u64, crate::observations::Selection>,

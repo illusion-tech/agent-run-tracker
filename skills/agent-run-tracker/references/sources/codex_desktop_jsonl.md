@@ -20,6 +20,12 @@ Leave other unsupported results unknown. Re-preview for late results.
 An environment variable or a matching thread alone cannot identify the
 host's individual requests.
 
+For a T3 native child with two session headers, follow the
+[verified launch procedure](../ingestion.md#other-hosted-launches).
+Keep the original prefix and select from the child's inclusive
+`subagent_history_start_ordinal` or later. Do not carry the parent's
+counter into the child or use a direct import for this file.
+
 For direct Codex Desktop use the commands below. [Locate the session](../locating.md)
 within an authorized `sessions` root. Verify the session and current thread
 separately. Related threads can share a session and start at the same

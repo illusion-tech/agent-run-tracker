@@ -42,7 +42,7 @@ loads the [evidence tests](../tests/cli_workflow/hosted_evidence.rs) and the
 | --- | --- | --- |
 | A01 | `a01_late_sampling` | One 400-token request. Unreported amounts progress through 400, 400, 0 and 400. |
 | A02 | `a02_model_selection` | Provider evidence determines the observed price. Configuration alone leaves the price unknown. |
-| A03 | `a03_` | Root session and child thread identities are checked separately. Native children retain disjoint requests. |
+| A03 | `a03_` | Root session and child threads are checked separately. In the [inherited history fixture](../tests/cli_workflow/hosted_child.rs) one parent and two children contribute five requests, three tools and 370 input plus 122 output tokens in either order. Replays add nothing. Missing compaction responses remain gaps. |
 | A04 | `a04_` | One primary in either order. A matched exec and native interval count 400 once. Competing writers cannot both win. |
 | A05 | `a05_reject_ambiguous` | Unresolved overlap blocks the second charge. Verified independent launches can contribute separately. |
 | A06 | `a06_` | Pending, confirmed, conflicting and command-exit evidence update the same attempt. |

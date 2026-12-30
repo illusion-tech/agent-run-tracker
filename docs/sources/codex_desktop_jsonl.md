@@ -47,8 +47,9 @@ the response. All native identifiers stay private.
 - When present, the parent thread must be consistent and different from
   the current thread. A late header cannot move an already identified
   response to a different anchor. Parentage alone establishes no delegation.
-- A file with two session IDs fails, and so does a producer ID that equals the
-  session or thread ID.
+- A file with two root session IDs fails, and so does a producer ID that
+  equals the session or thread ID. A second thread header is admissible
+  only in a [verified child history](#inherited-native-child-history).
 - A record is keyed by the source, the anchor and its ordinal. Native IDs
   correlate records inside the file. For T3, a separate claim also prevents
   counting the same response under another ordinal on that thread.
@@ -108,12 +109,51 @@ window, a matching root turn and unique response identities. Import
 only native request deltas. A compaction's `latest_token_usage_record`
 can refer to an earlier request. Never count it as a new response.
 
-A native child under the same
-host thread also needs matching parent and child thread references in an
-independent delegation observation. A rollback marker, a fork or a missing
-initial baseline blocks this write path. Unnumbered files and usage
-summaries also remain outside it. See [guarded tool joins](#guarded-tool-joins)
-for calls between requests.
+A native child under the same host thread also needs matching parent and
+child thread references in an independent delegation observation. A
+rollback marker, ordinary fork or missing initial baseline blocks this
+write path. Unnumbered files and usage summaries also remain outside it.
+See [guarded tool joins](#guarded-tool-joins) for calls between requests.
+
+### Inherited native child history
+
+Use the full numbered file and an independently verified
+[version 1 launch](../cli-design.md#import-a-verified-launch). Check for
+`guarded_import.native_child_history` first. A parent's completed
+`SubAgentActivity` item of kind `started` can establish a delegation
+when the sender, child thread and item ID identify that launch uniquely.
+The child's own header alone cannot establish this.
+
+For a first-level child C of root P the following checks apply.
+
+1. At ordinal 0 the child header names C in `id` and P in `session_id`,
+   `parent_thread_id` and `forked_from_id`. If present, `thread_source`
+   must be `subagent` and `source.subagent.thread_spawn` must identify
+   P at depth 1. The copied header at ordinal 1 names P in both `id`
+   and `session_id`. It cannot itself have a parent or a fork. Neither
+   header may introduce a revert or an exclusive fork position.
+2. Ordinals start at zero and are contiguous throughout the complete
+   records. The child's `subagent_history_start_ordinal` is the **first
+   child position**, at least 2. Select from that ordinal or later.
+   For a boundary of 8, a request at 7 belongs to P, a request at 8
+   belongs to C, and a request at 9 also belongs to C. Each response
+   must identify its session, thread and response ID. A response ID
+   cannot cross the boundary. Later records outside the selection must
+   agree too.
+3. Only the child's records supply its model context, requests, counter
+   readings, tools and results. The parent counter supplies no baseline.
+   Child requests use their original ordinals and response deltas.
+   Import the parent's own file separately, in either order. A copied
+   parent request can detect a disagreement but supplies no usage.
+4. A child compaction marker with an ID contributes no request or tokens.
+   The report retains `missing_compaction_response` until a matching
+   child response is admitted in that Run. Neither a copied marker nor
+   a sibling's response can settle it.
+
+Keep the original file if a check fails. Do not trim or renumber it.
+Direct imports, root turn selection and timeline selection cannot
+establish the native delegation. Single-header children without a fork
+continue to use the ordinary native child checks.
 
 ### Earlier disconnects
 

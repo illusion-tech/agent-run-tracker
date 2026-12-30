@@ -1,10 +1,18 @@
 # Compatibility and upgrades
 
 Use the [release notes](../CHANGELOG.md) for the changes in each version.
-This guide covers ART 0.12.1, including upgrades from 0.11.0 and early
-T3 builds. If you use 0.12.0, the update lets you select
+This guide covers the changes since ART 0.12.1 and upgrades from 0.11.0
+and early T3 builds. ART 0.12.1 lets you select
 [later Codex turns after a T3 disconnect](sources/codex_desktop_jsonl.md#earlier-disconnects).
 It keeps the same record formats and cache layouts.
+
+The next release adds a schema v3 outcome for
+[native Codex children with inherited history](sources/codex_desktop_jsonl.md#inherited-native-child-history).
+ART 0.12.1 cannot validate or rebuild a Run containing
+`codex_child_history`. Upgrade readers, validators and the data
+repository pin before sharing such Runs. Existing files require no edits.
+Rebuilding a report cannot recover requests that a previous import
+refused. Verify the delegation and preview the original file again.
 
 ## Upgrades move forward
 
@@ -208,6 +216,7 @@ and exhaustive matches as applicable.
 | `EventPayload::RunEnded` | Supply `tool_gaps`. Use `Vec::new()` for an unscoped historical end. |
 | `EventPayload::DesktopUsage` | Supply sorted, distinct `missing_compaction_responses: Vec<PublicAnchor>`. Use an empty vector for no known IDs. |
 | `Fact::CodexToolPosition` | Account for `desktop_call: Option<PublicAnchor>`. |
+| `outcomes::Fact::CodexChildHistory` | Handle the child thread, inclusive first position, inherited response and usage digests and compaction references. These supply no usage. |
 | Claude transcript `Pending` | `forced_tools` counts tools within `forced`. JSON omits the new count. |
 | Member `Analysis`, `DoctorReport` | Supply `model_quality`. USD estimates make `DoctorReport` implement `PartialEq` only. |
 
@@ -226,6 +235,9 @@ incomplete batches can fail. Rebuild from complete Run files.
   cannot prove a call predates a scoped end. A T3 locator with a Desktop
   digest requires the native attempt. A conflicting root runtime rejects
   the batch even when declared later.
+- Supply a native child member in the same batch as its first child
+  history or an earlier batch. A later parent request must agree with
+  the usage witnessed in copied history.
 - An exact replay writes zero events. Reusing a scoped end ID for a
   different declaration, including a change of scope, yields
   `conflicting_run_end`. Two unscoped legacy ends retain ID-only replay.

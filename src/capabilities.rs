@@ -408,6 +408,10 @@ pub(super) fn execute(
                     value["guarded_import"]["desktop_call"] = json!(agent_run_tracker::adapters::codex::DESKTOP_TOOLS_VERSION);
                     value["guarded_import"]["sampling_versions"] = json!(agent_run_tracker::observations::CODEX_SAMPLING_VERSIONS);
                     value["guarded_import"]["history_versions"] = json!(agent_run_tracker::observations::CODEX_HISTORY_VERSIONS);
+                    value["guarded_import"]["native_child_history"] = json!({
+                        "schema_version": 1, "requires": "native_delegation",
+                        "first_inclusive": "subagent_history_start_ordinal"
+                    });
                     value["guarded_import"]["code_mode"] = json!({"runtime_version":"0.180.0","results":"script_and_wait","poll":"nonterminal_poll"});
                     value["guarded_import"]["turn_evidence"] = json!({
                         "source": "t3_thread_read", "schema_version": 4,

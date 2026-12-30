@@ -343,6 +343,8 @@ pub(crate) struct Run {
     #[serde(default)]
     native_attempts: BTreeMap<PublicAnchor, PublicAnchor>,
     #[serde(default)]
+    child_history: bool,
+    #[serde(default)]
     tool_transfers: BTreeMap<PublicAnchor, (u64, u64)>,
     subjects: BTreeMap<PublicAnchor, String>,
     evidence: BTreeSet<PublicAnchor>,
@@ -407,8 +409,8 @@ impl Run {
         Ok(self.hosts.values())
     }
 
-    pub(crate) fn has_native_attempts(&self) -> bool {
-        !self.native_attempts.is_empty()
+    pub(crate) fn needs_native_checks(&self) -> bool {
+        self.child_history || !self.native_attempts.is_empty()
     }
 
     pub(crate) fn host(&self, id: &str) -> Option<&HostedMember> {
@@ -746,6 +748,10 @@ impl Run {
             EventPayload::ExecutionEvidence {
                 fact: ExecutionFact::Outcome(f),
             } => match f.as_ref() {
+                crate::outcomes::Fact::CodexChildHistory(_) => {
+                    self.child_history = true;
+                    return Ok(());
+                }
                 crate::outcomes::Fact::ToolAttempt {
                     request: link,
                     attempt: key,

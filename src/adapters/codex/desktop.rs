@@ -17,6 +17,7 @@ use crate::schema::{
 use super::totals::{INCOMPLETE_FIELDS, Totals};
 use super::{CodexUsage, DesktopFilter, Diagnostics, HostedScope, HostedTools};
 
+mod child;
 mod code_mode;
 mod hosted;
 
@@ -305,6 +306,7 @@ pub(super) struct Rollout<'a> {
     last: Option<u64>,
     numbered: Option<bool>,
     history_base: Option<crate::execution::HistoryBase>,
+    inherited: Option<child::Prefix>,
     /// A response may fill in missing metadata for reporting, never for a binding.
     launch_parent: Option<String>,
     recognized: bool,
@@ -348,6 +350,7 @@ impl<'a> Rollout<'a> {
             last: None,
             numbered: None,
             history_base: None,
+            inherited: None,
             launch_parent: None,
             recognized: false,
             resumed: false,
@@ -385,7 +388,10 @@ impl<'a> Rollout<'a> {
         {
             self.history_base = None;
         }
-        if self.numbered.is_some_and(|v| v != line.ordinal.is_some())
+        if (self.inherited.is_some()
+            && (line.ordinal != Some(index)
+                || (index == 1 && line.kind.as_deref() != Some("session_meta"))))
+            || self.numbered.is_some_and(|v| v != line.ordinal.is_some())
             || self.last.is_some_and(|last| ordinal <= last)
         {
             return Err("Codex Desktop ordinal 必须全程存在且严格递增，或全程省略".into());
@@ -418,6 +424,13 @@ impl<'a> Rollout<'a> {
             .payload
             .filter(|p| p.get().starts_with('{'))
             .ok_or_else(|| format!("Codex Desktop 序号 {ordinal} 缺少对象 payload"))?;
+        if let Some(prefix) = &mut self.inherited
+            && prefix.observe(ordinal, kind, payload)?
+        {
+            // Keep the original ordinals. No parent context, tools, results,
+            // counters or compaction references enter the child projection.
+            return Ok(());
+        }
         let at = Position {
             ordinal,
             ms: line.timestamp_ms.or_else(|| {
@@ -428,6 +441,9 @@ impl<'a> Rollout<'a> {
         match kind {
             "session_meta" => {
                 let session: Session = decode(payload, ordinal)?;
+                if index == 0 && self.hosted.as_ref().is_some_and(|h| h.log.is_none()) {
+                    self.inherited = child::Prefix::read(payload, line.ordinal, self.filter)?;
+                }
                 let version = session.cli_version.as_ref().and_then(|v| v.as_str());
                 // Unknown metadata remains readable, but cannot attest a
                 // rollback response. A suffix has one numbered header.
@@ -1054,6 +1070,9 @@ impl<'a> Rollout<'a> {
             Err(_) => {}
         }
         self.settle_tool_results()?;
+        if let Some(prefix) = self.inherited.take() {
+            diag.child_history = Some(prefix.finish(&self.compactions, self.filter));
+        }
         for (ordinal, id) in &self.compactions {
             let response = self.response_ids.get(id);
             if let Some(&index) = response {
@@ -1119,10 +1138,17 @@ impl<'a> Rollout<'a> {
         diag.last_ordinal = self.last;
         // A standalone read also needs a coverage record when a response
         // is missing, even if there is no residual snapshot usage to emit.
-        let needs_coverage = diag
+        let missing_compaction = diag
             .compaction_markers
             .iter()
             .any(|marker| !marker.matched && self.filter.includes(marker.ordinal));
+        if missing_compaction && diag.child_history.is_some() {
+            diag.gap_reasons
+                .insert("missing_compaction_response".into());
+        }
+        // A child records references on its history evidence. A Desktop
+        // usage revision would be an unbound measurement on a hosted Run.
+        let needs_coverage = missing_compaction && diag.child_history.is_none();
         if !defer_usage && !needs_coverage {
             let projection = self.totals.project(self.first.unwrap_or(0), self.filter)?;
             diag.snapshot_audit = projection.audit;

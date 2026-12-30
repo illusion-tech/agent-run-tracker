@@ -129,7 +129,7 @@ impl<'a> Batch<'a> {
 impl TelemetryDb {
     /// Read the complete graph for this affected Run inside the write
     /// transaction, after all rows of the unordered batch have arrived.
-    pub(super) fn check_tool_bindings(
+    pub(super) fn check_native_bindings(
         &self,
         owner: &str,
         scope: &crate::attribution::Run,
@@ -140,6 +140,7 @@ impl TelemetryDb {
             crate::schema::ExecutionFact::Outcome(outcome) => Some(outcome.as_ref()),
             _ => None,
         });
+        let inherited = crate::outcomes::inherited_usage(outcomes.clone())?;
         let runtime = scope.header.runtime.as_deref();
         if !meters.is_empty() {
             use rusqlite::OptionalExtension;
@@ -164,22 +165,41 @@ impl TelemetryDb {
         let mut native = self
             .conn
             .prepare_cached(
-                "SELECT source_anchor, source, scope FROM requests
+                "SELECT source_anchor, source, scope, native_bounds FROM requests
              WHERE request_id=?1 AND run_id=?2 AND metric_mode='delta'",
             )
             .map_err(|e| e.to_string())?;
         let mut hosts = Vec::new();
         for host in scope.bound_hosts()? {
-            let (anchor, source, kind) = native
+            let expected = host
+                .response
+                .as_ref()
+                .and_then(|id| inherited.get_key_value(id));
+            let (anchor, source, kind, bounds) = native
                 .query_row(params![format!("{owner}:{}", host.record_id), owner], |r| {
                     Ok((
                         r.get::<_, Option<String>>(0)?,
                         r.get::<_, String>(1)?,
                         r.get::<_, String>(2)?,
+                        if expected.is_some() {
+                            r.get::<_, Option<String>>(3)?
+                        } else {
+                            None
+                        },
                     ))
                 })
                 .map_err(|e| e.to_string())?;
             let anchor = anchor.ok_or("missing_hosted_anchor")?;
+            if let Some((response, digest)) = expected {
+                let usage: crate::usage::Bounds =
+                    serde_json::from_str(bounds.as_deref().ok_or("conflicting_history")?)
+                        .map_err(|_| "conflicting_history")?;
+                if **digest
+                    != crate::outcomes::CodexChildHistory::usage(response, &usage.exact_usage())
+                {
+                    return Err("conflicting_history".into());
+                }
+            }
             if host
                 .native_source(Some(&anchor))
                 .is_none_or(|(s, k)| s != source || super::scope_str(k) != kind)

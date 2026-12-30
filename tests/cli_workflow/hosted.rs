@@ -3,6 +3,8 @@ use super::{MONTH, Workspace, success, work_item};
 use serde_json::{Value, json};
 use std::{fs, process::Output};
 
+#[path = "hosted_child.rs"]
+mod child;
 #[path = "hosted_evidence.rs"]
 mod evidence;
 #[path = "codex_meter.rs"]
@@ -100,6 +102,17 @@ fn collect_range(
     native_child: Option<&str>,
     to_ordinal: &str,
 ) -> Output {
+    collect_bounds(w, run, engine, token, native_child, ("1", to_ordinal))
+}
+
+fn collect_bounds(
+    w: &Workspace,
+    run: &str,
+    engine: &str,
+    token: Option<&str>,
+    native_child: Option<&str>,
+    (from_ordinal, to_ordinal): (&str, &str),
+) -> Output {
     let mut args = vec!["ingest"];
     if token.is_none() {
         args.push("inspect");
@@ -116,7 +129,7 @@ fn collect_range(
             "--evidence-file",
             "cx.json",
             "--from-ordinal",
-            "1",
+            from_ordinal,
             "--to-ordinal",
             to_ordinal,
         ]);
