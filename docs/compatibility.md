@@ -162,8 +162,10 @@ fields can still contain zero when no timing was measured.
 ## When to return to the source
 
 The [projection changes](architecture.md#64-write-and-projection-transactions)
-in #222 keep layout 55 and the existing event formats. They require no
-migration or re-import. Prepared statements live only on the open connection.
+in #222 preserve the event and cache formats. When upgrading from ART 0.12.1
+(layout 55), [run `art sync rebuild`](#upgrades-move-forward) to build SQLite
+layout 56 for the rewrite diagnostics in #220. ART uses existing public Run
+and PR records. You do not need to import private logs again.
 
 | Situation | Action |
 | --- | --- |
@@ -391,9 +393,9 @@ incomplete batches can fail. Rebuild from complete Run files.
   separate native reading. Other requests retain their replay rules.
 - A Claude Code compaction belongs to one Run across direct and T3
   imports. A second owner fails with `record_owned_by_other_run` on
-  incremental import and on rebuild. Layout 55 remains valid. When an
-  older cache lacks these claims, the first incremental compaction batch
-  recovers them from the stored requests. Exact replays keep their owner.
+  incremental import and on rebuild. If the cache lacks these claims,
+  the first incremental compaction batch recovers them from the stored
+  requests. Exact replays keep their owner.
 - An exact replay writes zero events. Reusing a scoped end ID for a
   different declaration, including a change of scope, yields
   `conflicting_run_end`. Two unscoped legacy ends retain ID-only replay.
