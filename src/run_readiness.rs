@@ -511,7 +511,8 @@ pub(super) fn coverage(state: &RunState) -> Value {
 /// Project the dataset in memory. The configured cache is left alone.
 pub(super) fn project(root: &Path, repo: &str, id: &str) -> Result<RunState, CliError> {
     let mut db = TelemetryDb::open_in_memory()?;
-    db.load_repo_dir(&repos_dir(root).join(repo))?;
+    db.load_repo_dir(&repos_dir(root).join(repo))
+        .map_err(CliError::projection)?;
     db.run_state(id)?
         .ok_or_else(|| CliError::Runtime(format!("数据集中没有 Run `{id}`")).coded("run_not_found"))
 }

@@ -241,6 +241,10 @@ fn root_runtime_round_trips_without_turning_a_declaration_into_usage() {
     let rejected = command(&["ingest", "codex", "--file", "must-not-open.jsonl"]);
     assert_eq!(rejected.status.code(), Some(2), "{rejected:?}");
     assert!(String::from_utf8_lossy(&rejected.stderr).contains("unverified_host_selection"));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&rejected.stderr).unwrap()["code"],
+        "unverified_host_selection"
+    );
     assert_eq!(fs::read_to_string(&file).unwrap(), original);
     success(w.run(&w.tree, &["end", "--status", "succeeded"]));
     let ended = fs::read_to_string(&file).unwrap();

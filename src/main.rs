@@ -1480,7 +1480,9 @@ fn load_db_for_query(
     let repos = repos_dir(data_repo);
     let repo_dir = repos.join(repo_key(&repos, repo)?);
     let mut store = query_store(db_opt, cfg)?;
-    let count = store.load_repo_dir(&repo_dir)?;
+    let count = store
+        .load_repo_dir(&repo_dir)
+        .map_err(CliError::projection)?;
     Ok((store, count))
 }
 
@@ -6002,7 +6004,9 @@ fn handle_sync(
             // rebuild 返回最终缓存路径。必须在删除旧文件前核验，数据仓只是输入。
             require_utf8_path(&db_path, "SQLite 缓存")?;
             let mut store = query_store(Some(&db_path), cfg)?;
-            let ingested = store.rebuild_repo_dir(&repos_dir(&data_repo).join(&repo))?;
+            let ingested = store
+                .rebuild_repo_dir(&repos_dir(&data_repo).join(&repo))
+                .map_err(CliError::projection)?;
             if cli.json {
                 println!(
                     "{}",

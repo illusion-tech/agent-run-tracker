@@ -1679,6 +1679,10 @@ fn copilot_watcher_refuses_when_no_pending_session_can_be_narrowed() {
         error.contains("copilot_ambiguous_session"),
         "two pending sessions with no narrowing evidence must be ambiguous, got {error}"
     );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&second.stderr).unwrap()["code"],
+        "copilot_ambiguous_session"
+    );
     let _ = fs::remove_dir_all(root);
 }
 
