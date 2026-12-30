@@ -2298,6 +2298,11 @@ secondary file stays local until the primary is registered for that
 launch. Target the owning Run even when evidence arrives during a later
 Run. Do not replay a separate, unguarded import against the same work.
 
+Two Runs can both preview the same unclaimed launch. A preview reserves
+no records. If another Run claims the launch first, the competing import
+returns `conflicting_host_claim` and leaves its destination unchanged.
+Check which Run owns the launch before collecting further evidence.
+
 Keep the following synthetic witness outside the data repository.
 Replace the identifiers with values from an independently authorized
 launch observation. ART checks references and native records. It cannot
@@ -3013,6 +3018,7 @@ error formats. Unreadable files still exit 1.
 | `invalid_native_history`, `invalid_usage_revision` | Verify the history boundary or the predecessor of a usage correction. |
 | `conflicting_history` | Check the original child boundary, copied responses and parent usage against previous imports. |
 | `conflicting_host_claim`, `missing_primary_source` | Check the owning Run and primary meter before writing. |
+| `invalid_stored_evidence` | Run `art validate` and check the stored Run and its evidence before continuing. |
 | `stale_selection`, `stale_member_binding` | Review the current selection or predecessor and preview again. |
 
 A shared record or Run rule can supply its own code, such as

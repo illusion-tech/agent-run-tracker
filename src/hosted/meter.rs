@@ -97,6 +97,19 @@ struct Batch {
     summary: Value,
 }
 
+fn check_context(
+    root: &Path,
+    run: &str,
+    events: &[EventEnvelope],
+    load_context: impl FnOnce() -> Result<(), String>,
+) -> Result<(), Reason> {
+    // Another Run can commit between the two reads. Check ownership last so
+    // a claim already visible in the context gets its specific diagnostic.
+    let context = load_context();
+    execution::check_other_claims(root, run, events.iter()).map_err(Reason::claim)?;
+    context.map_err(|_| Reason::Held)
+}
+
 pub(crate) struct Input<'a> {
     pub log: &'a SourceLog<'a>,
     pub proof: &'a Path,
@@ -363,13 +376,13 @@ impl Input<'_> {
         }
         check_run(checker)?;
         let root = &self.target.root;
-        execution::check_other_claims(root, &w.run_id, events.iter()).map_err(Reason::claim)?;
-        meter::add_context(
-            &mut ledger,
-            &agent_run_tracker::layout::repos_dir(root),
-            &HashSet::from([w.run_id.clone()]),
-        )
-        .map_err(|_| Reason::Held)?;
+        check_context(root, &w.run_id, &events, || {
+            meter::add_context(
+                &mut ledger,
+                &agent_run_tracker::layout::repos_dir(root),
+                &HashSet::from([w.run_id.clone()]),
+            )
+        })?;
         let projections = ledger.project().map_err(Reason::Rule)?;
         let row = projections.get(&launch).ok_or(Reason::Meter)?;
         let summary = json!({
@@ -461,3 +474,6 @@ pub(crate) fn primary(source: &str, cli: &GlobalOpts) -> Result<Primary, CliErro
         .find_map(|(name, primary)| (name == source).then_some(primary))
         .ok_or_else(|| invalid(cli))
 }
+
+#[cfg(test)]
+mod tests;

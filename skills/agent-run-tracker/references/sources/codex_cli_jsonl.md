@@ -63,6 +63,10 @@ art --json --repo "$repo" --data-repo "$data" ingest codex \
 ```
 
 Check `metering` and copy `selection` privately from the preview.
+If another Run wins the claim after preview, stop on
+`conflicting_host_claim` and verify the owning Run and primary source.
+On `invalid_stored_evidence`, check the stored evidence with `art validate`.
+
 For a native file, replace `--execution-id` with inclusive
 `--from-ordinal` and `--to-ordinal` in both commands. Supply the
 corresponding independent rollout evidence for the same owning Run
