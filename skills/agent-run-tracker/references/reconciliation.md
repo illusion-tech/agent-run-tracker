@@ -266,8 +266,9 @@ art --json --minify --repo "$repo" --data-repo "$data" report runs "$task" --run
 ```
 
 Instead of `--run "$run"`, use `--failed-or-cancelled` for all failures,
-cancellations and aborts, or `--incomplete` for coverage gaps. Combined selectors
-narrow the result. Check `matched_runs` and the full ID before you act, and stop
+cancellations and aborts, or `--incomplete` for coverage gaps. A Run without any
+usage can declare `complete`, which `--incomplete` leaves out: find it with
+`--unmeasured` where `report runs --help` lists it. Combined selectors narrow the result. Check `matched_runs` and the full ID before you act, and stop
 on zero matches instead of fetching the whole report or trying another work item.
 `total_runs` is the size of the work item.
 

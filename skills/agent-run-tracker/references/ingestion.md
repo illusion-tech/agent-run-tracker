@@ -637,6 +637,29 @@ If the pointer is missing, unreadable or different, **do not end the Run**.
 Use the [older writer procedure](../SKILL.md#record-and-verify) if a command
 lacks `--expect-run`. If a receipt is missing, [check the saved records](reconciliation.md#recover-a-lost-receipt).
 
+If `art run --help` lists `readiness`, check the Run first. This writes nothing
+and exits `0` whatever the answer is:
+
+```sh
+art --json run readiness
+```
+
+- `run_id`: it must equal `$run`. The check reserves nothing, so keep
+  `--expect-run "$run"` on the end.
+- `can_end: false`: resolve the `blockers` that prevent the `end`.
+- `coverage.measurement.state`: `unmeasured` means unknown usage, never zero.
+  Import the log, or declare the gap. `measured` with an exact `0` is a real
+  zero, and `covered_by_ancestor` needs no import of its own.
+- `needs_confirmation`: establish each point yourself. ART cannot know whether
+  all of the work was imported.
+- `suggested_declaration`: use it if it agrees with what you know, and add
+  `--require-ready` to the end. ART then checks again under its lock and
+  refuses to hide a known gap (`run_not_ready`, nothing written).
+
+After the end, compare `declaration` in the receipt with what you meant to
+record. With `source: "existing"` the Run had already ended and your arguments
+were not saved. `coverage` is the measurement now, not the declaration.
+
 Set `$status` to the actual outcome: `succeeded`, `failed`, `cancelled`,
 `aborted` or `incomplete`. Then choose **one** row:
 

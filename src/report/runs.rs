@@ -1,4 +1,5 @@
 //! Run details use every matching row, including all model groups.
+use agent_run_tracker::store::run_state::Measurement;
 use agent_run_tracker::store::{RecordKind, RunDetail, RunDetails, RunUsageDetail, TokenEvidence};
 
 use super::{BAD, GOOD, Text, WARN, field, select};
@@ -160,6 +161,25 @@ impl Text {
                     .unwrap_or(&self.lang.text("unknown"))
             );
             self.row("  Declared runtime", value);
+        }
+        match &detail.measurement {
+            Measurement::Measured => {}
+            Measurement::CoveredByAncestor { run_id } => {
+                let value = if self.pretty {
+                    msg!(self.lang, "covered-by-ancestor", run = run_id)
+                } else {
+                    format!("covered_by_ancestor run_id={run_id}")
+                };
+                self.row("  Measurement", value);
+            }
+            Measurement::Unmeasured => {
+                let value = if self.pretty {
+                    self.paint(WARN, self.lang.text("unmeasured-run"))
+                } else {
+                    "unmeasured".to_owned()
+                };
+                self.row("  Measurement", value);
+            }
         }
         if let Some(end) = &r.end_declaration {
             self.end_declaration(end);

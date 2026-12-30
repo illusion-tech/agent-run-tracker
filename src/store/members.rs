@@ -440,6 +440,12 @@ impl TelemetryDb {
             let mut found = false;
             for id in ids {
                 let (owner, gap) = id.map_err(sql)?;
+                if filter.unmeasured
+                    && self.measurement(&owner, std::slice::from_ref(task))?
+                        != super::run_state::Measurement::Unmeasured
+                {
+                    continue;
+                }
                 owners.insert(owner, gap);
                 found = true;
             }

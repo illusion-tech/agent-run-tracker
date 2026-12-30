@@ -52,6 +52,25 @@ copilot-rotated-file-refused = Warning: rotated files that cannot be imported: {
 copilot-recovery-given-up = Warning: the watcher no longer waits for { $count } of the older rotated files that cannot be read (pending_recovery_given_up). No round found a needed span in them, but they may have grown before the rotation. If a request stays pending, restore the files, join them with the later ones in order and import the result with art ingest copilot-otel.
 restored = Restored { $run } ({ $status })
 ended = Ended { $run } ({ $status }, wall={ $wall })
+ended-coverage =   Declared { $completeness }. Usage: { $measurement }
+coverage-unavailable = not checked, the dataset could not be projected
+measured-run = measured
+unmeasured-run = unmeasured, unknown rather than zero
+covered-by-ancestor = covered by the summary of ancestor Run { $run }
+answer-yes = yes
+answer-no = no
+readiness-title = Run { $run } before its end
+readiness-can-end = can end
+readiness-complete = can declare complete
+readiness-measurement = usage
+readiness-exact = exact
+readiness-lower-bound = lower bound
+readiness-unknown = unknown
+readiness-pending = pending
+readiness-pending-counts = { $requests } requests, { $tools } tools, { $stale } stale or unconfirmed ranges
+readiness-blockers = blockers
+readiness-confirm = for you to confirm
+readiness-suggested = suggested declaration
 cleared = Cleared pointer for already ended { $run } ({ $status }, wall={ $wall })
 empty-run-list = No runs found.
 run-id = RUN ID

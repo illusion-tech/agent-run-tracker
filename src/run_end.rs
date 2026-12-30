@@ -19,13 +19,14 @@ use agent_run_tracker::schema::{
     Provenance, RunStatus,
 };
 use agent_run_tracker::write::{DataRepo, RunOpen, RunRef, RunTxn, WriteError};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::{
     ActiveWrite, CliError, GlobalOpts, active_data_root, check_active_month, format_ms,
-    lock_active_run, now_ms, require_utf8_path, resolve_run_target,
+    lock_active_run, now_ms, require_utf8_path, resolve_run_target, run_readiness,
 };
 
+#[derive(Clone)]
 pub(super) struct Outcome {
     pub status: RunStatus,
     pub completeness: Completeness,
@@ -34,7 +35,8 @@ pub(super) struct Outcome {
 }
 
 pub(super) enum Action {
-    Finish(Outcome, Option<String>),
+    /// The outcome, the month and `--require-ready`.
+    Finish(Outcome, Option<String>, bool),
     ClearEnded(String),
 }
 
@@ -47,17 +49,37 @@ pub(super) struct Terminal {
     pub status: RunStatus,
     pub ended_at_ms: i64,
     pub wall_ms: u64,
+    completeness: Completeness,
+    gap_reason: Option<String>,
     tool_gaps: std::collections::BTreeMap<&'static str, usize>,
 }
 
 impl Terminal {
-    fn report(&self, cli: &GlobalOpts, id: &str, path: &Path, already_ended: bool) {
+    /// `coverage` is what the records prove after this command, apart from
+    /// the declaration, which never changes once saved.
+    fn report(
+        &self,
+        cli: &GlobalOpts,
+        id: &str,
+        path: &Path,
+        already_ended: bool,
+        coverage: Option<&Value>,
+    ) {
         if cli.json {
             let mut report = json!({
                 "ok": true, "run_id": id, "path": path, "status": self.status,
                 "ended_at_ms": self.ended_at_ms, "wall_time_ms": self.wall_ms,
                 "already_ended": already_ended,
+                "declaration": {
+                    "source": if already_ended { "existing" } else { "written" },
+                    "completeness": self.completeness,
+                    "gap_reason": self.gap_reason,
+                },
+                "coverage": coverage,
             });
+            if coverage.is_none() {
+                report["coverage_error"] = json!("projection_unavailable");
+            }
             if !self.tool_gaps.is_empty() {
                 report["tool_gaps"] = json!(self.tool_gaps);
             }
@@ -74,12 +96,29 @@ impl Terminal {
                     wall = format_ms(self.wall_ms)
                 )
             );
+            let measurement = coverage.map_or_else(
+                || cli.lang.text("coverage-unavailable"),
+                |c| run_readiness::measurement_text(cli, &c["measurement"]),
+            );
+            println!(
+                "{}",
+                msg!(
+                    cli.lang,
+                    "ended-coverage",
+                    completeness = match self.completeness {
+                        Completeness::Complete => "complete",
+                        Completeness::Partial => "partial",
+                        Completeness::Unknown => "unknown",
+                    },
+                    measurement = measurement
+                )
+            );
         }
     }
 }
 
 impl Outcome {
-    fn check_tools(&self, cli: &GlobalOpts, gaps: &[ToolGap]) -> Result<(), CliError> {
+    pub(super) fn check_tools(&self, cli: &GlobalOpts, gaps: &[ToolGap]) -> Result<(), CliError> {
         if !gaps.is_empty()
             && (self.completeness != Completeness::Partial
                 || !pending_state::names(
@@ -147,6 +186,8 @@ impl Outcome {
             status: self.status,
             ended_at_ms,
             wall_ms,
+            completeness: self.completeness,
+            gap_reason: self.gap_reason.clone(),
             tool_gaps: Default::default(),
         };
         let event = EventEnvelope {
@@ -190,6 +231,7 @@ pub(super) fn explicit(
     id: String,
     month: Option<String>,
     outcome: Outcome,
+    require_ready: bool,
 ) -> Result<(), CliError> {
     let target = resolve_run_target(cwd, cfg, cli, id, month)?;
     let active = load_active_run(cwd)
@@ -200,7 +242,7 @@ pub(super) fn explicit(
         cli,
         (&target.root, &target.repo, &target.month),
         &target.id,
-        Some(outcome),
+        Some((outcome, require_ready)),
         Pointer::Keep(active.as_ref()),
         current_git_dir(cwd).ok().as_deref(),
     )
@@ -231,9 +273,9 @@ pub(super) fn active(
             validate_year_month(&month).map_err(CliError::Validation)?;
             (None, month)
         }
-        Action::Finish(outcome, month) => {
+        Action::Finish(outcome, month, require_ready) => {
             check_active_month(&active, month.as_deref())?;
-            (Some(outcome), active.year_month.clone())
+            (Some((outcome, require_ready)), active.year_month.clone())
         }
     };
     let root = active_data_root(cwd, cli, &active, ActiveWrite::Finish)?;
@@ -260,7 +302,7 @@ fn finish(
     cli: &GlobalOpts,
     (root, repo, month): (&Path, &str, &str),
     id: &str,
-    outcome: Option<Outcome>,
+    outcome: Option<(Outcome, bool)>,
     pointer: Pointer<'_>,
     git_dir: Option<&Path>,
 ) -> Result<(), CliError> {
@@ -277,7 +319,8 @@ fn finish(
     if cli.json {
         require_utf8_path(&path, "Run 记录")?;
     }
-    let (started_at_ms, saved, unresolved) = recorded_lifecycle(&txn, id, &pointer)?;
+    let (started_at_ms, saved, unresolved) =
+        recorded_lifecycle(&path, txn.contents(), id, &pointer)?;
     let already_ended = saved.is_some();
     // Taken under the Run file lock, so a deferral that committed before it
     // is seen; never waited for, so the order against `finalize`, which
@@ -306,7 +349,7 @@ fn finish(
                     "{id} 已有 run_ended。如原工作树仍有匹配指针，请核对后用 art run clear-ended {id}"
                 ),|lang|msg!(lang,"exists-end",id=id))));
             }
-            if outcome.is_some_and(|o| o.status != saved.status) {
+            if outcome.is_some_and(|(o, _)| o.status != saved.status) {
                 let status = format!("{:?}", saved.status);
                 let message = cli.error_message(
                     format!("{id} 已有终态 {status}，与 --status 不符。核对后用 art run clear-ended {id} 清理指针"),
@@ -321,26 +364,36 @@ fn finish(
             saved
         }
         None => {
-            let outcome = outcome.ok_or_else(|| {
+            let (outcome, require_ready) = outcome.ok_or_else(|| {
                 cli.error_message(
                     format!("{id} 尚无 run_ended，保留活动指针"),
                     |lang| msg!(lang, "missing-end", id = id),
                 )
             })?;
-            if deferred_lock.is_some() && outcome.completeness == Completeness::Complete {
-                return Err(CliError::Validation(format!(
-                    "Run `{id}` 已推迟收尾，只有 art run finalize 能以 complete 结束它；请用 art run finalize --run {id}，或以 partial 或 unknown 结束 (deferred_run_needs_finalize)"
-                )));
+            let imports = match git_dir {
+                Some(dir) => pending_state::load(dir, id).map_err(CliError::Runtime)?,
+                None => Vec::new(),
+            };
+            let facts = run_readiness::Facts {
+                tools: &unresolved,
+                imports: &imports,
+                deferred: deferred_lock.is_some(),
+            };
+            let outcome = facts.admit(cli, id, outcome)?;
+            if require_ready {
+                // The locks held above keep imports of this Run out, so the
+                // projection reads exactly the records that the end closes.
+                let state = run_readiness::project(root, repo, id)?;
+                run_readiness::Readiness::new(id, &facts, &state, started_at_ms)
+                    .require(id, &outcome)?;
             }
-            outcome.check_tools(cli, &unresolved)?;
-            let outcome = super::check_pending_at_end(git_dir, id, outcome)?;
             let (terminal, event) = outcome.event(cli, id, started_at_ms, unresolved)?;
             txn.stage(&[event])?;
             terminal
         }
     };
     // 提交后仍持有锁，直到指针清理完成。
-    let _committed = txn.commit()?;
+    let committed = txn.commit()?;
     if let Pointer::Clear(tree, active) = pointer {
         if active.year_month != month {
             // 原始年月经验证只可能是 YYYY/MM 或 YYYY\\MM。两处都有文件时无法确认迁移。
@@ -398,7 +451,13 @@ fn finish(
     {
         eprintln!("{}", msg!(cli.lang, "notice", notice = err));
     }
-    terminal.report(cli, id, &path, already_ended);
+    // The end stands whether or not the dataset can be projected now.
+    drop(committed);
+    let coverage = (cli.json || !cli.quiet)
+        .then(|| run_readiness::project(root, repo, id).ok())
+        .flatten()
+        .map(|state| run_readiness::coverage(&state));
+    terminal.report(cli, id, &path, already_ended, coverage.as_ref());
     Ok(())
 }
 
@@ -407,7 +466,12 @@ pub(super) fn check_active_record(
     txn: &RunTxn<'_>,
     active: &ActiveRun,
 ) -> Result<Option<Terminal>, CliError> {
-    let (_, end, _) = recorded_lifecycle(txn, &active.run_id, &Pointer::Keep(Some(active)))?;
+    let (_, end, _) = recorded_lifecycle(
+        txn.path(),
+        txn.contents(),
+        &active.run_id,
+        &Pointer::Keep(Some(active)),
+    )?;
     Ok(end)
 }
 
@@ -420,7 +484,8 @@ pub(super) fn stage_end(
     id: &str,
     outcome: Outcome,
 ) -> Result<Terminal, CliError> {
-    let (started_at_ms, saved, unresolved) = recorded_lifecycle(txn, id, &Pointer::Keep(None))?;
+    let (started_at_ms, saved, unresolved) =
+        recorded_lifecycle(txn.path(), txn.contents(), id, &Pointer::Keep(None))?;
     if saved.is_some() {
         return Err(CliError::Validation(cli.error_message(
             format!(
@@ -435,8 +500,21 @@ pub(super) fn stage_end(
     Ok(terminal)
 }
 
+/// The start and the unresolved tool attempts of a Run file, read without
+/// its lock for a preflight.
+pub(super) fn recorded_start(
+    path: &Path,
+    contents: &str,
+    id: &str,
+    active: Option<&ActiveRun>,
+) -> Result<(i64, Vec<ToolGap>), CliError> {
+    let (start, _, gaps) = recorded_lifecycle(path, contents, id, &Pointer::Keep(active))?;
+    Ok((start, gaps))
+}
+
 fn recorded_lifecycle(
-    txn: &RunTxn<'_>,
+    path: &Path,
+    contents: &str,
     id: &str,
     pointer: &Pointer<'_>,
 ) -> Result<(i64, Option<Terminal>, Vec<ToolGap>), CliError> {
@@ -455,12 +533,11 @@ fn recorded_lifecycle(
     };
     let mut start_key = cli_key(ArtCliEvent::RunStarted);
     let end_key = cli_key(ArtCliEvent::RunEnded);
-    let path = txn.path();
     let mut start = None;
     let mut declared_root_runtime = None;
     let mut progress = agent_run_tracker::outcomes::ToolProgress::default();
     let mut end = None;
-    for (idx, line) in txn.contents().lines().enumerate() {
+    for (idx, line) in contents.lines().enumerate() {
         if line.trim().is_empty() {
             continue;
         }
@@ -535,6 +612,8 @@ fn recorded_lifecycle(
                     status,
                     ended_at_ms,
                     wall_ms: run_wall_time_ms,
+                    completeness: provenance.completeness,
+                    gap_reason: provenance.gap_reason,
                     tool_gaps: tool_gap_counts(&tool_gaps),
                 });
             }

@@ -17,6 +17,7 @@ mod registry;
 mod report;
 mod run_defer;
 mod run_end;
+mod run_readiness;
 mod run_registration;
 mod run_restore;
 mod task_fields;
@@ -490,6 +491,16 @@ enum RunCommand {
         known_wait_ms: Option<u64>,
         #[command(flatten)]
         target: RunSelection,
+        #[arg(long)]
+        require_ready: bool,
+    },
+
+    /// 只读预检当前（或指定）Run 的收尾条件、可声明的完整度和实际测量覆盖。
+    Readiness {
+        #[arg(long)]
+        run: Option<String>,
+        #[arg(long)]
+        year_month: Option<String>,
     },
 
     /// 推迟结束当前工作树的活动 Run：写下待收尾记录并释放指针，待会话停止写入后用 run finalize 收尾。
@@ -970,7 +981,7 @@ enum ReportCommand {
 
     /// 读取工作项内所有命中的 Run 明细。至少指定一个筛选条件，多条件取交集。
     #[command(group(clap::ArgGroup::new("selector")
-        .args(["run", "failed_or_cancelled", "incomplete"]).required(true).multiple(true)))]
+        .args(["run", "failed_or_cancelled", "incomplete", "unmeasured"]).required(true).multiple(true)))]
     Runs {
         task_id: String,
         #[arg(long, value_name = "RUN_ID")]
@@ -979,6 +990,8 @@ enum ReportCommand {
         failed_or_cancelled: bool,
         #[arg(long)]
         incomplete: bool,
+        #[arg(long)]
+        unmeasured: bool,
         #[arg(long)]
         db: Option<PathBuf>,
     },
@@ -2359,6 +2372,7 @@ fn handle_run(
             gap_reason,
             known_wait_ms,
             target,
+            require_ready,
         } => {
             let outcome = run_end::Outcome {
                 status: status.into(),
@@ -2376,15 +2390,19 @@ fn handle_run(
                 ));
             }
             if let Some(id) = target.run {
-                run_end::explicit(cwd, cfg, cli, id, target.year_month, outcome)
+                run_end::explicit(cwd, cfg, cli, id, target.year_month, outcome, require_ready)
             } else {
                 run_end::active(
                     cwd,
                     cli,
                     target.expect_run.as_deref(),
-                    run_end::Action::Finish(outcome, target.year_month),
+                    run_end::Action::Finish(outcome, target.year_month, require_ready),
                 )
             }
+        }
+
+        RunCommand::Readiness { run, year_month } => {
+            run_readiness::show(cwd, cfg, cli, run, year_month)
         }
 
         RunCommand::Restore {
@@ -3119,86 +3137,6 @@ struct SourceLog<'a> {
     counter_start: &'a str,
     source_anchor: Option<&'a str>,
     selection: Selection,
-}
-
-/// Check a new end of a Run against what the imports of this worktree left
-/// pending (`pending_state`), under the Run's file lock and the lock of its
-/// record. Pending model units or unconfirmed selections need an explicit
-/// missing-response declaration. A confirmed tool-only gap is separate.
-/// `uncollected_tail` needs everything pending to be the tail of its file,
-/// and brings `missing_response_records` with it, which releases that do not
-/// know the tail read as missing usage.
-fn check_pending_at_end(
-    git_dir: Option<&Path>,
-    run_id: &str,
-    mut outcome: run_end::Outcome,
-) -> Result<run_end::Outcome, CliError> {
-    let imports = match git_dir {
-        Some(dir) => pending_state::load(dir, run_id).map_err(CliError::Runtime)?,
-        None => Vec::new(),
-    };
-    let reasons = outcome.gap_reason.as_deref();
-    if pending_state::names_uncollected_tail(reasons) {
-        match pending_state::TailCheck::of(&imports) {
-            pending_state::TailCheck::Tail => {}
-            pending_state::TailCheck::Unrecorded => {
-                return Err(CliError::Validation(format!(
-                    "本工作树没有导入 Run `{run_id}` 的记录，无法核对 uncollected_tail (uncollected_tail_unrecorded)"
-                )));
-            }
-            pending_state::TailCheck::Unconfirmed(n) => {
-                return Err(CliError::Validation(format!(
-                    "Run `{run_id}` 有 `{n}` 个文件或区间的未完成记录未经确认或已过时，请重新导入这些区间后再核对 uncollected_tail (uncollected_tail_unconfirmed)"
-                )));
-            }
-            pending_state::TailCheck::NothingPending => {
-                return Err(CliError::Validation(format!(
-                    "Run `{run_id}` 最近一次导入的各文件与区间都没有未完成项，不必声明 uncollected_tail (uncollected_tail_nothing_pending)"
-                )));
-            }
-            pending_state::TailCheck::NotTail(n) => {
-                return Err(CliError::Validation(format!(
-                    "Run `{run_id}` 有 `{n}` 个区间的未完成项不只属于末条请求。仅工具待定时用 pending_tool_result，缺请求时用 missing_response_records (uncollected_tail_not_tail)"
-                )));
-            }
-        }
-        if !pending_state::names(reasons, pending_state::MISSING_RESPONSE_RECORDS) {
-            outcome.gap_reason = Some(match reasons {
-                Some(declared) => format!("{},{declared}", pending_state::MISSING_RESPONSE_RECORDS),
-                None => pending_state::MISSING_RESPONSE_RECORDS.to_owned(),
-            });
-        }
-    }
-    // A confirmed tail can contain a pending request and a pending tool.
-    // Keep both declarations even when no tool event is publishable yet.
-    let reasons = outcome.gap_reason.as_deref();
-    let missing = pending_state::names(reasons, pending_state::MISSING_RESPONSE_RECORDS);
-    let open = imports.iter().filter(|import| import.open()).count();
-    let models_open = imports.iter().any(|import| {
-        import.evidence != pending_state::Evidence::Confirmed || import.pending_requests > 0
-    });
-    let tools_open = imports.iter().any(|import| {
-        import.evidence == pending_state::Evidence::Confirmed && import.pending_tools > 0
-    });
-    let declared_tool = pending_state::names(reasons, pending_state::PENDING_TOOL_RESULT);
-    let unresolved = pending_state::names(reasons, pending_state::UNRESOLVED_TOOL_RESULTS);
-    if open > 0
-        && (outcome.completeness != Completeness::Partial
-            || (!missing && (models_open || !(declared_tool || unresolved))))
-    {
-        return Err(CliError::Validation(format!(
-            "Run `{run_id}` 最近一次导入在 `{open}` 个文件或区间留有未完成项或未经确认的记录。请重新导入，或以 --completeness partial 结束。仅工具待定时用 --gap-reason pending_tool_result，缺请求或证据未经确认时用 missing_response_records (pending_units_at_end)"
-        )));
-    }
-    // Keep this separate even if the same Run also has a scoped snapshot.
-    if tools_open && !declared_tool {
-        outcome.gap_reason = Some(format!(
-            "{},{}",
-            reasons.unwrap_or_default(),
-            pending_state::PENDING_TOOL_RESULT
-        ));
-    }
-    Ok(outcome)
 }
 
 /// The file and range of an import, as its pending record names them
@@ -5967,6 +5905,7 @@ fn handle_report(
             run,
             failed_or_cancelled,
             incomplete,
+            unmeasured,
             db,
         } => {
             let (store, _) = load_db_for_query(&data_repo, &repo, db.as_deref(), cfg)?;
@@ -5974,6 +5913,7 @@ fn handle_report(
                 run_id: run.as_deref(),
                 failed_or_cancelled,
                 incomplete,
+                unmeasured,
             };
             let report = store.filtered_run_details(&task_id, filter)?;
             output.print(&report, report::Text::runs)

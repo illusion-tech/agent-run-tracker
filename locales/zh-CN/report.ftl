@@ -1,6 +1,7 @@
 unknown = 未知
 label-metrics = 指标完整度
 label-original-end = 原始收尾
+label-measurement = 用量依据
 label-model-sample = 模型样本
 metric-exact = 精确
 metric-lower-bound = 下界

@@ -34,6 +34,17 @@ are described on their GitHub Release pages.
 - **Count Claude Code compactions in T3 imports** (#198). Supply the
   session's compaction log to count each call that a launch encloses.
   `missing_compactions` shows the ones that remain unattributed.
+- **Check a Run before you end it** (#201). `art run readiness` says,
+  without writing, whether the Run can end, whether its evidence supports
+  `complete`, which metrics are exact, lower bounds or unknown, and what
+  you still have to confirm. It tells measured zero usage from a Run that
+  was never measured and from a child that an ancestor's summary covers.
+- **Refuse an end that hides a known gap** (#201). `art run end
+  --require-ready` applies the same check under the lock of the Run. The
+  receipt now shows the declaration as saved, whether it was reused, and
+  the current coverage.
+- **Find unmeasured Runs** (#201). `art report runs <TASK_ID>
+  --unmeasured` lists them even if they declared `complete`.
 
 ### Upgrading
 
@@ -62,6 +73,12 @@ are described on their GitHub Release pages.
   Claude Code compaction claimed by two Runs, even when one copy came
   through T3. Validate combined datasets before rebuilding and resolve
   conflicting claims before publication. Valid data needs no migration.
+- `art run end` still declares `complete` by default, even for a Run
+  without usage. Add `--require-ready` to new automation. Record formats
+  and validation are unchanged by this check.
+- The JSON receipts of `art run end` and `art run clear-ended` gain
+  `declaration` and `coverage`, and the rows of `art report runs` gain
+  `measurement`. Rust callers must supply `RunFilter::unmeasured`.
 
 ## 0.12.1
 
