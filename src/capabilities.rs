@@ -481,7 +481,8 @@ pub(super) fn execute(
                     value["guarded_import"]["turn_evidence"] = json!({
                         "source": "t3_thread_read", "schema_version": hosted::turn::SCHEMA_VERSION,
                         "stdin": true, "bounds": "native_turn_or_active_prefix",
-                        "runtime_version": "0.180.0","compatible_numbered_records": hosted::turn::NUMBERED_VERSIONS,"interrupted_prefix":true
+                        "runtime_version": "0.180.0","compatible_numbered_records": hosted::turn::NUMBERED_VERSIONS,"interrupted_prefix":true,
+                        "late_command_completion":true
                     });
                 }
                 value["integration"] = json!(match s.source {

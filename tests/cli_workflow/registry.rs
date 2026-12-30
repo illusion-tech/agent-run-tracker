@@ -380,6 +380,10 @@ fn runtime_discovery_and_host_capabilities_are_separate_offline_checks() {
                 source["guarded_import"]["turn_evidence"]["source"],
                 "t3_thread_read"
             );
+            assert_eq!(
+                source["guarded_import"]["turn_evidence"]["late_command_completion"],
+                true
+            );
         } else {
             assert!(source["guarded_import"].get("native_tools").is_none());
             assert!(

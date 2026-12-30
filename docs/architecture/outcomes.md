@@ -88,6 +88,16 @@ The CLI derives the ordered request witnesses from that turn and uses
 the usual member and position checks. A [closed intervening root](../sources/codex_desktop_jsonl.md#earlier-disconnects)
 can establish separation from an earlier interrupted turn. This check
 creates no claim or end event for either earlier turn.
+
+A [verified command completion](../sources/codex_desktop_jsonl.md#late-command-completions)
+can contribute a `tool_result` after the root closes. It uses the
+attempt at the original invocation. Its arrival changes neither the
+turn window nor the request witnesses. The outcome participates in
+the guarded preview and confirmation alongside other tool evidence.
+When the local T3 command identifies a nested process without an outer
+call match, only the private selection and preview retain that evidence.
+The process exit cannot settle any script attempt.
+
 The public `codex_turn` observation
 references its first bound request and the ordered list of all root
 requests in the selection. It stores derived host Run and

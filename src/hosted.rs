@@ -550,20 +550,21 @@ impl Guard {
         Ok(guard)
     }
 
-    pub fn codex_usage(&self) -> CodexUsage {
+    pub fn codex_usage(&self) -> CodexUsage<'_> {
         let l = &self.launch;
         let Some(thread) = &l.thread_id else {
             return CodexUsage::Project;
         };
         let instance = observations::instance(&l.runtime_id, &l.instance_id);
-        CodexUsage::Hosted(codex::HostedScope {
+        let scope = codex::HostedScope {
             scope: agent_run_tracker::outcomes::scope(
                 &instance,
                 &PublicAnchor::derive(CODEX_DESKTOP, &l.session_id),
                 &PublicAnchor::derive(CODEX_DESKTOP, thread),
             ),
             log: l.history.as_ref().map(|b| b.history(&instance, l.from).log),
-        })
+        };
+        CodexUsage::Hosted(scope, l.turn.as_ref().map_or(&[], |turn| &turn.commands))
     }
 
     fn refresh(
