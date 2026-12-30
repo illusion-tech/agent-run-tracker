@@ -4547,7 +4547,8 @@ and `kind: "validation"` with codes such as `missing_argument`,
 `argument_conflict` and `invalid_value`. An idle `run end` exits `1` with
 `no_active_run`. A Run without a linked work item exits `2` with
 `run_without_work_item`. A failed dataset check retains the validation
-receipt and can also list recognized `violation_codes`.
+receipt and can also list recognized `violation_codes`, including baseline
+changes such as `run_record_rewritten` and `run_file_removed`.
 
 For malformed selectors, `run restore` reports `invalid_run_id` (including
 an invalid parent) or `invalid_year_month`. An invalid `run list --task`
@@ -4555,8 +4556,12 @@ reports `invalid_work_item`. When the selected record is missing, `run end`
 and `run readiness` report `run_not_found`. Check the dataset, ID and month.
 An existing lock refusal keeps its own code. Source checks can return
 specific reasons such as `unsupported_mcode_log`, `unsupported_session_events`
-or `missing_source_anchor`. The [defer refusals](#defer-the-end) also carry
-their rule in `code`.
+or `missing_source_anchor`. A missing hosted selection reports
+`unverified_host_selection`. An ambiguous Copilot archive reports
+`copilot_ambiguous_session`. An unsupported event version returns
+`unsupported_schema_version` both on append (validation, exit 2) and on
+`sync rebuild` (runtime, exit 1). The [defer refusals](#defer-the-end)
+also carry their rule in `code`.
 
 | `retry` | Caller action | Example code |
 | --- | --- | --- |

@@ -102,6 +102,17 @@ pub(super) fn rule(message: &str) -> Option<&'static str> {
     [
         "invalid_datasets",
         "dataset_undeclared",
+        "datasets_changed",
+        "run_file_removed",
+        "record_file_removed",
+        "run_record_rewritten",
+        "layout_differs",
+        "late_run_registration",
+        "late_root_declaration",
+        "unsupported_schema_version",
+        "invalid_root_declaration",
+        "conflicting_host_binding",
+        "unverified_host_selection",
         "work_item_elsewhere",
         "run_without_work_item",
         "run_recorded_elsewhere",
@@ -135,6 +146,7 @@ pub(super) fn rule(message: &str) -> Option<&'static str> {
         "finalize_unstable",
         "copilot_hook_no_calls",
         "copilot_session_owner_conflict",
+        "copilot_ambiguous_session",
         "uncollected_tail_not_partial",
         "uncollected_tail_unrecorded",
         "uncollected_tail_unconfirmed",
@@ -224,6 +236,20 @@ pub(super) fn rule(message: &str) -> Option<&'static str> {
 }
 
 impl CliError {
+    // Reading existing records through the store is a runtime operation.
+    // Only these known record errors can also occur when appending to a Run.
+    pub(super) fn projection(message: String) -> Self {
+        match rule(&message) {
+            Some(
+                code @ ("unsupported_schema_version"
+                | "invalid_root_declaration"
+                | "conflicting_host_binding"
+                | "late_run_registration"),
+            ) => Self::Runtime(message).coded(code),
+            _ => Self::Runtime(message),
+        }
+    }
+
     pub(super) fn invalid_run_id(message: String) -> Self {
         Self::Validation(message).coded("invalid_run_id")
     }

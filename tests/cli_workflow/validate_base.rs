@@ -161,6 +161,9 @@ fn fails(out: Output, expected: &[(&str, &str)]) -> Vec<String> {
     assert_eq!(out.status.code(), Some(2), "{out:?}");
     let report: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(report["ok"], false);
+    let diag: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(diag["code"], "validation_failed");
+    let codes = diag["violation_codes"].as_array().unwrap();
     let errors: Vec<String> = report["errors"]
         .as_array()
         .unwrap()
@@ -168,6 +171,7 @@ fn fails(out: Output, expected: &[(&str, &str)]) -> Vec<String> {
         .map(|e| e.as_str().unwrap().to_owned())
         .collect();
     for (file, code) in expected {
+        assert!(codes.contains(&json!(code)), "{code} not in {codes:?}");
         assert!(
             errors
                 .iter()

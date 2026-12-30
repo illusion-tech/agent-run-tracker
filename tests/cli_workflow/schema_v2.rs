@@ -147,8 +147,14 @@ fn v1_run_files_are_rejected_before_append_and_rebuild() {
     assert_eq!(fs::read_to_string(&path).unwrap(), v1);
 
     let rebuild = env.art("demo", &["sync", "rebuild", "--db", "cache.sqlite"]);
-    assert!(!rebuild.status.success(), "{rebuild:?}");
+    assert_eq!(rebuild.status.code(), Some(1), "{rebuild:?}");
     assert!(String::from_utf8_lossy(&rebuild.stderr).contains("unsupported_schema_version"));
+    for (failure, kind) in [(&out, "validation"), (&rebuild, "runtime")] {
+        let diag = error(failure);
+        assert_eq!(diag["kind"], kind);
+        assert_eq!(diag["code"], "unsupported_schema_version");
+        assert_eq!(diag["retry"], "never");
+    }
 }
 
 #[test]
