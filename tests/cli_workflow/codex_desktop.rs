@@ -2,6 +2,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Output;
 
+use agent_run_tracker::adapters::codex::DesktopFilter;
 use serde_json::Value;
 
 use super::{init_empty_repo, run_art, temp_dir};
@@ -1969,7 +1970,55 @@ fn import_ordinals(test: &Desktop, first: usize, last: usize) -> Output {
     ))
 }
 
+/// Continue a single-source, snapshot-only Run started and seeded by the CLI.
+/// Reopen the actual file and the writer for each step, including no-op replays.
+fn append_snapshot(test: &Desktop, producer: &str, filter: DesktopFilter) -> u64 {
+    use agent_run_tracker::adapters::codex::read_codex_for_import;
+    use agent_run_tracker::write::{DataRepo, RunOpen, RunRef};
+
+    let target = RunRef {
+        repo: "demo",
+        month: test
+            .run
+            .parent()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        run_id: test.run.file_stem().unwrap().to_str().unwrap(),
+    };
+    let source = fs::read(test.root.join("private.jsonl")).unwrap();
+    let (mut events, mut diagnostics) = read_codex_for_import(
+        target.run_id,
+        None,
+        producer,
+        Some("private"),
+        "0",
+        source.as_slice(),
+        &filter,
+    )
+    .unwrap();
+    let data = DataRepo::new(test.root.join("data"));
+    let mut txn = data.begin(target, RunOpen::Existing).unwrap();
+    let usage = diagnostics
+        .prepare_desktop_usage(&filter, target.run_id, txn.contents(), &mut events)
+        .unwrap();
+    events.extend(usage);
+    txn.stage(&events).unwrap();
+    txn.commit().unwrap().report().written as u64
+}
+
+enum Replay {
+    Cli,
+    Snapshots,
+}
+
 fn assert_import_equivalence(source: &str, first: usize, last: usize) -> Value {
+    check_imports(source, first, last, Replay::Cli)
+}
+
+fn check_imports(source: &str, first: usize, last: usize, replay: Replay) -> Value {
     use agent_run_tracker::store::TelemetryDb;
 
     let lines: Vec<_> = source.lines().collect();
@@ -2008,22 +2057,37 @@ fn assert_import_equivalence(source: &str, first: usize, last: usize) -> Value {
                 let retry = import_ordinals(&test, first, cut);
                 assert!(retry.status.success(), "{retry:?}");
             }
-            let end = match mode {
-                "grow" => import_ordinals(&test, first, last),
-                "reverse-split" => import_ordinals(&test, first, cut),
-                _ => import_ordinals(&test, cut + 1, last),
+            // For every ordering, finish the first cut and any rejected prefix via the CLI.
+            let seed =
+                (matches!(replay, Replay::Snapshots) && cut != first && initial.status.success())
+                    .then(|| serde_json::from_slice::<Value>(&initial.stdout).unwrap());
+            let import = |from: usize, to: usize| {
+                if let Some(seed) = &seed {
+                    let filter = DesktopFilter {
+                        from_ordinal: Some(from as u64),
+                        to_ordinal: Some(to as u64),
+                        finalize: false,
+                    };
+                    return append_snapshot(&test, seed["producer_id"].as_str().unwrap(), filter);
+                }
+                let out = import_ordinals(&test, from, to);
+                assert!(
+                    out.status.success(),
+                    "{first}..={last} at {cut} {mode}: {out:?}"
+                );
+                serde_json::from_slice::<Value>(&out.stdout).unwrap()["events_written"]
+                    .as_u64()
+                    .unwrap()
             };
-            assert!(
-                end.status.success(),
-                "{first}..={last} at {cut} {mode}: {end:?}"
-            );
-            assert!(fs::read(&test.run).unwrap().starts_with(&old));
-            let retry = import_ordinals(&test, first, last);
-            assert!(retry.status.success(), "{retry:?}");
-            assert_eq!(
-                serde_json::from_slice::<Value>(&retry.stdout).unwrap()["events_written"],
-                0
-            );
+            match mode {
+                "grow" => import(first, last),
+                "reverse-split" => import(first, cut),
+                _ => import(cut + 1, last),
+            };
+            let after = fs::read(&test.run).unwrap();
+            assert!(after.starts_with(&old));
+            assert_eq!(import(first, last), 0, "{first}..={last} at {cut} {mode}");
+            assert_eq!(fs::read(&test.run).unwrap(), after);
             let mut admitted = Vec::new();
             for event in test
                 .events()
@@ -2137,12 +2201,12 @@ fn exact_subsets_bound_partial_parents_across_all_cuts_and_growth() {
             ),
         ]
         .join("\n");
-        let result = assert_import_equivalence(&source, 0, 2);
+        let result = check_imports(&source, 0, 2, Replay::Snapshots);
         assert_eq!(result[subset], 8, "{subset}");
         assert_eq!(result[observed], 8, "{observed}");
         assert!(result[parent].is_null(), "{parent}");
 
-        let widened = assert_import_equivalence(&source, 0, 3);
+        let widened = check_imports(&source, 0, 3, Replay::Snapshots);
         assert_eq!(widened[observed], 8, "{observed}");
         assert!(widened[parent].is_null(), "{parent}");
         assert!(widened[subset].is_null(), "{subset}");
@@ -2168,13 +2232,29 @@ fn growing_snapshot_replay_does_not_copy_previous_credits() {
     let one_shot = Desktop::new();
     let mut source = fs::File::create(growing.root.join("private.jsonl")).unwrap();
     let mut sizes = Vec::new();
+    let mut producer: Option<String> = None;
     for count in 1..=128 {
         writeln!(source, "{}", serde_json::json!({
             "ordinal":count - 1, "type":"event_msg",
             "payload":{"type":"token_count", "info":{"total_token_usage":{"input_tokens":count,"output_tokens":count}}},
         })).unwrap();
-        assert_eq!(growing.json(IMPORT)["events_written"], 1);
-        if [32, 64, 128].contains(&count) {
+        // The CLI must be able to continue the writer's history at every size check.
+        let checkpoint = [32, 64, 128].contains(&count);
+        if let Some(id) = &producer
+            && !checkpoint
+        {
+            assert_eq!(
+                append_snapshot(&growing, id, DesktopFilter::default()),
+                1,
+                "{count}"
+            );
+        } else {
+            let import = growing.json(IMPORT);
+            assert_eq!(import["events_written"], 1);
+            let id = import["producer_id"].as_str().unwrap();
+            assert_eq!(producer.get_or_insert_with(|| id.to_owned()), id);
+        }
+        if checkpoint {
             let revisions: Vec<_> = growing
                 .events()
                 .into_iter()
