@@ -1,5 +1,175 @@
 //! Combinations of lifecycle events, launch evidence and local checkpoints.
 use super::*;
+use crate::active_run::with_readonly;
+
+fn check_failed_append(
+    w: &Workspace,
+    id: &str,
+    code: &str,
+    submit: impl Fn(Option<&str>) -> Output,
+) {
+    let file = w.runs().join(format!("{id}.jsonl"));
+    let original = fs::read(&file).unwrap();
+    let dry = success(submit(None));
+    let out = with_readonly(&file, || submit(dry["selection"].as_str()));
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    let err = failure(out);
+    assert_eq!(fs::read(&file).unwrap(), original);
+    let state = progress(w, id);
+    assert_eq!(state["in_flight"]["committed"], 0);
+    assert!(state["in_flight"]["prepared"].is_object());
+    assert_eq!(state["next"], "checkpoint_replay_required");
+    assert_eq!(err["outcome"], "partial", "{err}");
+    assert_eq!(err["retry"], "verify_target");
+    assert_eq!(err["code"], code);
+    assert_eq!(err["steps"]["intent"], "completed");
+    assert_eq!(err["steps"]["records"], "failed");
+    assert_eq!(err["steps"]["checkpoint"], "not_started");
+    assert!(!err.to_string().contains(id));
+    let end = || {
+        w.run(
+            &w.tree,
+            &[
+                "end",
+                "--status",
+                "succeeded",
+                "--checkpoint-source",
+                FILES[0],
+            ],
+        )
+    };
+    assert_eq!(failure(end())["code"], "run_not_ready");
+    assert_eq!(
+        failure(submit(dry["selection"].as_str()))["code"],
+        "stale_selection"
+    );
+    let recover = || {
+        let p = success(submit(None));
+        success(submit(p["selection"].as_str()))
+    };
+    assert!(recover()["events_written"].as_u64().unwrap() > 0);
+    let durable = fs::read(&file).unwrap();
+    assert_eq!(recover()["events_written"], 0);
+    assert_eq!(fs::read(&file).unwrap(), durable);
+    assert!(progress(w, id)["in_flight"].is_null());
+    success(end());
+    let report = compare(w);
+    assert_eq!(report["requests"], 1);
+    assert_eq!(report["total"], 400);
+}
+
+#[test]
+fn readonly_desktop_run_reports_intent_and_recovers_once() {
+    let (w, id) = direct("checkpoint-readonly-direct");
+    fs::write(w.tree.join(FILES[0]), timed(1)).unwrap();
+    // The same failure without an intent must remain an ordinary failure.
+    let plain = success(desktop(&w, &id, "4", &[], None));
+    let file = w.runs().join(format!("{id}.jsonl"));
+    let err = failure(with_readonly(&file, || {
+        desktop(&w, &id, "4", &[], plain["selection"].as_str())
+    }));
+    assert_eq!(err["outcome"], "failed");
+    assert_eq!(err["steps"], json!({}));
+    assert!(progress(&w, &id).is_null());
+    check_failed_append(&w, &id, "runtime_error", |key| {
+        desktop(&w, &id, "4", &["--checkpoint", "1", "4"], key)
+    });
+}
+
+#[test]
+fn readonly_t3_run_reports_intent_and_recovers_once() {
+    let (w, id) = started("checkpoint-readonly-timeline");
+    fs::write(w.tree.join(FILES[0]), history(1)).unwrap();
+    let plan = window(&id, 1, 1);
+    check_failed_append(&w, &id, "runtime_error", |key| {
+        t3(
+            &w,
+            std::slice::from_ref(&id),
+            &plan,
+            &FILES[..1],
+            Some(("1", "1")),
+            key,
+        )
+    });
+}
+
+#[test]
+fn readonly_t3_page_run_preserves_safe_code_and_recovers_once() {
+    let (w, id) = started("checkpoint-readonly-pages");
+    fs::write(w.tree.join(FILES[0]), history(1)).unwrap();
+    check_failed_append(&w, &id, "host_write_failed", |key| {
+        checkpoint_page(&w, &id, 1, 1, 1, "1", key)
+    });
+}
+
+#[test]
+fn readonly_second_t3_owner_counts_only_the_verified_append() {
+    let (w, first) = started("checkpoint-readonly-second");
+    let (_, second) = another(&w, "second", "one");
+    let ids = [first, second];
+    let mut plan = window(&ids[0], 1, 2);
+    plan["recentRuns"][1]["fileIndex"] = json!(1);
+    for (i, file) in FILES[..2].iter().enumerate() {
+        fs::write(w.tree.join(file), timed(i + 1)).unwrap();
+    }
+    let submit = |key| t3(&w, &ids, &plan, &FILES[..2], Some(("1", "2")), key);
+    let preview = success(submit(None));
+    let before = snapshot(&w, &ids);
+    let file = w.runs().join(format!("{}.jsonl", ids[1]));
+    let err = failure(with_readonly(&file, || {
+        submit(preview["selection"].as_str())
+    }));
+    let after = snapshot(&w, &ids);
+    assert_eq!(after[1], before[1]);
+    let written = after[0].lines().count() - before[0].lines().count();
+    assert!(written > 0);
+    assert_eq!(err["events_written"], written);
+    assert_eq!(err["retry"], "verify_target");
+    assert_eq!(err["outcome"], "partial");
+    assert_eq!(err["steps"]["records"], "failed");
+    assert_eq!(err["steps"]["targets"]["completed"], 1);
+    assert_eq!(progress(&w, &ids[1])["in_flight"]["committed"], 1);
+    import(&w, &ids, &plan, &FILES[..2], "2");
+    assert_eq!(snapshot(&w, &ids)[0], after[0]);
+    assert_eq!(
+        import(&w, &ids, &plan, &FILES[..2], "2")["events_written"],
+        0
+    );
+}
+
+#[test]
+fn readonly_journal_rejects_intent_before_records() {
+    let (w, id) = direct("checkpoint-readonly-intent");
+    fs::write(w.tree.join(FILES[0]), timed(1)).unwrap();
+    let bounds = ["--checkpoint", "1", "4"];
+    ingest_direct(&w, &id, "4", &bounds);
+    let submit = |key| desktop(&w, &id, "4", &bounds, key);
+    let preview = success(submit(None));
+    let journal = fs::read_dir(w.data.join(".art/checkpoints"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let before = fs::read(&journal).unwrap();
+    let err = failure(with_readonly(&journal, || {
+        submit(preview["selection"].as_str())
+    }));
+    assert_eq!(fs::read(&journal).unwrap(), before);
+    assert_eq!(err["code"], "checkpoint_unavailable");
+    assert_eq!(err["outcome"], "failed");
+    assert_eq!(err["retry"], "verify_target");
+    assert_eq!(
+        err["steps"],
+        json!({"intent":"failed","records":"not_started","checkpoint":"not_started"})
+    );
+    assert!(progress(&w, &id)["in_flight"].is_null());
+    assert_eq!(
+        success(submit(preview["selection"].as_str()))["events_written"],
+        0
+    );
+}
 
 fn import(w: &Workspace, runs: &[String], plan: &Value, files: &[&str], last: &str) -> Value {
     let submit = |token: Option<&str>| t3(w, runs, plan, files, Some(("1", last)), token);

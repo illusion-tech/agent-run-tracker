@@ -17,6 +17,11 @@ itself is verified. Uncheckpointed Runs keep the existing end rules.
 An ended T3 owner may replay its recorded segment. A previous partial
 declaration and its gap reasons remain in the public records even
 after a late import resolves a local checkpoint gap.
+Check `steps.intent` on a failed checkpointed write. A saved intent
+can require recovery even when the Run file is unchanged. Handle
+`partial` and `unknown` with `verify_target`. Event totals may be absent
+when ART cannot verify an append.
+
 Check `sources[].checkpoint.verified_prefix_replay` before resuming
 with only the remaining T3 segments. Check
 `sources[].checkpoint.resume_after_interruption` before previewing a

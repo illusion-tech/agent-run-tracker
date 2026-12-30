@@ -373,6 +373,10 @@ a complete declaration. A record with no turn ID needs exactly one
 open turn. A late tool outcome may still settle a selected
 call when its range is replayed. T3 uses its own verified launch boundaries.
 
+If ART saved the intent but could not append to the Run, keep the
+authorized Desktop file and the original bounds. Check the Run and
+`art run checkpoints` before previewing the same batch again.
+
 ### Requests
 
 - **Tokens**: input includes cache reads and writes, and output includes

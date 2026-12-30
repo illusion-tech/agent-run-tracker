@@ -1772,8 +1772,13 @@ readiness. It cannot change an existing end or give an ended Run a
 new launch. A Code Mode wait that returned a running status counts as
 a resolved poll. The script itself still needs a terminal result.
 
-After an interruption, check that the writer has stopped and preview
-the batch again. When `sources[].checkpoint.verified_prefix_replay` is
+After an interruption, check that the writer has stopped. If ART reports
+`partial` or `unknown`, inspect `art run checkpoints --run "$id"` and
+the affected Run before writing again. Even a read-only Run file can
+leave an `in_flight` intent. Check file access, preserve the journal
+and [verify the failed step](#json-streams-and-failures).
+Preview the batch again and review the new selection.
+When `sources[].checkpoint.verified_prefix_replay` is
 true, you may omit leading T3 segments if ART verifies their committed
 Run prefixes. Keep every remaining segment in its original order,
 including any ended owners. For example, if A covered 1–5 and B was
@@ -5072,10 +5077,19 @@ verification. Partial results can also contain unknown steps. Both partial
 and unknown outcomes require `verify_target`. A named step may be
 `not_started`, `completed`, `already_done`, `failed` or `unknown`. For a T3
 batch, `steps.targets` gives the completed count, zero-based `failed_index`
-and remaining `not_started` count. If a Run commit succeeds and the
-checkpoint update fails, the outcome is `partial`. The receipt reports
-`steps.records` as `completed` or `already_done` and `steps.checkpoint`
-as `failed`. The event and duplicate counts include that Run as well as
-earlier targets. A missing step or an empty object gives
-no assurance of rollback. Stop automatic writes for an unknown version,
+and remaining `not_started` count.
+
+For checkpointed imports, the intent precedes the Run write and the
+checkpoint confirmation follows it. Inspect the steps for the affected Run.
+
+| Failure | What ART can verify |
+| --- | --- |
+| Saving the intent | `steps.intent` is `failed` if the journal is unchanged, `completed` if the new intent is present, or `unknown` if neither is proven. Both later steps are `not_started`. |
+| Writing Run records | The saved intent gives `partial` and `verify_target`. `steps.intent` is `completed`, `steps.records` is `failed` if the original bytes are intact or `unknown` otherwise, and `steps.checkpoint` is `not_started`. |
+| Confirming the checkpoint | The outcome is `partial`. `steps.records` is `completed` or `already_done` and `steps.checkpoint` is `failed`. Counts include the committed Run and earlier targets. |
+
+If the record step is unknown, ART omits the event and duplicate totals
+for the batch. A missing count cannot establish zero writes.
+A missing step or an empty object gives no assurance of rollback.
+Stop automatic writes for an unknown version,
 unrecognized guidance, or a missing or malformed diagnostic.

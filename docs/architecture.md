@@ -2339,6 +2339,13 @@ leaves the earlier state available. Replaying the interrupted batch uses
 the original owners and normal event deduplication, including when a Run
 committed just before the process exited. A matching JSONL prefix proves
 that a prepared segment reached the Run, even if its confirmation failed.
+
+On an intent write error, ART compares the verified journal with its
+original and proposed versions. The owner index alone cannot prove
+an intent. Once ART saves an intent, a failed Run commit checks the
+original bytes under both locks. A change or read error leaves the
+record step unknown. The writer retains the intent for recovery.
+
 Before resuming or declaring a
 complete end, ART checks that each owner's JSONL still contains its
 committed prefix and that later task links stay within scope. Other

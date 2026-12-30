@@ -642,6 +642,24 @@ impl<'r> RunTxn<'r> {
     /// # Errors
     /// Fails when the Run file changed or cannot be written.
     pub fn commit(self) -> Result<Committed<'r>, WriteError> {
+        self.commit_with_error(|err, _| err)
+    }
+
+    /// Like [`Self::commit`], but let the caller inspect the locked Run on
+    /// failure. A journaled writer must check the original bytes before
+    /// another transaction can change them.
+    ///
+    /// # Errors
+    /// Maps a commit failure through `on_error` before releasing either lock.
+    pub fn commit_with_error<E>(
+        self,
+        on_error: impl FnOnce(WriteError, &Self) -> E,
+    ) -> Result<Committed<'r>, E> {
+        let report = self.write_staged().map_err(|err| on_error(err, &self))?;
+        Ok(Committed { _txn: self, report })
+    }
+
+    fn write_staged(&self) -> Result<CommitReport, WriteError> {
         let open = &self.run;
         let tail = self.encoded_tail()?;
         let creates = !open.existed && (!tail.is_empty() || open.mode == RunOpen::Create);
@@ -652,13 +670,12 @@ impl<'r> RunTxn<'r> {
         } else if creates {
             replace_verified(&open.path, &tail, None).map_err(runtime)?;
         }
-        let report = CommitReport {
+        Ok(CommitReport {
             path: open.path.clone(),
             created: creates,
             written: open.staged.len(),
             skipped_duplicates: open.skipped,
-        };
-        Ok(Committed { _txn: self, report })
+        })
     }
 }
 

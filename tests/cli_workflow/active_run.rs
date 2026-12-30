@@ -23,6 +23,16 @@ mod registration;
 
 const MONTH: &str = "2026-12";
 
+fn with_readonly<T>(file: &Path, f: impl FnOnce() -> T) -> T {
+    let saved = fs::metadata(file).unwrap().permissions();
+    let mut readonly = saved.clone();
+    readonly.set_readonly(true);
+    fs::set_permissions(file, readonly).unwrap();
+    let result = f();
+    fs::set_permissions(file, saved).unwrap();
+    result
+}
+
 struct Workspace {
     root: PathBuf,
     tree: PathBuf,

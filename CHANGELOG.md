@@ -20,7 +20,9 @@ are described on their GitHub Release pages.
   expire, ART keeps verified results and pending tools. You can preview
   a window after the entire interrupted batch. ART lists any unwritten
   segments for later collection and blocks a complete end until they
-  are accounted for.
+  are accounted for. If the Run write fails after ART saves the intent,
+  the diagnostic reports `partial` and `verify_target`. Check the Run and
+  `art run checkpoints` before previewing the batch again.
 
 - **Release a Run without inventing a task** (#207). Preview and confirm
   `run shelve` or `run abandon`, verify private receipts with `run drafts`

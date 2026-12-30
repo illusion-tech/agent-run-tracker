@@ -103,6 +103,10 @@ pub(super) fn load_for_run(
 }
 
 pub(super) fn load(path: &Path, cli: &GlobalOpts) -> Result<Book, CliError> {
+    load_verified(path, cli).map(|(book, _)| book)
+}
+
+fn load_verified(path: &Path, cli: &GlobalOpts) -> Result<(Book, String), CliError> {
     let invalid = || error(cli, "checkpoint_unavailable");
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
@@ -110,7 +114,9 @@ pub(super) fn load(path: &Path, cli: &GlobalOpts) -> Result<Book, CliError> {
             if e.kind() == std::io::ErrorKind::NotFound
                 && matches!(owner_path(path).try_exists(), Ok(false)) =>
         {
-            return Ok(Book::default());
+            let book = Book::default();
+            let checksum = digest(&book);
+            return Ok((book, checksum));
         }
         Err(_) => return Err(invalid()),
     };
@@ -118,7 +124,7 @@ pub(super) fn load(path: &Path, cli: &GlobalOpts) -> Result<Book, CliError> {
     if envelope.schema_version != SCHEMA_VERSION || envelope.digest != digest(&envelope.book) {
         return Err(invalid());
     }
-    Ok(envelope.book)
+    Ok((envelope.book, envelope.digest))
 }
 
 impl Book {
@@ -427,7 +433,7 @@ impl Batch<'_> {
         held: &str,
         expected: Stamp,
     ) -> Result<Pending<'_>, CliError> {
-        let mut book = load(&self.path, self.cli)?;
+        let (mut book, original) = load_verified(&self.path, self.cli)?;
         let entry = book.entry(&self.scope, &self.window, self.cli)?;
         let segment = self
             .window
@@ -460,15 +466,46 @@ impl Batch<'_> {
             .filter(|i| i.committed == index && i.window == self.window)
             .ok_or_else(|| error(self.cli, "checkpoint_replay_required"))?;
         intent.prepared = Some(expected);
-        if index == 0 {
-            book.save_owners(&self.path, self.cli)?;
-        }
-        book.save(&self.path, self.cli)?;
+        let persist = || {
+            if index == 0 {
+                book.save_owners(&self.path, self.cli)?;
+            }
+            book.save(&self.path, self.cli)
+        };
+        persist().map_err(|err| self.intent_failure(err, &original, &book))?;
         Ok(Pending { batch: self, book })
+    }
+
+    fn intent_failure(&self, err: CliError, original: &str, proposed: &Book) -> CliError {
+        // An empty journal and the conservative owner index alone never
+        // establish an intent. Only a validated journal can prove the write.
+        let (intent, outcome) = match load_verified(&self.path, self.cli) {
+            Ok((_, hash)) if hash == original => ("failed", "failed"),
+            Ok((_, hash)) if hash == digest(proposed) => ("completed", "partial"),
+            _ => ("unknown", "unknown"),
+        };
+        err.details(json!({
+            "outcome":outcome,
+            "steps":{"intent":intent,"records":"not_started","checkpoint":"not_started"}
+        }))
     }
 }
 
 impl Pending<'_> {
+    /// The intent is durable. Do not infer the number of appended events
+    /// from a failed filesystem call, or include the Run path in a receipt.
+    pub(crate) fn records_failed(&self, unchanged: bool) -> CliError {
+        CliError::Runtime(self.batch.cli.error_text(
+            "checkpoint-records-failed",
+            "检查点已保存写入意图，Run 写入未确认。请核对文件权限，查看 art run checkpoints 后重新预览原绑定批次。",
+        ))
+        .details(json!({
+            "outcome":"partial",
+            "steps":{"intent":"completed","records":if unchanged {"failed"} else {"unknown"},
+                     "checkpoint":"not_started"}
+        }))
+    }
+
     /// Called while Committed still owns the lock. On failure the intent
     /// survives and the next process must replay through normal deduplication.
     pub(crate) fn confirm(mut self, path: &Path) -> Result<(), CliError> {
@@ -524,6 +561,81 @@ fn fixture(label: &str) -> (RunTarget, GlobalOpts) {
         data_repo: Some(root.clone()),
     };
     (target, cli)
+}
+
+#[test]
+fn changed_run_and_unreadable_intent_do_not_claim_zero_writes() {
+    let (target, cli) = fixture("uncertain-append");
+    let root = &target.root;
+    let path =
+        agent_run_tracker::write::run_file_path(root, &target.repo, &target.month, &target.id);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(
+        root.join("data/v1/datasets.json"),
+        r#"{"schema_version":1,"datasets":{"demo":{"work_items":"gh:example/demo"}}}"#,
+    )
+    .unwrap();
+    fs::write(&path, "\n").unwrap();
+    let bounds = Bounds { first: 1, last: 1 };
+    let batch = Batch::review(
+        &cli,
+        &target,
+        Scope {
+            adapter: Adapter::T3,
+            bounds,
+            source_id: content_digest("thread"),
+            task_ids: BTreeSet::from(["gh:example/demo#1".into()]),
+        },
+        Window {
+            segments: vec![Segment::new(&target, bounds, BTreeSet::new(), vec![])],
+            ..Window::default()
+        },
+        vec![],
+        &mut String::new(),
+    )
+    .unwrap();
+    let repo = crate::DataRepo::new(root);
+    let err = RunTarget::commit_with(
+        target.begin(&repo).unwrap(),
+        Some((&batch, 0)),
+        |_| Ok(std::borrow::Cow::Borrowed(&[])),
+        // A writer outside ART changes the Run after staging, even on
+        // a duplicate-only replay. Neither the original nor a count is safe.
+        || {
+            fs::write(&path, "foreign").unwrap();
+            Ok(())
+        },
+        || panic!("must not confirm a changed Run"),
+    )
+    .unwrap_err();
+    let CliError::Detailed(_, fields) = err.target_failure(1, 3, 7, 2) else {
+        panic!()
+    };
+    assert_eq!(fields["outcome"], "partial");
+    assert_eq!(fields["steps"]["records"], "unknown");
+    assert_eq!(fields["steps"]["targets"]["completed"], 1);
+    assert!(fields.get("events_written").is_none());
+    assert!(fields.get("events_skipped_duplicate").is_none());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "foreign");
+
+    let proposed = load(&batch.path, &cli).unwrap();
+    let inspect = || {
+        let err = error(&cli, "checkpoint_unavailable");
+        let CliError::Detailed(_, fields) =
+            batch.intent_failure(err, &digest(&Book::default()), &proposed)
+        else {
+            panic!()
+        };
+        fields
+    };
+    assert_eq!(inspect()["outcome"], "partial");
+    assert_eq!(inspect()["steps"]["intent"], "completed");
+    fs::write(&batch.path, "{").unwrap();
+    let unreadable = inspect();
+    assert_eq!(unreadable["outcome"], "unknown");
+    assert_eq!(unreadable["steps"]["intent"], "unknown");
+    assert_eq!(unreadable["steps"]["records"], "not_started");
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
