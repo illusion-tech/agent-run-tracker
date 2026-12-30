@@ -520,6 +520,65 @@ fn a05_reject_ambiguous_overlap_until_instances_and_launches_are_bound() {
 }
 
 #[test]
+fn a04_conflicting_previews_preserve_both_files_in_either_commit_order() {
+    for cli_first in [true, false] {
+        let w = Workspace::new("codex-meter-commit-order");
+        let a = closed(&w, "one");
+        let b = closed(&w, "two");
+        let cli = exec(&a, "private-A", fresh(), &[(300, 100)]);
+        let mut native = rollout(&w, &b, &[(300, 100, false)]);
+        native.primary = NATIVE;
+        let (first, second) = if cli_first {
+            (cli, native)
+        } else {
+            (native, cli)
+        };
+        let read =
+            |sample: &Sample| fs::read(w.runs().join(format!("{}.jsonl", sample.run))).unwrap();
+        let original = read(&second);
+        let first_preview = success(first.call(&w, None));
+        let second_preview = success(second.call(&w, None));
+        let result = success(first.call(&w, Some(first_preview["selection"].as_str().unwrap())));
+        assert!(result["events_written"].as_u64().unwrap() > 0);
+        let committed = read(&first);
+        reject(
+            second.call(&w, Some(second_preview["selection"].as_str().unwrap())),
+            "conflicting_host_claim",
+        );
+        assert_eq!(read(&first), committed);
+        assert_eq!(read(&second), original);
+        success(command(&w, &["validate"]));
+    }
+}
+
+#[test]
+fn a04_duplicate_stored_reading_keeps_its_evidence_diagnostic() {
+    let w = Workspace::new("codex-meter-damaged-context");
+    let a = closed(&w, "one");
+    let b = closed(&w, "two");
+    exec(&a, "private-A", fresh(), &[(300, 100)]).append(&w);
+    let next = exec(&b, "private-B", resume(), &[(525, 175)]);
+    let preview = success(next.call(&w, None));
+    let path = |id: &str| w.runs().join(format!("{id}.jsonl"));
+    let before = fs::read(path(&b)).unwrap();
+
+    // Two identical claims within A break its ledger, but neither belongs to B.
+    let stored = fs::read_to_string(path(&a)).unwrap();
+    let reading = stored
+        .lines()
+        .find(|line| line.contains("codex_meter"))
+        .unwrap();
+    let damaged = format!("{}\n{reading}\n", stored.trim_end());
+    fs::write(path(&a), &damaged).unwrap();
+    reject(
+        next.call(&w, Some(preview["selection"].as_str().unwrap())),
+        "invalid_stored_evidence",
+    );
+    assert_eq!(fs::read_to_string(path(&a)).unwrap(), damaged);
+    assert_eq!(fs::read(path(&b)).unwrap(), before);
+}
+
+#[test]
 fn a04_conflicting_first_writers_and_offline_reunion_are_checked() {
     let w = Workspace::new("codex-meter-race");
     let a = closed(&w, "one");

@@ -9,6 +9,11 @@ are described on their GitHub Release pages.
 
 ### Highlights
 
+- **Identify competing Codex imports** (#234). When two Runs compete to
+  register the primary source for a process, the rejected import now
+  reports `conflicting_host_claim` even if the other Run commits during
+  the ownership checks. Check the owning Run before trying again.
+
 - **Resume an interrupted collection** (#206). Use `--checkpoint FIRST LAST`
   with reviewed Codex Desktop and T3 timeline imports. `art run checkpoints`
   shows the confirmed ranges, missing tail and interrupted batches in the
