@@ -584,11 +584,15 @@ impl Guard {
     /// Hash the authorized prefix locally. No log digest, private ID or path
     /// goes into the public evidence. The reader still sees the whole file to
     /// join late results and reject contradictions beyond the selected end.
-    fn native(&self, incomplete_tail: bool) -> Result<NativeSelection, Reason> {
+    fn native(&self, diagnostics: Option<&codex::Diagnostics>) -> Result<NativeSelection, Reason> {
         let launch = &self.launch;
+        let inherited = diagnostics.is_some_and(|d| d.child_history.is_some());
+        if inherited && (launch.schema_version != 1 || launch.native_delegation.is_none()) {
+            return Err(Reason::Delegation);
+        }
         // Only the native reader can certify an unfinished last line. The
         // requested upper bound must still be present among complete records.
-        let snapshot = if incomplete_tail {
+        let snapshot = if diagnostics.is_some_and(|d| d.incomplete_tail) {
             self.snapshot.rsplit_once('\n').ok_or(Reason::Native)?.0
         } else {
             &self.snapshot
@@ -600,7 +604,7 @@ impl Guard {
             launch
                 .native_delegation
                 .as_ref()
-                .map(|d| &d.parent_thread_id),
+                .map(|d| (&d.parent_thread_id, inherited)),
             (launch.from, launch.to),
             launch.requests.len(),
             launch.history.as_ref(),
@@ -611,7 +615,7 @@ impl Guard {
         snapshot: &str,
         session_id: &String,
         thread_id: Option<&String>,
-        parent: Option<&String>,
+        delegation: Option<(&String, bool)>,
         (from, to): (u64, u64),
         count: usize,
         branch: Option<&Branch>,
@@ -642,6 +646,8 @@ impl Guard {
             parent_thread_id: Option<String>,
             response_id: String,
         }
+        let parent = delegation.map(|(id, _)| id);
+        let inherited = matches!(delegation, Some((_, true)));
         let mut digest = Sha256::new();
         let mut responses = BTreeMap::new();
         let mut seen = std::collections::HashSet::new();
@@ -691,6 +697,9 @@ impl Guard {
             digest.update(b"\n");
             if let Some(thread) = thread_id {
                 match line.kind.as_str() {
+                    // The Desktop projection verified the copied root header
+                    // against the child at 0. Keep both in the selection digest.
+                    "session_meta" if inherited && position == 1 => continue,
                     "session_meta" => {
                         let m: codex::HistoryHeader =
                             serde_json::from_str(line.payload.ok_or(Reason::Native)?.get())
@@ -706,7 +715,7 @@ impl Guard {
                         {
                             return Err(Reason::Delegation);
                         }
-                        if !m.valid_at(position)
+                        if (!inherited && !m.valid_at(position))
                             || m.history_base.as_ref() != branch.map(|b| &b.base)
                         {
                             return Err(Reason::History);
@@ -959,9 +968,8 @@ impl Guard {
         if records.len() != l.requests.len() {
             return Err(Reason::Count.error(cli));
         }
-        let selection = self
-            .native(diagnostics.is_some_and(|d| d.incomplete_tail))
-            .map_err(|r| r.error(cli))?;
+        let selection = self.native(diagnostics).map_err(|r| r.error(cli))?;
+        let child = diagnostics.and_then(|d| d.child_history.as_ref());
         let mut known = HashMap::new();
         let mut lifecycle = Vec::new();
         let mut checker = RunChecker::new(&target.id);
@@ -994,6 +1002,13 @@ impl Guard {
             let mut member = self
                 .join(record, witness, &selection)
                 .map_err(|r| r.error(cli))?;
+            if child.is_some()
+                && known
+                    .get(&record.ingest_event_id)
+                    .is_some_and(|old| !old.same_record(record))
+            {
+                return Err(Reason::Changed.error(cli));
+            }
             let usage = native_update(
                 record,
                 known.get(&record.ingest_event_id),
@@ -1065,6 +1080,10 @@ impl Guard {
             {
                 facts.push(observation.event(&target.id, now));
             }
+        }
+        if let Some(history) = child {
+            let fact = agent_run_tracker::outcomes::Fact::CodexChildHistory(history.clone());
+            facts.push(ExecutionFact::Outcome(Box::new(fact)).event(&target.id, now));
         }
         if let (Some(t), Some(activity)) = (&l.turn, &self.activity) {
             let EventPayload::ExecutionEvidence {

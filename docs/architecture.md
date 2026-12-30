@@ -1142,6 +1142,19 @@ silently change instance or thread. The file may establish a child before
 the first request by the root. A contradictory parent, a missing member,
 two owners or a changed request under a binding invalidates the Run.
 
+For a [child with inherited history](sources/codex_desktop_jsonl.md#inherited-native-child-history),
+verify both headers and the inclusive native boundary before projecting
+the child's records. The local selection digest still covers the copied
+prefix. Store a `codex_child_history` outcome with its opaque thread,
+`first`, sorted `inherited` pairs of parent response and usage digests,
+and the distinct child-scoped `compactions` in the selection. This
+observation carries no usage or T3 launch. It must have a native child
+binding. All of that child's request and tool positions must be at or
+after `first`. Snapshots must agree on the boundary and inherited
+responses. Within the Run, compare each copied response against its
+siblings' copies and the original parent measurement when available.
+Resolve compaction gaps against admitted responses on that thread.
+
 For Codex, reserve the corresponding CLI thread anchor for the native
 source and claim the response within the native thread. This blocks
 ambiguous cross-format overlap and re-keying the same response at a new

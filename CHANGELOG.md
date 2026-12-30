@@ -5,6 +5,24 @@ the notes of that version's GitHub Release; the release workflow adds the
 installation steps and the commit it published from. Releases before 0.3.3
 are described on their GitHub Release pages.
 
+## Unreleased
+
+### Highlights
+
+- **Import Codex children with inherited history in T3** (#197).
+  Supply the complete numbered file and a verified native delegation.
+  ART checks the parent and child headers and counts only the child's
+  selected requests and tools. A missing compaction response leaves a
+  gap until the child response is imported.
+
+### Upgrading
+
+- Upgrade readers and validators before sharing new records. ART 0.12.1
+  cannot read the new `codex_child_history` observation. Older records
+  remain readable without migration. Check for
+  `guarded_import.native_child_history`, then preview the original log
+  again using the [child's inclusive boundary](docs/sources/codex_desktop_jsonl.md#inherited-native-child-history).
+
 ## 0.12.1
 
 ### Highlights

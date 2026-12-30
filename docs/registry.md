@@ -152,7 +152,9 @@ registry entry alone does not add a reader.
 
 For `openai/codex`, an exact harness and runtime pair still needs
 [native turn evidence](sources/codex_desktop_jsonl.md#earlier-disconnects)
-for each T3 launch, including after a disconnect.
+for each T3 root turn, including after a disconnect. A native child
+sharing the same host and engine needs its own [delegation and history
+checks](sources/codex_desktop_jsonl.md#inherited-native-child-history).
 
 In [metric coverage](cli-design.md#effective-coverage), `harness` counts
 Runs with an identified entry point. `runtime` and `model` count attributable

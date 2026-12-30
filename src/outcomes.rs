@@ -139,12 +139,37 @@ impl From<i32> for Exit {
     }
 }
 
+/// A native child's first private position and references to evidence,
+/// never a second measurement of the parent's work or a T3 root turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CodexChildHistory {
+    pub thread: PublicAnchor,
+    pub first: u64,
+    pub compactions: Vec<PublicAnchor>,
+    /// Parent-scoped response and usage commitments, sorted by response digest.
+    pub inherited: Vec<(PublicAnchor, PublicAnchor)>,
+}
+
+impl CodexChildHistory {
+    pub(crate) fn usage(
+        response: &PublicAnchor,
+        usage: &crate::schema::NormalizedUsage,
+    ) -> PublicAnchor {
+        PublicAnchor::derive(
+            "art-codex-inherited-usage-v1",
+            &serde_json::to_string(&(response, crate::usage::fields(usage))).expect("usage fields"),
+        )
+    }
+}
+
 /// No status text, command, output, tool name or native identifier is public.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "observation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Fact {
     /// One T3 launch. Empty membership records an observed gap, never zero usage.
     T3Run(crate::execution::T3Run),
+    CodexChildHistory(CodexChildHistory),
     /// A verified prefix or closed root turn. These references never add usage.
     CodexTurn {
         subject: PublicAnchor,
@@ -217,6 +242,7 @@ pub(crate) const KEYS: &[&str] = &[
     "last",
     "closed",
     "compactions",
+    "inherited",
     "members",
     "prefix",
     "planner",
@@ -290,6 +316,12 @@ impl Fact {
     pub(crate) fn valid(&self) -> bool {
         match self {
             Self::T3Run(r) => r.valid(),
+            Self::CodexChildHistory(h) => {
+                h.first >= 2
+                    && h.inherited.len() as u64 <= h.first - 2
+                    && h.inherited.windows(2).all(|w| w[0].0 < w[1].0)
+                    && h.compactions.windows(2).all(|w| w[0] < w[1])
+            }
             Self::RequestRetry { previous, next, .. } | Self::ToolRetry { previous, next, .. } => {
                 previous != next
             }
@@ -581,11 +613,40 @@ pub fn fact(e: &EventEnvelope) -> Option<&Fact> {
 
 /// Validate graph membership independently of line order, including cold reads.
 pub(crate) fn check_run(records: &HashMap<String, EventEnvelope>) -> Result<(), &'static str> {
+    let inherited = inherited_usage(records.values().filter_map(fact))?;
+    if !inherited.is_empty() {
+        for member in records.values().filter_map(execution::member) {
+            if let Some(response) = &member.response
+                && let Some(expected) = inherited.get(response)
+                && let Some(EventPayload::RequestCompleted { usage, .. }) =
+                    records.get(&member.record_id).map(|e| &e.payload)
+                && **expected != CodexChildHistory::usage(response, usage)
+            {
+                return Err("conflicting_history");
+            }
+        }
+    }
     check_bindings(
         records.values().filter_map(execution::member),
         records.values().filter_map(crate::codex_meter::fact),
         records.values().filter_map(fact),
     )
+}
+
+pub(crate) fn inherited_usage<'a>(
+    facts: impl Iterator<Item = &'a Fact>,
+) -> Result<HashMap<&'a PublicAnchor, &'a PublicAnchor>, &'static str> {
+    let mut seen = HashMap::new();
+    for fact in facts {
+        if let Fact::CodexChildHistory(history) = fact {
+            for (id, digest) in &history.inherited {
+                if seen.insert(id, digest).is_some_and(|old| old != digest) {
+                    return Err("conflicting_history");
+                }
+            }
+        }
+    }
+    Ok(seen)
 }
 
 /// Both file validation and incremental projection must be able to prove
@@ -613,10 +674,33 @@ pub(crate) fn check_bindings<'a>(
     let mut calls = HashMap::new();
     let mut model_edges = HashMap::new();
     let mut tool_edges = HashMap::new();
+    let mut children = HashMap::new();
+    let mut unbound = HashSet::new();
+    for fact in facts.clone() {
+        if let Fact::CodexChildHistory(h) = fact {
+            if children
+                .insert(&h.thread, h)
+                .is_some_and(|prior| prior.first != h.first || prior.inherited != h.inherited)
+            {
+                return Err("conflicting_history");
+            }
+            unbound.insert(&h.thread);
+        }
+    }
     for m in hosts {
         let key = RecordKey::decode(&m.record_id).map_err(|_| "invalid_outcome_member")?;
         let thread = key.anchor().unwrap_or(&m.session);
         let owner = scope(&m.instance, &m.session, thread);
+        if let Some(child) = children.get(thread) {
+            if m.native_parent.is_none()
+                || !matches!(&key, RecordKey::CodexDesktop {
+                    record: DesktopRecord::Position(n), ..
+                } if *n >= child.first)
+            {
+                return Err("conflicting_history");
+            }
+            unbound.remove(thread);
+        }
         if m.runtime_id == CODEX {
             if m.agent_ref == "root"
                 && m.history.is_none()
@@ -643,6 +727,9 @@ pub(crate) fn check_bindings<'a>(
         }
         scopes.insert(owner.clone(), m.runtime_id.as_str());
         requests.insert(m.subject(), (owner, m.runtime_id.as_str()));
+    }
+    if !unbound.is_empty() {
+        return Err("invalid_native_history");
     }
     for f in meters {
         let s = &f.scope;
@@ -752,7 +839,10 @@ pub(crate) fn check_bindings<'a>(
                     return Err("invalid_tool_retry");
                 }
             }
-            Fact::T3Run(_) | Fact::ToolResult { .. } | Fact::CodexToolPosition { .. } => (),
+            Fact::T3Run(_)
+            | Fact::CodexChildHistory(_)
+            | Fact::ToolResult { .. }
+            | Fact::CodexToolPosition { .. } => (),
         }
     }
     let mut previous: Option<(_, _, _, &[PublicAnchor], &[PublicAnchor])> = None;
@@ -791,6 +881,7 @@ pub(crate) fn check_bindings<'a>(
             }
             if native_attempt(call) != *attempt
                 || calls.get(call) != Some(&(scope, &None))
+                || children.get(thread).is_some_and(|h| *ordinal < h.first)
                 || base.is_some_and(|start| *ordinal <= start)
                 // Re-import can add the digest to a legacy locator. Only
                 // a second observation of the same attempt may coexist.

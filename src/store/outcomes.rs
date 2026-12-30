@@ -217,7 +217,10 @@ impl Accumulator {
                     self.report.tools.logical_calls += usize::from(calls.insert(call));
                     self.report.tools.unlinked_attempts += usize::from(request.is_none());
                 }
-                Fact::T3Run(_) | Fact::CodexToolPosition { .. } | Fact::CodexTurn { .. } => (),
+                Fact::T3Run(_)
+                | Fact::CodexChildHistory(_)
+                | Fact::CodexToolPosition { .. }
+                | Fact::CodexTurn { .. } => (),
                 Fact::ToolRetry { next, .. } => {
                     attempts.entry(next).or_default().retry = true;
                     *self.report.retries.tool_retries.get_or_insert(0) += 1;

@@ -1882,12 +1882,21 @@ rejected. The launch record grants no permission to read a log.
 - `from` and `to` are inclusive. Use an explicit Run, dataset and
   data repository for both commands. Supply the same `--year-month` on
   both when the Run is outside the current UTC month.
-- Codex requires a numbered log, one matching session header, a native
+- Codex requires a numbered log, a matching session header, a native
   thread and an identified response at each selected request ordinal.
   Use the same native session and thread for a root. For a direct native
   child use its own thread, the common host thread and root session, and
   `native_delegation` with `delegation_id`, `parent_thread_id` and
   `child_thread_id`. The header must corroborate the native parent.
+  If the child inherited a copy of the parent's history, check for
+  `guarded_import.native_child_history`. Keep both headers in the
+  [original file](sources/codex_desktop_jsonl.md#inherited-native-child-history).
+  Use version 1 and pass the same `--agent-ref child-1` on both commands
+  for that child. Set `from` and `--from-ordinal` no earlier than the
+  child's inclusive `subagent_history_start_ordinal`. List only its
+  selected responses, using their original positions. Check
+  `binding.members`, `binding.observed_usage`, `binding.native_tools`
+  and the `codex_child_history` entry in `binding.outcome_observations`.
 - For Antigravity set `runtime_id` to `google/antigravity`, omit
   `thread_id`, and use the verified conversation ID for `session_id`.
   Identify each planner response by `position` (step) and `created_at_ms`
@@ -2046,6 +2055,7 @@ error formats. Unreadable files still exit 1.
 | `unverified_codex_turn`, `invalid_codex_turn` | Check the root turn, lifecycle, active prefix and previous assignments. Never reuse a host Run for a different turn. |
 | `unsupported_hosted_tools` | Check for missing or ambiguous native call IDs and unsupported tool kinds. Preserve the original range. |
 | `invalid_native_history`, `invalid_usage_revision` | Verify the history boundary or the predecessor of a usage correction. |
+| `conflicting_history` | Check the original child boundary, copied responses and parent usage against previous imports. |
 | `conflicting_host_claim`, `missing_primary_source` | Check the owning Run and primary meter before writing. |
 | `stale_selection`, `stale_member_binding` | Review the current selection or predecessor and preview again. |
 

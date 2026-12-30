@@ -173,6 +173,11 @@ fn runtime_discovery_and_host_capabilities_are_separate_offline_checks() {
         assert_eq!(source["inspect_only"], false);
         assert_eq!(source["guarded_import"]["scope"], "bounded_requests");
         if source["source"] == "codex_desktop_jsonl" {
+            assert_eq!(
+                source["guarded_import"]["native_child_history"],
+                serde_json::json!({"schema_version":1,"requires":"native_delegation",
+                    "first_inclusive":"subagent_history_start_ordinal"})
+            );
             assert_eq!(source["guarded_import"]["native_tools"], "scoped_attempts");
             assert_eq!(
                 source["guarded_import"]["desktop_call"],
@@ -188,6 +193,11 @@ fn runtime_discovery_and_host_capabilities_are_separate_offline_checks() {
             );
         } else {
             assert!(source["guarded_import"].get("native_tools").is_none());
+            assert!(
+                source["guarded_import"]
+                    .get("native_child_history")
+                    .is_none()
+            );
         }
         assert_eq!(
             source["guarded_import"]["launch_versions"],

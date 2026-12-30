@@ -346,6 +346,18 @@ For Antigravity check `position` and `created_at_ms`. A host child needs
 with `delegation_id`, `parent_thread_id` and `child_thread_id` instead.
 The root has neither. Do not add usage or free text.
 
+For a child file with copied parent history, require
+`guarded_import.native_child_history.schema_version = 1`. Verify the
+parent's launch record separately. Match the first header's
+`forked_from_id`, `parent_thread_id` and `session_id` to the second
+header's root `id`. Keep both headers. The first selectable child
+position is `subagent_history_start_ordinal`, inclusive. Supply only
+the child's selected request witnesses at their original ordinals.
+Pass the same child reference, bounds and complete file on preview
+and import. Compare `binding.members`, `binding.observed_usage` and
+`binding.native_tools` with the independent checks. Keep unresolved
+compactions as gaps. Stop if any ownership or boundary check fails.
+
 For a mixed Codex range require `guarded_import.native_tools` to be
 `scoped_attempts`. For copies also seen by a direct reader, check
 `guarded_import.desktop_call` for `codex-desktop-tools-1`. Re-preview

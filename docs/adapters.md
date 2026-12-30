@@ -34,6 +34,8 @@ Antigravity supports 1 and 2. Codex turn selection needs `turn_evidence`.
 Check `sampling_versions`, `history_versions` and `code_mode.runtime_version`
 independently. Mixed tool ranges require `native_tools = "scoped_attempts"`.
 Cross-source tool matching needs `desktop_call = "codex-desktop-tools-1"`.
+For a Codex child with [copied parent records](sources/codex_desktop_jsonl.md#inherited-native-child-history),
+check `native_child_history` and supply an independent version 1 delegation.
 
 When the launch proves the native scope but the acting agent is unresolved,
 use the explicit `unassigned` path described in the guarded import contract.
