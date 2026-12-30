@@ -45,6 +45,10 @@ are described on their GitHub Release pages.
   earlier reject these records. Writers rebuild the local claim catalog
   at version 22 to prevent a direct import from duplicating a hosted
   compaction or vice versa.
+- Rebuilding reports and adding events to a local cache now reject a
+  Claude Code compaction claimed by two Runs, even when one copy came
+  through T3. Validate combined datasets before rebuilding and resolve
+  conflicting claims before publication. Valid data needs no migration.
 
 ## 0.12.1
 

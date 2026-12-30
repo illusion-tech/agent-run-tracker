@@ -604,24 +604,31 @@ fn an_unattributed_compaction_stays_a_gap() {
     );
 }
 
+fn start_direct(w: &Workspace) -> String {
+    success(w.run(
+        &w.tree,
+        &[
+            "start",
+            "--harness",
+            "anthropic/claude-code/desktop",
+            "--task",
+            &work_item("one"),
+            "--year-month",
+            MONTH,
+        ],
+    ))["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
 #[test]
 fn a_direct_log_and_t3_cannot_charge_the_same_compaction_in_either_order() {
     for hosted_first in [true, false] {
         let (w, _, runs) = family("delegate-claims");
         let p = authorized(delegate(&runs[0], THREADS[4]));
         let files = [MSG, LOG];
-        success(w.run(
-            &w.tree,
-            &[
-                "start",
-                "--harness",
-                "anthropic/claude-code/desktop",
-                "--task",
-                &work_item("one"),
-                "--year-month",
-                MONTH,
-            ],
-        ));
+        start_direct(&w);
         let dry = success(ingest(&w, &runs, &p, &files, None));
         let hosted = || ingest(&w, &runs, &p, &files, dry["selection"].as_str());
         let direct = || command(&w, &["ingest", "claude-code", "--file", LOG]);
@@ -636,4 +643,75 @@ fn a_direct_log_and_t3_cannot_charge_the_same_compaction_in_either_order() {
         }
         success(command(&w, &["validate"]));
     }
+}
+
+#[test]
+fn compaction_ownership_survives_rebuild_and_incremental_projection() {
+    use agent_run_tracker::{schema::EventEnvelope, store::TelemetryDb};
+
+    // Each independent data copy admits its own observation of the same call.
+    let (w, parent, runs) = family("compaction-host");
+    let proof = authorized(delegate(&runs[0], THREADS[4]));
+    let files = [MSG, LOG];
+    let dry = success(ingest(&w, &runs, &proof, &files, None));
+    success(ingest(&w, &runs, &proof, &files, dry["selection"].as_str()));
+    let other = Workspace::new("compaction-direct");
+    other.declare(&other.tree);
+    let direct = start_direct(&other);
+    fs::copy(w.tree.join(LOG), other.tree.join(LOG)).unwrap();
+    success(command(&other, &["ingest", "claude-code", "--file", LOG]));
+
+    let events = |w: &Workspace, ids: &[String]| -> Vec<EventEnvelope> {
+        snapshot(w, ids)
+            .iter()
+            .flat_map(|text| text.lines().map(|line| serde_json::from_str(line).unwrap()))
+            .collect()
+    };
+    let hosted = events(&w, &[parent, runs[0].clone()]);
+    let native = events(&other, std::slice::from_ref(&direct));
+    let conflict = |err: String| assert!(err.contains("record_owned_by_other_run"), "{err}");
+
+    let data = w.data.join("data/v1/repos/demo");
+    let mut db = TelemetryDb::open_in_memory().unwrap();
+    db.rebuild_repo_dir(&data).unwrap();
+    let before = db.global_summary().unwrap();
+    let file = format!("{direct}.jsonl");
+    fs::copy(other.runs().join(&file), w.runs().join(file)).unwrap();
+    conflict(db.rebuild_repo_dir(&data).unwrap_err());
+    conflict(db.load_repo_dir(&data).unwrap_err());
+    conflict(db.ingest_events(&native).unwrap_err());
+    assert_eq!(db.global_summary().unwrap(), before);
+
+    for (first, second) in [(&native, &hosted), (&hosted, &native)] {
+        let path = w.root.join(format!("claims-{}.sqlite", first[0].run_id));
+        let mut db = TelemetryDb::open(&path).unwrap();
+        let both = [first.as_slice(), second.as_slice()].concat();
+        conflict(db.ingest_events(&both).unwrap_err());
+        assert_eq!(db.global_summary().unwrap().total_runs, 0);
+        db.ingest_events(first).unwrap();
+        let before = db.global_summary().unwrap();
+        drop(db);
+        let mut db = TelemetryDb::open(&path).unwrap();
+        conflict(db.ingest_events(second).unwrap_err());
+        db.ingest_events(first).unwrap();
+        assert_eq!(db.global_summary().unwrap(), before);
+    }
+
+    // A 0.12.1 projection has the direct request but no compaction owners.
+    let path = w.root.join("earlier.sqlite");
+    let mut db = TelemetryDb::open(&path).unwrap();
+    db.ingest_events(&native).unwrap();
+    let before = db.global_summary().unwrap();
+    drop(db);
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "DELETE FROM projection_state WHERE key = 'execution_admission'",
+            [],
+        )
+        .unwrap();
+    let mut db = TelemetryDb::open(&path).unwrap();
+    conflict(db.ingest_events(&hosted).unwrap_err());
+    db.ingest_events(&native).unwrap();
+    assert_eq!(db.global_summary().unwrap(), before);
 }
