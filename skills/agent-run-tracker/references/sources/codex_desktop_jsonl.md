@@ -23,6 +23,9 @@ With the version listed in `guarded_import.code_mode`, confirm script results
 from the runtime header. A wait that saw a running cell is counted in
 `binding.native_tools.nonterminal_polls`. It confirms no script outcome.
 Leave other unsupported results unknown. Re-preview for late results.
+For a late `CommandExecution` item follow the
+[T3 turn checks](../t3.md#collect-a-t3-codex-turn). A completion notice alone
+cannot establish success.
 An environment variable or a matching thread alone cannot identify the
 host's individual requests.
 

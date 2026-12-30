@@ -3,6 +3,9 @@ use super::super::T3;
 use super::*;
 use std::{io::Write, process::Stdio};
 
+#[path = "hosted_turn_commands.rs"]
+mod commands;
+
 const ITEM: &str = "msg_private-unique-0001";
 const TURN: &str = "private-turn";
 

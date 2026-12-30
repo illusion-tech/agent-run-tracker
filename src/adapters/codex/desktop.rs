@@ -1038,6 +1038,7 @@ impl<'a> Rollout<'a> {
         events: &mut Vec<EventEnvelope>,
         diag: &mut Diagnostics,
         defer_usage: bool,
+        commands: &[(u64, ToolStatus)],
     ) -> Result<(), String> {
         if self.parent_thread.is_some() && self.parent_thread == self.thread {
             return Err("Codex Desktop 线程不能是自己的父线程 (invalid_parent_thread)".into());
@@ -1070,6 +1071,9 @@ impl<'a> Rollout<'a> {
             Err(_) => {}
         }
         self.settle_tool_results()?;
+        for &(ordinal, status) in commands {
+            self.observations.command(ordinal, status);
+        }
         if let Some(prefix) = self.inherited.take() {
             diag.child_history = Some(prefix.finish(&self.compactions, self.filter));
         }

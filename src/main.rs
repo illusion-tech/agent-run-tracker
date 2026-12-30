@@ -3015,9 +3015,12 @@ fn active_data_root(
     Ok(root)
 }
 
-enum CodexUsage {
+enum CodexUsage<'a> {
     Project,
-    Hosted(codex::HostedScope),
+    Hosted(
+        codex::HostedScope,
+        &'a [(u64, agent_run_tracker::schema::ToolStatus)],
+    ),
     Defer,
 }
 
@@ -3028,14 +3031,22 @@ fn read_codex(
     (producer, source_anchor): (&str, Option<&str>),
     counter_start: &str,
     filter: &codex::DesktopFilter,
-    usage: CodexUsage,
+    usage: CodexUsage<'_>,
 ) -> Result<(Vec<EventEnvelope>, codex::Diagnostics), CliError> {
     // Both readers are read-only. The deferred reader validates the native
     // records without attributing cumulative usage to an assumed range.
     let read = match usage {
-        CodexUsage::Hosted(scope) => {
-            return codex::read_hosted(run, producer, source_anchor, reader, filter, scope)
-                .map_err(CliError::Validation);
+        CodexUsage::Hosted(scope, commands) => {
+            return codex::read_hosted_with_commands(
+                run,
+                producer,
+                source_anchor,
+                reader,
+                filter,
+                scope,
+                commands,
+            )
+            .map_err(CliError::Validation);
         }
         CodexUsage::Project => codex::read_codex_jsonl,
         CodexUsage::Defer => codex::read_codex_for_import,
@@ -3395,7 +3406,7 @@ fn read_source(
     log: &SourceLog<'_>,
     run_id: &str,
     producer_id: &str,
-    codex_usage: CodexUsage,
+    codex_usage: CodexUsage<'_>,
     snapshot: Option<&str>,
     publishing: Option<&Known>,
     copilot: CopilotScope<'_>,

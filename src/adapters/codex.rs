@@ -146,10 +146,10 @@ pub struct HostedScope {
     pub log: Option<PublicAnchor>,
 }
 
-enum ReadMode {
+enum ReadMode<'a> {
     Project,
     Defer,
-    Hosted(HostedScope),
+    Hosted(HostedScope, &'a [(u64, ToolStatus)]),
 }
 
 #[derive(Debug, Default)]
@@ -453,6 +453,23 @@ pub fn read_hosted(
     filter: &DesktopFilter,
     scope: HostedScope,
 ) -> Result<(Vec<EventEnvelope>, Diagnostics), String> {
+    read_hosted_with_commands(run_id, producer, anchor, reader, filter, scope, &[])
+}
+
+/// Project a hosted selection with command results verified by the turn reader.
+/// Each position identifies the original invocation in the same snapshot.
+///
+/// # Errors
+/// Rejects the same malformed inputs as [`read_hosted`].
+pub fn read_hosted_with_commands(
+    run_id: &str,
+    producer: &str,
+    anchor: Option<&str>,
+    reader: impl BufRead,
+    filter: &DesktopFilter,
+    scope: HostedScope,
+    commands: &[(u64, ToolStatus)],
+) -> Result<(Vec<EventEnvelope>, Diagnostics), String> {
     read_jsonl(
         run_id,
         None,
@@ -460,7 +477,7 @@ pub fn read_hosted(
         "0",
         reader,
         filter,
-        ReadMode::Hosted(scope),
+        ReadMode::Hosted(scope, commands),
     )
 }
 
@@ -472,7 +489,7 @@ fn read_jsonl(
     counter_start_time: &str,
     mut reader: impl BufRead,
     filter: &DesktopFilter,
-    mode: ReadMode,
+    mode: ReadMode<'_>,
 ) -> Result<(Vec<EventEnvelope>, Diagnostics), String> {
     if matches!((filter.from_ordinal, filter.to_ordinal), (Some(from), Some(to)) if from > to) {
         return Err("--from-ordinal 不能大于 --to-ordinal".into());
@@ -482,9 +499,9 @@ fn read_jsonl(
         ..Diagnostics::default()
     };
     let defer_usage = matches!(mode, ReadMode::Defer);
-    let hosted = match mode {
-        ReadMode::Hosted(scope) => Some(scope),
-        _ => None,
+    let (hosted, commands) = match mode {
+        ReadMode::Hosted(scope, commands) => (Some(scope), commands),
+        _ => (None, &[][..]),
     };
     diagnostics.reverted = hosted.as_ref().is_some_and(|h| h.log.is_some());
     let mut desktop =
@@ -770,7 +787,7 @@ fn read_jsonl(
         diagnostics.source_anchor = anchor.public().ok().map(|anchor| anchor.to_string());
     }
     if diagnostics.source == Some(DESKTOP_SOURCE) {
-        desktop.finish(&mut events, &mut diagnostics, defer_usage)?;
+        desktop.finish(&mut events, &mut diagnostics, defer_usage, commands)?;
     }
     Ok((events, diagnostics))
 }

@@ -75,6 +75,8 @@ check the task interval and required Runs before registration.
 For [guarded imports](cli/t3.md#guarded-t3-imports), read
 `sources[].guarded_import`. Codex supports launch versions 1, 3 and 4.
 Antigravity supports 1 and 2. Codex turn selection needs `turn_evidence`.
+For [command completions after the turn](sources/codex_desktop_jsonl.md#late-command-completions),
+check `turn_evidence.late_command_completion`.
 Check `sampling_versions`, `history_versions` and `code_mode.runtime_version`
 independently. Mixed tool ranges require `native_tools = "scoped_attempts"`.
 Cross-source tool matching needs `desktop_call = "codex-desktop-tools-1"`.

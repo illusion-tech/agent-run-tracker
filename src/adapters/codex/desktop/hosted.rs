@@ -8,6 +8,14 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(super) struct Results(BTreeMap<u64, BTreeSet<(State, Option<i64>)>>);
 
 impl Results {
+    // A notification's arrival time cannot establish the command's duration.
+    pub(super) fn command(&mut self, ordinal: u64, status: ToolStatus) {
+        self.0
+            .entry(ordinal)
+            .or_default()
+            .insert((status.into(), None));
+    }
+
     pub(super) fn poll(&mut self, call: &Call) {
         self.0
             .entry(call.at.ordinal)

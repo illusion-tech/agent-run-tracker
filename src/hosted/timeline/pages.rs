@@ -346,6 +346,7 @@ pub(super) fn project(
             acp_log_index: None,
             compaction_file_index: None,
             expected_session: None,
+            command_items: HashSet::new(),
             instance_runtime: None,
             steps: Vec::new(),
         };
@@ -377,18 +378,21 @@ pub(super) fn project(
                 {
                     return Err(error(Reason::Activity));
                 }
-                let mut matching = rows.into_iter().filter(|i| i.item_id.starts_with(&prefix));
                 if run.engine() == Some(CODEX) {
-                    let Some(anchor) =
-                        matching.find(|i| Some(&i.item_id) == binding.item_id.as_ref())
-                    else {
-                        return Err(error(Reason::Activity));
-                    };
-                    items.push(anchor);
+                    let mut anchor = None;
+                    for item in rows.into_iter().filter(|i| i.item_id.starts_with(&prefix)) {
+                        if Some(&item.item_id) == binding.item_id.as_ref() {
+                            anchor = Some(item);
+                        } else if item.kind == "command_execution" {
+                            run.command_items
+                                .insert(item.item_id[prefix.len()..].to_owned());
+                        }
+                    }
+                    items.push(anchor.ok_or_else(|| error(Reason::Activity))?);
                 } else if binding.item_id.is_some() {
                     return Err(error(Reason::Activity));
                 } else {
-                    items.extend(matching);
+                    items.extend(rows.into_iter().filter(|i| i.item_id.starts_with(&prefix)));
                 }
             } else if binding.item_id.is_some() || run.expected_session.is_some() {
                 return Err(error(Reason::Range));

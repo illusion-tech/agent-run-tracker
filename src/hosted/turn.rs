@@ -5,12 +5,14 @@ use agent_run_tracker::{
     execution::CODEX,
     identity::{PublicAnchor, T3_DESKTOP},
     observations,
-    schema::{EventEnvelope, EventPayload, ExecutionFact, NormalizedUsage},
+    schema::{EventEnvelope, EventPayload, ExecutionFact, NormalizedUsage, ToolStatus},
     usage::{self, Bounds, Semantics},
 };
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use std::collections::{HashMap, HashSet};
+
+mod commands;
 
 /// Only the observed lower bounds of the requests in this selection.
 /// No extra charge for cache hits, reasoning or a compaction marker.
@@ -99,6 +101,8 @@ pub(super) struct Verified {
     pub host_run: PublicAnchor,
     pub native_turn: PublicAnchor,
     pub compactions: Vec<PublicAnchor>,
+    pub commands: Vec<(u64, ToolStatus)>,
+    pub unlinked_commands: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -114,6 +118,8 @@ pub(super) struct Activity {
     thread: Thread,
     run: Run,
     item: super::timeline::Item,
+    #[serde(skip)]
+    pub(super) command_items: HashSet<String>,
 }
 
 #[derive(Deserialize)]
@@ -157,14 +163,8 @@ struct Event {
     turn_id: Option<String>,
     root_turn_id: Option<String>,
     thread_id: Option<String>,
-    item: Option<NativeItem>,
-}
-
-#[derive(Deserialize)]
-struct NativeItem {
-    #[serde(rename = "type")]
-    kind: String,
-    id: Option<String>,
+    session_id: Option<String>,
+    item: Option<commands::NativeItem>,
 }
 
 #[derive(Deserialize)]
@@ -199,10 +199,12 @@ enum Record {
 struct PriorTurns {
     open: Option<PriorRoot>,
     interrupted: HashSet<String>,
+    closed: HashMap<String, (u64, u64)>,
 }
 
 struct PriorRoot {
     id: String,
+    start: u64,
     verified: bool,
     // Set only when this start followed another start without a terminal.
     restart_at: Option<u64>,
@@ -227,6 +229,7 @@ impl PriorTurns {
                 };
                 self.open = Some(PriorRoot {
                     id,
+                    start: n,
                     verified,
                     restart_at,
                 });
@@ -239,6 +242,13 @@ impl PriorTurns {
                         .is_some_and(|from| !open.verified || !verified || has_gap(gaps, from, n))
                 {
                     return Err(Reason::Turn);
+                }
+                if event.kind == "task_complete"
+                    && open.verified
+                    && verified
+                    && !has_gap(gaps, open.start, n)
+                {
+                    self.closed.insert(open.id, (open.start, n));
                 }
             }
             _ => {}
@@ -320,6 +330,14 @@ pub(crate) fn numbered_version(v: &str) -> bool {
         && fields.next().is_none()
 }
 
+fn native_id(id: &str, prefix: &str) -> bool {
+    id.strip_prefix(prefix).is_some_and(|s| {
+        s.len() >= 16
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    })
+}
+
 impl Activity {
     pub(super) fn ordinal(&self) -> u64 {
         self.run.ordinal
@@ -364,11 +382,7 @@ impl Activity {
             "dynamic_tool" => ("exec-", "McpToolCall"),
             _ => return Err(Reason::Activity),
         };
-        if !id.strip_prefix(prefix).is_some_and(|s| {
-            s.len() >= 16
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        }) {
+        if !native_id(id, prefix) {
             return Err(Reason::Activity);
         }
         Ok((id, kind))
@@ -390,6 +404,7 @@ impl Activity {
         let mut header = None;
         let mut found = None;
         let mut records = vec![];
+        let mut commands = commands::Index::default();
         let mut last = None;
         let mut gaps = vec![];
         for line in raw.split_inclusive('\n') {
@@ -423,12 +438,14 @@ impl Activity {
                     if h.session_id != h.id || !usable(&h.id) {
                         return Err(Reason::Session);
                     }
+                    commands.code_mode = h.cli_version == "0.180.0";
                     header = Some(h.id);
                 }
                 "session_meta" => return Err(Reason::History),
                 _ if header.is_none() => return Err(Reason::Session),
                 "event_msg" => {
                     let event: Event = decode(&row)?;
+                    commands.observe(&event);
                     if let Some(item) = &event.item
                         && item.id.as_deref() == Some(id)
                     {
@@ -458,6 +475,7 @@ impl Activity {
                         }));
                     }
                 }
+                "response_item" => commands.response(n, decode(&row)?),
                 "turn_context" => records.push(Record::Reference(decode(&row)?)),
                 "token_usage_record" => records.push(Record::Usage(n, decode(&row)?)),
                 "compacted" => records.push(Record::Compaction(n, decode(&row)?)),
@@ -474,16 +492,36 @@ impl Activity {
         let mut prior = PriorTurns::default();
         let mut outside = HashSet::new();
         let mut compactions = Vec::new();
+        let mut results = Vec::new();
+        let mut unlinked_commands = Vec::new();
         for record in records {
             prior.check(&record, &thread)?;
             match record {
                 Record::Reference(_) => {}
                 Record::Lifecycle(n, e) => {
                     let same = e.turn_id.as_ref() == Some(&turn);
-                    if active && !same {
-                        return Err(Reason::Turn);
-                    }
                     if !same {
+                        if e.kind == "item_completed"
+                            && (e.root_turn_id.as_ref() == Some(&turn)
+                                || commands.claims(&e, start, end)
+                                || e.item
+                                    .as_ref()
+                                    .and_then(|i| i.id.as_ref())
+                                    .is_some_and(|id| self.command_items.contains(id)))
+                        {
+                            return Err(Reason::Turn);
+                        }
+                        if active {
+                            // A previous command can finish while the next root is active.
+                            // Verify its owner without adding anything to this selection.
+                            let owner = e.turn_id.as_ref().ok_or(Reason::Turn)?;
+                            let &(from, to) = prior.closed.get(owner).ok_or(Reason::Turn)?;
+                            if has_gap(&gaps, to, n) {
+                                return Err(Reason::Turn);
+                            }
+                            commands.verify(&e, &thread, owner, from, to, None)?;
+                            continue;
+                        }
                         if start.is_none() {
                             prior.observe(n, e, &thread, &gaps)?;
                         }
@@ -516,7 +554,33 @@ impl Activity {
                             end = Some(n);
                             active = false;
                         }
-                        "item_completed" if active && e.thread_id.as_ref() == Some(&thread) => {}
+                        "item_completed" if e.thread_id.as_ref() == Some(&thread) => {
+                            // A local item can anchor an active turn without a tool record.
+                            // Beyond task_complete only a verified result is admissible.
+                            let from = start.ok_or(Reason::Turn)?;
+                            let bound = match end {
+                                None if !commands.claims(&e, start, None) => continue,
+                                None => n,
+                                // A hole could conceal a competing call or result.
+                                Some(to) if self.complete() && !has_gap(&gaps, to, n) => to,
+                                Some(_) => return Err(Reason::Turn),
+                            };
+                            match commands.verify(
+                                &e,
+                                &thread,
+                                &turn,
+                                from,
+                                bound,
+                                end.map(|_| &self.command_items),
+                            )? {
+                                commands::Join::Call(ordinal, status) => {
+                                    if !self.running() || ordinal <= point {
+                                        results.push((ordinal, status));
+                                    }
+                                }
+                                commands::Join::Activity(digest) => unlinked_commands.push(digest),
+                            }
+                        }
                         _ => return Err(Reason::Turn),
                     }
                 }
@@ -530,7 +594,7 @@ impl Activity {
                     }
                 }
                 Record::Usage(n, r) => {
-                    if active != (r.turn_id == turn) {
+                    if active != (r.turn_id == turn) || active != (r.root_turn_id == turn) {
                         return Err(Reason::Turn);
                     }
                     if !active {
@@ -582,6 +646,8 @@ impl Activity {
                     &serde_json::to_string(&(&thread, &turn)).expect("native identity"),
                 ),
                 compactions,
+                commands: results,
+                unlinked_commands,
             }),
             schema_version: SCHEMA_VERSION,
             run_id: self.run_id.clone(),

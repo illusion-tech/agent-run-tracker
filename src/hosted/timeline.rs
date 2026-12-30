@@ -114,6 +114,9 @@ struct Run {
     steps: Vec<Step>,
     #[serde(skip)]
     expected_session: Option<String>,
+    // Only local activities checked and deduplicated by the page reader.
+    #[serde(skip)]
+    command_items: HashSet<String>,
     // Evidence about a named instance can group unmeasured launches.
     // It does not establish the runtime of an individual launch.
     #[serde(skip)]
@@ -436,12 +439,13 @@ impl Plan {
         let [item] = items else {
             return Err(Reason::Activity);
         };
-        let activity:turn::Activity=serde_json::from_value(json!({
+        let mut activity:turn::Activity=serde_json::from_value(json!({
             "schema_version":turn::SCHEMA_VERSION,"run_id":self.run_id,
             "thread":{"threadId":thread.thread_id,"activeRunId":thread.active_run_id},
             "run":{"runId":r.run_id,"ordinal":r.ordinal,"providerInstanceId":r.provider_instance_id,"status":r.status},
             "item":item
         })).map_err(|_|Reason::Format)?;
+        activity.command_items.clone_from(&r.command_items);
         let launch = activity.resolve(raw, false)?;
         Ok(Guard {
             launch,
@@ -665,6 +669,12 @@ impl Reader<'_> {
             }
             details["codex_turn"] = json!(batch.turn);
             details["native_tools"] = json!(batch.native_tools);
+            if let Some(turn) = &l.turn
+                && !turn.unlinked_commands.is_empty()
+            {
+                details["unlinked_command_completions"] = json!(turn.unlinked_commands.len());
+                checked.bindings.extend_from_slice(&turn.unlinked_commands);
+            }
             details["gap_reasons"] = json!(d.gap_reasons);
             details["sampling"] = json!(batch.choices);
             checked.codex.push((selection, d));

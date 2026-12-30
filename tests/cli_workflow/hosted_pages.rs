@@ -75,6 +75,153 @@ fn sample() -> Value {
 }
 
 #[test]
+fn command_completion_on_either_side_of_task_complete_keeps_the_shipped_turn() {
+    for late in [true, false] {
+        let (w, id) = started("pages-command");
+        let mut rows: Vec<Value> = LOG
+            .lines()
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+        let call = "exec-example0000000001";
+        rows.insert(
+            3,
+            json!({"type":"response_item","payload":{
+                "type":"function_call","name":"shell_command","call_id":call,"arguments":"{}"
+            }}),
+        );
+        rows.insert(
+            if late { 6 } else { 5 },
+            json!({"type":"event_msg","payload":{
+                "type":"item_completed","thread_id":"example-session","turn_id":"turn-A",
+                "root_turn_id":"turn-A","item":{"type":"CommandExecution","id":call}
+            }}),
+        );
+        for (n, row) in rows.iter_mut().enumerate() {
+            row["ordinal"] = json!(n);
+        }
+        let source = [("cx", "t3-codex.jsonl")];
+        fs::write(
+            w.tree.join(source[0].1),
+            rows.iter().map(|r| format!("{r}\n")).collect::<String>(),
+        )
+        .unwrap();
+        let input = sample();
+        let runs = [id];
+        let before = snapshot(&w, &runs);
+        let plan = success(pages(&w, &input, &source, &[], None));
+        assert_eq!(plan["required_runs"], 1);
+        assert_eq!(plan["gaps"], json!([]));
+        let collect = |key| pages(&w, &input, &source, &runs, key);
+        let dry = success(collect(None));
+        assert_eq!(snapshot(&w, &runs), before);
+        let turn = &dry["turns"][0];
+        assert_eq!(turn["codex_turn"]["to"], if late { 5 } else { 6 });
+        assert_eq!(turn["requests"], 1);
+        assert_eq!(turn["observed_usage"]["input_tokens"], 30);
+        assert_eq!(turn["observed_usage"]["output_tokens"], 5);
+        assert_eq!(
+            turn["native_tools"],
+            json!({
+                "attempts":1,"confirmed":0,"unknown":1,"pending":0,"conflicts":0
+            })
+        );
+        let key = Some(dry["selection"].as_str().unwrap());
+        assert_eq!(success(collect(key))["turns"], dry["turns"]);
+        assert_eq!(success(collect(key))["events_written"], 0);
+        assert!(!snapshot(&w, &runs)[0].contains(call));
+    }
+}
+
+#[test]
+fn a_late_nested_command_needs_its_local_activity_and_cannot_settle_a_script() {
+    let (w, id) = started("pages-nested-command");
+    let runs = [id];
+    let mut input = sample();
+    let page = &mut input["pages"][0];
+    let native = "exec-private-nested-0001";
+    let item = json!({"type":"command_execution","runId":page["recentRuns"][0]["runId"],
+        "itemId":format!("turn-item:provider:codex:native-item:{native}")});
+    page["items"].as_array_mut().unwrap().push(item);
+    let files = [("cx", "t3-codex.jsonl")];
+    let mut rows: Vec<Value> = LOG
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    rows.insert(
+        3,
+        json!({"type":"response_item","payload":{
+            "type":"custom_tool_call","id":"ctc_private-script","name":"exec",
+            "status":"completed","call_id":"call_private-script","input":"private-input"
+        }}),
+    );
+    rows.push(json!({"type":"event_msg","payload":{
+        "type":"item_completed","thread_id":"example-session","turn_id":"turn-A",
+        "item":{"type":"CommandExecution","id":native,"source":"unified_exec_startup",
+                "process_id":"12345","status":"completed","exit_code":0}
+    }}));
+    let write = |rows: &[Value]| {
+        let mut log = String::new();
+        for (n, mut row) in rows.iter().cloned().enumerate() {
+            row["ordinal"] = json!(n);
+            log.push_str(&format!("{row}\n"));
+        }
+        fs::write(w.tree.join(files[0].1), log).unwrap();
+    };
+    write(&rows);
+    let before = snapshot(&w, &runs);
+    let plan = |p: &Value| pages(&w, p, &files, &[], None);
+    let collect = |key| pages(&w, &input, &files, &runs, key);
+    assert_eq!(success(plan(&input))["required_runs"], 1);
+    let dry = success(collect(None));
+    let turn = &dry["turns"][0];
+    assert_eq!(turn["unlinked_command_completions"], 1);
+    assert_eq!(turn["requests"], 1);
+    assert_eq!(turn["observed_usage"]["input_tokens"], 30);
+    assert_eq!(turn["observed_usage"]["output_tokens"], 5);
+    assert_eq!(turn["codex_turn"]["to"], 5);
+    assert_eq!(
+        turn["native_tools"],
+        json!({
+            "attempts":1,"pending":1,"confirmed":0,"unknown":0,"conflicts":0
+        })
+    );
+    let key = Some(dry["selection"].as_str().unwrap());
+    reject(plan(&sample()), "unverified_codex_turn");
+    for (field, other) in [
+        ("visibility", "inherited"),
+        ("type", "dynamic_tool"),
+        ("runId", "run:thread:demo:ordinal:1"),
+    ] {
+        let mut wrong = input.clone();
+        wrong["pages"][0]["items"][1][field] = json!(other);
+        reject(plan(&wrong), "unverified_codex_turn");
+    }
+    for (field, other) in [
+        ("source", "other"),
+        ("process_id", ""),
+        ("call_id", "call_private-script"),
+    ] {
+        let mut wrong = rows.clone();
+        wrong[6]["payload"]["item"][field] = json!(other);
+        write(&wrong);
+        reject(plan(&input), "unverified_codex_turn");
+    }
+    let mut wrong = rows.clone();
+    wrong[3]["payload"]["turn_id"] = json!("turn-B");
+    write(&wrong);
+    reject(plan(&input), "unverified_codex_turn");
+    let mut changed = rows.clone();
+    changed[6]["payload"]["item"]["exit_code"] = json!(1);
+    write(&changed);
+    reject(collect(key), "stale_selection");
+    write(&rows);
+    assert_eq!(snapshot(&w, &runs), before);
+    assert_eq!(success(collect(key))["turns"], dry["turns"]);
+    assert_eq!(success(collect(key))["events_written"], 0);
+    assert!(!snapshot(&w, &runs)[0].contains("private-"));
+}
+
+#[test]
 fn shipped_sample_plans_without_a_repository_and_cannot_confirm() {
     let w = Workspace::new("pages-sample");
     fs::write(w.tree.join("t3-codex.jsonl"), LOG).unwrap();

@@ -173,6 +173,36 @@ Direct imports, root turn selection and timeline selection cannot
 establish the native delegation. Single-header children without a fork
 continue to use the ordinary native child checks.
 
+### Late command completions
+
+For a completed T3 Codex turn (v4 or v5), keep the original file through
+the latest available results. A native `item_completed` with an item of
+type `CommandExecution` can follow `task_complete`. The thread and turn
+must match the closed root. Keep the ordinal sequence continuous
+through the completion. For a direct command, its item ID must identify one earlier
+`function_call` by `call_id` inside that turn. The call must be a native
+`shell_command`, `shell` or `exec_command`. Reused IDs, competing
+completions and contradictory identity fields invalidate the join.
+The T3 anchor must still be inside the turn. The completion cannot
+extend the range, allocate another attempt or admit later usage.
+
+The same join applies inside the turn. A notification alone leaves
+the outcome unknown. An explicit result or exit code can establish
+the outcome. The notification timestamp supplies no execution time.
+Conflicting result records retain a tool conflict. Preview again and
+confirm on the original Run, even if another turn has started.
+
+**Nested commands in Codex 0.180.0 Code Mode.** A script can start a
+process whose `exec-` item ID differs from every outer call ID. Use
+`--pages` and keep the local `command_execution` with that exact native
+ID on the same T3 Run, alongside the selected anchor. ART checks for
+the native `unified_exec_startup` item with a process ID and a Code Mode
+invocation in the closed turn. Without an exact call match, the preview
+reports `unlinked_command_completions` on that turn. The command's
+outcome cannot establish the result of a script. No new attempt or
+duration enters the Run. The single-item projection alone cannot
+verify such a nested command.
+
 ### Earlier disconnects
 
 Suppose root A has no terminal event and you want to select root C.
