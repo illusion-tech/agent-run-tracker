@@ -227,8 +227,8 @@ impl Source {
     // A capability is a supported combination, never proof about a Run.
     fn runtime(&self) -> Option<&'static str> {
         match self.source {
-            CODEX_CLI | CODEX_DESKTOP => Some("openai/codex"),
-            ANTIGRAVITY => Some("google/antigravity"),
+            CODEX_CLI | CODEX_DESKTOP => Some(agent_run_tracker::execution::CODEX),
+            ANTIGRAVITY => Some(agent_run_tracker::execution::ANTIGRAVITY_RUNTIME),
             CLAUDE_TRANSCRIPT => Some(agent_run_tracker::execution::CLAUDE),
             _ => None,
         }
@@ -243,6 +243,13 @@ fn sources_for(harness: &str) -> impl Iterator<Item = &'static Source> {
     SOURCES
         .iter()
         .filter(move |s| s.harnesses.contains(&harness))
+}
+
+/// The runtime checked by `check_source` for a T3 importer with a launch proof.
+pub(super) fn t3_runtime(adapter: &str) -> Option<&'static str> {
+    sources_for(T3)
+        .find(|s| s.adapter == adapter)
+        .and_then(Source::runtime)
 }
 
 /// Resolve a reader through the same surface/source relation as capabilities.

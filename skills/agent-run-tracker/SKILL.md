@@ -31,7 +31,11 @@ such as `preview`, `guidance`, `refine` and error messages.
 Use `art --json describe` to discover commands without opening a repository,
 logs or credentials. For `schema_version: 1`, follow `subcommands` and check
 the leaf's arguments, groups, constraints, result, streams and effects.
-Check the constraints for the selected adapter and mode. Combine common
+Place a global option at or below its `scope` path. Use `--minify` only
+once per report. Check the constraints for the selected adapter and mode,
+including `forbidden_values` in comma-separated gap reasons. For a T3 proof
+match the adapter and runtime in `ingest capabilities`. Use `ingest t3` for
+Claude Code under T3. Combine common
 result fields with every matching variant. Honor `selected_by` for a
 projected task report and treat omitted evidence as unknown.
 Read both streams and the exit status. On failure, use the final stderr

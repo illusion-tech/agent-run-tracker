@@ -451,10 +451,13 @@ impl Input<'_> {
     }
 }
 
+// Describe the two names without moving a private meter refusal into clap.
+pub(crate) const PRIMARY_SOURCES: [(&str, Primary); 2] =
+    [(CODEX_CLI, Primary::Cli), (CODEX_DESKTOP, Primary::Native)];
+
 pub(crate) fn primary(source: &str, cli: &GlobalOpts) -> Result<Primary, CliError> {
-    match source {
-        CODEX_CLI => Ok(Primary::Cli),
-        CODEX_DESKTOP => Ok(Primary::Native),
-        _ => Err(invalid(cli)),
-    }
+    PRIMARY_SOURCES
+        .into_iter()
+        .find_map(|(name, primary)| (name == source).then_some(primary))
+        .ok_or_else(|| invalid(cli))
 }

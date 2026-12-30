@@ -39,6 +39,7 @@ fn retry(code: &str) -> &'static str {
         | "run_status_mismatch"
         | "run_not_ended"
         | "run_not_found"
+        | "run_recorded_elsewhere"
         | "run_not_ready"
         | "lock_unverified"
         | "data_repo_required"
@@ -68,6 +69,11 @@ fn retry(code: &str) -> &'static str {
         | "activation_failed"
         | "pointer_cleanup_failed"
         | "deferred_cleanup_failed"
+        | "deferred_run_ended"
+        | "deferred_record_conflict"
+        | "deferred_source_changed"
+        | "deferred_data_repo_mismatch"
+        | "deferred_repo_mismatch"
         | "handoff_incomplete"
         | "link_readback_failed"
         | "watch_state_failed"
@@ -98,6 +104,7 @@ pub(super) fn rule(message: &str) -> Option<&'static str> {
         "dataset_undeclared",
         "work_item_elsewhere",
         "run_without_work_item",
+        "run_recorded_elsewhere",
         "pending_units_at_end",
         "work_item_after_end",
         "unregistered_harness",
@@ -116,6 +123,14 @@ pub(super) fn rule(message: &str) -> Option<&'static str> {
         "deferred_data_repo_mismatch",
         "deferred_repo_mismatch",
         "deferred_without_imports",
+        "deferred_unsupported_source",
+        "deferred_run_ended",
+        "deferred_until_before_since",
+        "deferred_until_before_written",
+        "deferred_import_unbound",
+        "deferred_source_changed",
+        "deferred_source_unidentified",
+        "deferred_record_conflict",
         "finalize_incomplete",
         "finalize_unstable",
         "copilot_hook_no_calls",
@@ -131,8 +146,77 @@ pub(super) fn rule(message: &str) -> Option<&'static str> {
         "source_anchor_mismatch",
         "copilot_hook_session_mismatch",
         "unsupported_claude_code_log",
+        "unsupported_mcode_log",
+        "unsupported_session_events",
+        "unsupported_engine_version",
+        "unsupported_model_call_source",
+        "unsupported_opencode_generation",
+        "unsupported_opencode_store",
+        "unsupported_zcode_store",
+        "missing_source_anchor",
+        "multiple_source_anchors",
+        "missing_engine_version",
+        "missing_execution_id",
+        "missing_session_id",
+        "missing_message_id",
+        "missing_response_id",
+        "missing_range_timestamp",
+        "missing_turn_baseline",
+        "invalid_session_event",
+        "invalid_opencode_row",
+        "invalid_zcode_row",
+        "invalid_model_call",
+        "invalid_parent_thread",
+        "invalid_json",
+        "inverted_range",
+        "mixed_mcode_records",
+        "mixed_transcript_records",
+        "mcode_usage_semantics_mismatch",
+        "opencode_usage_mismatch",
+        "zcode_usage_mismatch",
+        "turn_usage_mismatch",
+        "ambiguous_usage_overlap",
+        "unverified_desktop_tool",
+        "conflicting_desktop_tool",
+        "invalid_desktop_tool",
+        "missing_desktop_tool_identity",
+        "missing_desktop_tool",
+        "contradicted_usage",
+        "duplicate_message_id",
+        "duplicate_response_id",
+        "duplicate_tool_call_announcement",
+        "duplicate_tool_result",
+        "incomplete_tail",
+        "late_thread_identity",
+        "tool_duration_exceeds_span",
+        "unconnected_pages",
+        "unpaired_model_call",
+        "invalid_copilot_chat_span",
+        "invalid_copilot_otel_json",
+        "invalid_copilot_otel_span",
+        "invalid_copilot_session_json",
+        "copilot_content_capture",
+        "copilot_duplicate_response_id",
+        "copilot_duplicate_span_id",
         "copilot_missing_chat",
+        "copilot_missing_source_session",
+        "copilot_missing_tool_call_id",
+        "copilot_missing_tool_name",
+        "copilot_missing_usage_record",
         "copilot_multiple_source_sessions",
+        "copilot_no_final_chat",
+        "copilot_primary_conflict",
+        "copilot_primary_missing",
+        "copilot_reconciliation_field_conflict",
+        "copilot_retired_key_scheme",
+        "copilot_secondary_primary_mismatch",
+        "copilot_secondary_unmatched_call",
+        "copilot_tool_request_conflict",
+        "copilot_tool_source_session_mismatch",
+        "copilot_unverified_invocation",
+        "copilot_unverified_tool_invocation",
+        "copilot_unverified_usage_identity",
+        "copilot_usage_sequence_gap",
         "invalid_run_id",
     ]
     .into_iter()
@@ -146,6 +230,10 @@ impl CliError {
 
     pub(super) fn invalid_month(message: String) -> Self {
         Self::Validation(message).coded("invalid_year_month")
+    }
+
+    pub(super) fn invalid_work_item(message: String) -> Self {
+        Self::Validation(message).coded("invalid_work_item")
     }
 
     fn parts(self) -> (WriteError, Value) {
@@ -311,5 +399,26 @@ impl GlobalOpts {
         } else {
             eprintln!("{message}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_library_message_cannot_supply_its_own_code_or_retry_instruction() {
+        for tag in [
+            "private_id",
+            "preview_remote_read_failed",
+            "merge_authorization_required",
+        ] {
+            assert_eq!(rule(&format!("untrusted ({tag})")), None);
+        }
+        assert_eq!(rule("log (unsupported_codex_format) with a hint"), None);
+        assert_eq!(
+            rule("log (missing_source_anchor)"),
+            Some("missing_source_anchor")
+        );
     }
 }

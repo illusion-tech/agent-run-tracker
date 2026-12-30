@@ -41,6 +41,8 @@ pub(super) enum Access {
     Config,
     ReadRun,
     Run,
+    LinkCommit,
+    Restore,
     Pointer,
     End,
     Clear,
@@ -81,20 +83,29 @@ impl Access {
                 &["config", "worktree", "records"],
                 &["records", "local_state"],
             ),
-            Pointer | End => (
-                &["config", "worktree", "records"],
+            LinkCommit => (
+                &["config", "worktree", "records", "git"],
+                &["records", "local_state"],
+            ),
+            Restore => (&["config", "records"], &["records", "local_state"]),
+            Pointer => (
+                &["config", "worktree", "records", "git"],
+                &["records", "pointer", "local_state"],
+            ),
+            End => (
+                &["config", "worktree", "records", "local_state"],
                 &["records", "pointer", "local_state"],
             ),
             Clear => (
-                &["config", "worktree", "records"],
+                &["config", "worktree", "records", "local_state"],
                 &["pointer", "local_state"],
             ),
             Defer => (
-                &["config", "worktree", "records", "sources"],
+                &["config", "worktree", "records", "sources", "local_state"],
                 &["pointer", "local_state"],
             ),
             Finalize => (
-                &["config", "worktree", "records", "sources"],
+                &["config", "worktree", "records", "sources", "local_state"],
                 &["records", "local_state"],
             ),
             Register => (
@@ -102,7 +113,14 @@ impl Access {
                 &["records", "local_state"],
             ),
             Handoff => (
-                &["config", "worktree", "records", "sources"],
+                &[
+                    "config",
+                    "worktree",
+                    "records",
+                    "sources",
+                    "local_state",
+                    "git",
+                ],
                 &["records", "pointer", "local_state"],
             ),
             Source => (&["sources"], &[]),
@@ -118,9 +136,12 @@ impl Access {
                 &["records", "local_state"],
             ),
             Hooks => (&["config", "worktree"], &["hooks"]),
-            Links => (&["config", "records", "sources"], &["links"]),
+            Links => (&["config", "records", "sources"], &["links", "local_state"]),
             Sync => (&["config", "records"], &["records"]),
-            SyncGit => (&["config", "records", "git"], &["records", "git_objects"]),
+            SyncGit => (
+                &["config", "records", "git"],
+                &["records", "git_objects", "local_state"],
+            ),
             Cache | Report | TaskReport | List => (&["config", "records"], &["cache"]),
             Compare => (&["config", "records", "sources"], &["cache"]),
             Doctor => (&["config", "records", "git"], &["cache"]),
@@ -232,7 +253,7 @@ fn dependencies<'a>(command: &'a Command, arg: &'a Arg) -> std::collections::BTr
     result
 }
 
-fn argument(command: &Command, arg: &Arg) -> Value {
+fn argument(tree: &Command, command: &Command, path: &[String], arg: &Arg) -> Value {
     let id = arg.get_id().as_str();
     let range = arg.get_num_args().expect("built argument has arity");
     let mut conflicts = command.get_arg_conflicts_with(arg);
@@ -270,6 +291,28 @@ fn argument(command: &Command, arg: &Arg) -> Value {
         Some(Dependency::Unless(id)) => info["required_unless_present"] = json!([id]),
         None => {}
     }
+    if arg.is_global_set() {
+        // clap propagates a global flag down from its declaring command.
+        // In particular, --pretty is global inside report only.
+        let mut ancestor = tree;
+        let mut depth = 0;
+        for name in path {
+            if ancestor
+                .get_arguments()
+                .any(|a| a.is_global_set() && a.get_id() == id)
+            {
+                break;
+            }
+            ancestor = ancestor
+                .find_subcommand(name)
+                .expect("path from the built tree");
+            depth += 1;
+        }
+        info["scope"] = json!(&path[..depth]);
+    }
+    if id == "primary_source" {
+        info["values"] = json!(crate::hosted::meter::PRIMARY_SOURCES.map(|(name, _)| name));
+    }
     if let Some(separator) = arg.get_value_delimiter() {
         info["value_delimiter"] = json!(separator);
     }
@@ -292,6 +335,9 @@ fn has_arg(command: &Command, id: &str) -> bool {
 // takes evidence, but has its own execution ID and range checks.
 fn hosted_range(command: &Command) -> Value {
     let mut rule = json!({"if_present":"evidence_file"});
+    if let Some(runtime) = crate::capabilities::t3_runtime(command.get_name()) {
+        rule["requires_value"]["runtime"] = json!(runtime);
+    }
     if has_arg(command, "primary_source") {
         rule["if_absent"] = json!("primary_source");
     }
@@ -343,6 +389,14 @@ fn inspect_constraints(tree: &Command, command: &Command) -> Value {
         .filter(|id| !has_arg(import, id))
         .collect::<Vec<_>>();
         constraints.push(json!({"if_value":{"adapter":adapter.name()},"conflicts_with":excluded}));
+        if has_arg(import, "evidence_file") {
+            let runtime = crate::capabilities::t3_runtime(adapter.name())
+                .expect("T3 proof importer has a registered runtime");
+            constraints.push(
+                json!({"if_present":"evidence_file","if_value":{"adapter":adapter.name()},
+                "requires_value":{"runtime":runtime}}),
+            );
+        }
     }
     json!(constraints)
 }
@@ -350,7 +404,7 @@ fn inspect_constraints(tree: &Command, command: &Command) -> Value {
 fn description(tree: &Command, command: &Command, path: &[String]) -> Value {
     let arguments = command
         .get_arguments()
-        .map(|a| argument(command, a))
+        .map(|a| argument(tree, command, path, a))
         .collect::<Vec<_>>();
     let groups = command
         .get_groups()
@@ -573,7 +627,16 @@ mod tests {
                 .into_iter()
                 .map(|v| v.get_name().to_owned())
                 .collect();
-            assert_eq!(row["values"], json!(names));
+            if arg.get_id() == "primary_source" {
+                // Meter validation runs after parsing to preserve invalid_codex_meter.
+                assert!(names.is_empty());
+                assert_eq!(
+                    row["values"],
+                    json!(["codex_cli_jsonl", "codex_desktop_jsonl"])
+                );
+            } else {
+                assert_eq!(row["values"], json!(names));
+            }
             for field in ["requires", "required_unless_present", "conflicts_with"] {
                 for other in row[field].as_array().unwrap() {
                     assert!(args.iter().any(|a| a["id"] == *other), "{path:?}: {row}");

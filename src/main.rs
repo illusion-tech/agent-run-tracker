@@ -476,7 +476,7 @@ enum RunCommand {
     },
 
     /// 将提交关联到当前（或指定）Run。
-    #[command(add = receipt!(Run; ok: boolean, run_id: string, original_oid: string, path: string))]
+    #[command(add = receipt!(LinkCommit; ok: boolean, run_id: string, original_oid: string, path: string))]
     LinkCommit {
         #[arg(long)]
         oid: Option<String>,
@@ -549,7 +549,7 @@ enum RunCommand {
     /// 按原身份重建一个已结束的 Run，用于从私有上游日志重新采集 ART 不再读取的旧记录。
     /// 新建 Run 文件并写入给定的 `run_started` 与 `run_ended`，不读写工作树指针；文件已存在时拒绝。
     /// 之后用 `ingest --run` 与 `run link-commit --run` 补齐请求与提交关联。
-    #[command(add = receipt!(Run; ok: boolean, run_id: string, status: string, started_at_ms: integer, ended_at_ms: integer, wall_time_ms: integer))]
+    #[command(add = receipt!(Restore; ok: boolean, run_id: string, status: string, started_at_ms: integer, ended_at_ms: integer, wall_time_ms: integer))]
     Restore {
         #[arg(long)]
         run: String,
@@ -1174,7 +1174,7 @@ fn private_report_action() -> Option<&'static str> {
 // Clap rejects duplicates at a single level, but a global option on both
 // sides of a subcommand can silently override the earlier one. After a
 // successful parse only the option names matter, never their values.
-fn repeated_long_option() -> bool {
+fn repeated_long_option(only: Option<&str>) -> bool {
     let mut seen = std::collections::HashSet::new();
     env::args_os()
         .skip(1)
@@ -1183,7 +1183,10 @@ fn repeated_long_option() -> bool {
             let raw = arg.to_string_lossy();
             let name = raw.split('=').next().unwrap_or_default();
             let name = if name == "-q" { "--quiet" } else { name };
-            name.starts_with("--") && name != "--include-task" && !seen.insert(name.to_owned())
+            name.starts_with("--")
+                && name != "--include-task"
+                && only.is_none_or(|option| option == name)
+                && !seen.insert(name.to_owned())
         })
 }
 
@@ -1209,7 +1212,7 @@ fn check_report_flags(mut cli: Cli) -> Result<Cli, clap::Error> {
             action: RunCommand::Handoff { .. } | RunCommand::Backfill { .. }
         }
     ) {
-        if repeated_long_option() {
+        if repeated_long_option(None) {
             return Err(private(ErrorKind::ArgumentConflict));
         }
         if cli
@@ -1254,7 +1257,7 @@ fn check_report_flags(mut cli: Cli) -> Result<Cli, clap::Error> {
             _ => None,
         };
         if let Some((invalid, db, run)) = scoped {
-            if repeated_long_option() {
+            if repeated_long_option(None) {
                 return Err(private(ErrorKind::ArgumentConflict));
             }
             if invalid
@@ -1271,6 +1274,8 @@ fn check_report_flags(mut cli: Cli) -> Result<Cli, clap::Error> {
             {
                 return Err(private(ErrorKind::InvalidValue));
             }
+        } else if (*minify || cli.minify_report) && repeated_long_option(Some("--minify")) {
+            return Err(conflict("--minify 只能指定一次", "minify-repeated"));
         }
         *minify |= cli.minify_report;
         if *minify && !cli.json {
@@ -1772,7 +1777,7 @@ fn check_dataset(root: &Path, repo: &str, task_ids: &[String]) -> Result<(), Cli
 fn work_item_ids(tasks: Vec<String>) -> Result<Vec<String>, CliError> {
     let mut ids: Vec<String> = Vec::with_capacity(tasks.len());
     for task in tasks {
-        parse_work_item(&task).map_err(|e| CliError::Validation(e).coded("invalid_work_item"))?;
+        parse_work_item(&task).map_err(CliError::invalid_work_item)?;
         if !ids.contains(&task) {
             ids.push(task);
         }
@@ -2496,7 +2501,7 @@ fn handle_run(
 
         RunCommand::List { task, status, db } => {
             if let Some(task) = &task {
-                parse_work_item(task).map_err(CliError::Validation)?;
+                parse_work_item(task).map_err(CliError::invalid_work_item)?;
             }
             let data_repo = resolve_data_repo(cli.data_repo.as_deref(), cfg)?;
             let repo = resolve_repo_name(cli.repo.as_deref(), cfg);
@@ -6081,14 +6086,15 @@ fn handle_report(
             mut include_task,
             projection,
         } => {
-            let primary = parse_work_item(&task_id).map_err(CliError::Validation)?;
+            let primary = parse_work_item(&task_id).map_err(CliError::invalid_work_item)?;
             for extra in &include_task {
                 if parse_work_item(extra)
-                    .map_err(CliError::Validation)?
+                    .map_err(CliError::invalid_work_item)?
                     .repository
                     != primary.repository
                 {
-                    return Err(CliError::Validation("member_work_item_elsewhere".into()));
+                    return Err(CliError::Validation("member_work_item_elsewhere".into())
+                        .coded("member_work_item_elsewhere"));
                 }
             }
             let (store, _) = load_db_for_query(&data_repo, &repo, db.as_deref(), cfg)?;

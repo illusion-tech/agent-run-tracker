@@ -18,7 +18,7 @@ use agent_run_tracker::schema::{
     Completeness, EVENT_SCHEMA_VERSION, EventEnvelope, EventPayload, MetricMode, MetricScope,
     Provenance, RunStatus,
 };
-use agent_run_tracker::write::{DataRepo, RunOpen, RunRef, RunTxn};
+use agent_run_tracker::write::{DataRepo, RunOpen, RunRef, RunTxn, WriteError, resolve_run_file};
 use serde_json::{Value, json};
 
 use super::{
@@ -307,14 +307,24 @@ fn finish(
     git_dir: Option<&Path>,
 ) -> Result<(), CliError> {
     let data = DataRepo::new(root);
-    let mut txn = data.begin(
-        RunRef {
-            repo,
-            month,
-            run_id: id,
-        },
-        RunOpen::Existing,
-    )?;
+    let target = RunRef {
+        repo,
+        month,
+        run_id: id,
+    };
+    let mut txn = data.begin(target, RunOpen::Existing).map_err(|err| {
+        // A missing month prevents even placing the Run lock. Confirm absence
+        // only after a failed open, without creating the directory or masking
+        // a real lock refusal, a bad record or a dangling link.
+        if let WriteError::Runtime(message) = &err
+            && agent_run_tracker::fs_atomic::lock_code(message).is_none()
+            && let Ok(path) = resolve_run_file(root, repo, month, id)
+            && fs::symlink_metadata(path).is_err_and(|e| e.kind() == ErrorKind::NotFound)
+        {
+            return CliError::from(err).coded("run_not_found");
+        }
+        CliError::from(err)
+    })?;
     let path = txn.path().to_path_buf();
     if cli.json {
         require_utf8_path(&path, "Run 记录")?;
