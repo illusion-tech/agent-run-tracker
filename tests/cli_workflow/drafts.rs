@@ -449,6 +449,149 @@ fn reject_changed_identity_an_existing_task_or_a_prepared_handoff() {
     assert_eq!(run(&w, &["drafts"])["drafts"], json!([]));
 }
 
+fn with_readonly<T>(file: &std::path::Path, f: impl FnOnce() -> T) -> T {
+    let saved = fs::metadata(file).unwrap().permissions();
+    let mut readonly = saved.clone();
+    readonly.set_readonly(true);
+    fs::set_permissions(file, readonly).unwrap();
+    let result = f();
+    fs::set_permissions(file, saved).unwrap();
+    result
+}
+
+#[test]
+fn readonly_run_reports_the_persisted_receipt_before_retry() {
+    let w = Workspace::new("draft-readonly");
+    let (id, file) = start(&w, "openai/codex/desktop");
+    let original = fs::read(&file).unwrap();
+    apply(&w, &["shelve", "--expect-run", &id]);
+    let task = work_item("one");
+    let args = ["resume", "--run", &id, "--task", &task];
+    let key = selection(&w, &args);
+    let receipt = w.data.join(format!(".art/drafts/{id}.json"));
+    let frozen = fs::read(&receipt).unwrap();
+    let blocked = with_readonly(&receipt, || confirmed(&w, &args, &key));
+    assert_eq!(blocked.status.code(), Some(1));
+    let failure: Value = serde_json::from_slice(&blocked.stderr).unwrap();
+    assert_eq!(failure["code"], "draft_receipt_failed");
+    assert_eq!(failure["outcome"], "failed");
+    assert_eq!(failure["steps"]["receipt"], "failed");
+    assert_eq!(failure["steps"]["task_link"], "not_started");
+    assert_eq!(failure["retry"], "verify_target");
+    assert_eq!(fs::read(&receipt).unwrap(), frozen);
+    let (first, again) = with_readonly(&file, || {
+        (confirmed(&w, &args, &key), confirmed(&w, &args, &key))
+    });
+    let pending = &run(&w, &["drafts"])["drafts"][0];
+    assert_eq!(pending["resume_task"], task);
+    assert_eq!(pending["selection"], key);
+    assert_eq!(fs::read(&file).unwrap(), original);
+    assert!(!w.pointer().exists());
+    assert_eq!(summary(&w)["total_runs"], 0);
+    for (out, receipt) in [(first, "completed"), (again, "already_done")] {
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        let err: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(err["outcome"], "partial", "{err}");
+        assert_eq!(err["retry"], "verify_target");
+        assert_eq!(err["code"], "draft_task_link_failed");
+        assert_eq!(err["operation"], "resume");
+        assert_eq!(err["run_id"], id);
+        assert_eq!(
+            err["steps"],
+            json!({
+                "receipt":receipt, "task_link":"failed", "pointer":"not_started", "receipt_cleanup":"not_started"
+            })
+        );
+        assert!(!err.to_string().contains(&key));
+    }
+    refused(
+        w.run(
+            &w.tree,
+            &["resume", "--run", &id, "--task", &work_item("two")],
+        ),
+        "draft_target_mismatch",
+    );
+    success(confirmed(&w, &args, &key));
+    assert_eq!(run(&w, &["status"])["task_ids"], json!([task]));
+    assert_eq!(fs::read_to_string(&file).unwrap().lines().count(), 2);
+    assert_eq!(run(&w, &["drafts"])["drafts"], json!([]));
+}
+
+// A Windows handle can allow reads while blocking deletion, including
+// retries that find a previously committed prefix on disk.
+#[cfg(windows)]
+#[test]
+fn draft_cleanup_failures_report_each_durable_step() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let hold = |path: &std::path::Path| {
+        fs::File::options()
+            .read(true)
+            .share_mode(3)
+            .open(path)
+            .unwrap()
+    };
+    let w = Workspace::new("draft-cleanup");
+    let (id, file) = start(&w, "openai/codex/desktop");
+    let release = ["abandon", "--expect-run", &id];
+    let key = selection(&w, &release);
+    let check = |args: &[&str], key: &str, code: &str, steps: Value| {
+        let out = confirmed(&w, args, key);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(out.stdout.is_empty());
+        let err: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(err["outcome"], "partial", "{err}");
+        assert_eq!(err["retry"], "verify_target");
+        assert_eq!(err["code"], code);
+        assert_eq!(err["steps"], steps);
+        assert_eq!(err["run_id"], id);
+        assert!(!err.to_string().contains(key));
+        assert_eq!(run(&w, &["status"])["pointer_state"], "draft_pending");
+        assert_eq!(summary(&w)["total_runs"], 0);
+    };
+    let pointer = hold(&w.pointer());
+    for state in ["completed", "already_done"] {
+        check(
+            &release,
+            &key,
+            "pointer_cleanup_failed",
+            json!({
+                "receipt":state, "pointer":"failed"
+            }),
+        );
+    }
+    drop(pointer);
+    success(confirmed(&w, &release, &key));
+    assert!(!w.pointer().exists());
+
+    let task = work_item("one");
+    let resume = ["resume", "--run", &id, "--task", &task];
+    let next = selection(&w, &resume);
+    // Allow the receipt to be replaced, then withhold deletion on retry.
+    let partial = with_readonly(&file, || confirmed(&w, &resume, &next));
+    assert_eq!(partial.status.code(), Some(1));
+    let receipt = w.data.join(format!(".art/drafts/{id}.json"));
+    let held = hold(&receipt);
+    for state in ["completed", "already_done"] {
+        check(
+            &resume,
+            &next,
+            "draft_receipt_cleanup_failed",
+            json!({
+                "receipt":"already_done", "task_link":state,
+                "pointer":state, "receipt_cleanup":"failed"
+            }),
+        );
+    }
+    let linked = fs::read(&file).unwrap();
+    drop(held);
+    success(confirmed(&w, &resume, &next));
+    assert_eq!(run(&w, &["status"])["task_ids"], json!([task]));
+    assert_eq!(fs::read(&file).unwrap(), linked);
+    assert_eq!(fs::read_to_string(&file).unwrap().lines().count(), 2);
+    assert!(!receipt.exists());
+}
+
 #[test]
 fn replay_each_interrupted_prefix_including_a_link_already_appended() {
     let w = Workspace::new("draft-crash");

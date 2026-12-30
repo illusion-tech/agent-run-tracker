@@ -24,6 +24,9 @@ or `rebuild_repo_dir` after a local disposition or resume. Reopening the
 SQLite file retains its last snapshot. `ingest_events` rejects an entire
 batch containing a draft owner in that snapshot with `run_is_draft`,
 including a replay of the original start.
+On a [draft confirmation failure](cli-design.md#local-drafts), check
+`outcome`, `steps` and `retry` even when the process exits without a
+success receipt. A partial resume may already be bound to its first task.
 
 The next release can [plan from T3 pages](cli-design.md#plan-from-host-pages).
 Check `sources[].timeline.pages.schema_version = 1`. ART 0.12.1

@@ -1229,6 +1229,26 @@ link. Its original ID, start clock and month remain in effect, including
 time spent shelved. Verify the pointer and link. Add other genuine work
 items with `link-task` and complete normal import, readiness and end checks.
 
+**Confirmation failures.** Once writing begins, the JSON diagnostic
+names the verified `run_id` and `operation` (`shelve`, `abandon` or
+`resume`). Read the [exit contract](#5-exit-code-contract) and the
+following `steps` before deciding how to recover.
+
+| Step | Failure code | What to check |
+| --- | --- | --- |
+| `receipt` | `draft_receipt_failed` | Check whether the original disposition or the confirmed resume task was saved. |
+| `task_link` (resume) | `draft_task_link_failed` | Verify the original JSONL and its first task link. Repair write access if necessary. |
+| `pointer` | `pointer_cleanup_failed` on release, `activation_failed` on resume | Verify the pointer in the original worktree. |
+| `receipt_cleanup` (resume) | `draft_receipt_cleanup_failed` | Verify the matching link and pointer. The receipt still blocks ordinary writes while present. |
+
+A confirmed receipt gives `outcome: "partial"` on a later failure,
+including when a retry finds it `already_done`. An unsuccessful first
+write gives `failed` if the old state is intact and `unknown` if the
+result cannot be established. A later step can be `unknown` within a
+partial result. All these write failures require `verify_target`.
+Read the private selection from the verified receipt or the original
+preview. Diagnostics omit it.
+
 **Recovery.** Check both `run drafts` and `run status` after lost output.
 A receipt with no `resume_task` and an idle worktree confirms release.
 With the same pointer still present, repeat the original release confirmation.

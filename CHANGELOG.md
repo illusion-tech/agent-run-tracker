@@ -15,6 +15,8 @@ are described on their GitHub Release pages.
   evidence and claim ownership outside reports and publication.
   Linked T3 children remain reportable while their parent is a draft.
   Incremental SQLite imports reject batches containing a draft Run.
+  If confirmation stops mid-write, JSON diagnostics identify the saved
+  steps and which target to verify before retrying.
 
 - **Check where to record before starting** (#203). Run
   `art --json --data-repo "$data" --repo "$repo" preflight --task "$task" --harness "$harness" --runtime "$runtime"`

@@ -125,6 +125,34 @@ fn apply(
     let row =
         drafts::transition(cwd, &root, &repo, id, action, expected).map_err(|err| match err {
             TransitionError::Write(err) => error(err),
+            TransitionError::Confirmation { code, error, steps } => {
+                let operation = match action {
+                    Action::Release(Disposition::Shelved) => "shelve",
+                    Action::Release(Disposition::Abandoned) => "abandon",
+                    Action::Resume(_) => "resume",
+                };
+                if cli.json {
+                    CliError::Detailed(
+                        error,
+                        json!({
+                            "code":code, "run_id":id, "operation":operation,
+                            "outcome":steps.outcome(), "steps":steps
+                        }),
+                    )
+                } else {
+                    let message = msg!(
+                        cli.lang,
+                        "draft-write-stopped",
+                        id = id,
+                        code = code,
+                        reason = cli.lang.diagnostic(error.message())
+                    );
+                    match error {
+                        WriteError::Runtime(_) => CliError::Runtime(message),
+                        WriteError::Validation(_) => CliError::Validation(message),
+                    }
+                }
+            }
             TransitionError::InterruptedStart(found) if cli.json => CliError::Detailed(
                 WriteError::Runtime("interrupted_start".into()),
                 json!({"code":"interrupted_start","interrupted_start": found}),
