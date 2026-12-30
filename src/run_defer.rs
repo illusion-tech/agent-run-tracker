@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use agent_run_tracker::adapters::claude_code;
 use agent_run_tracker::adapters::claude_transcript::{Cutoff, Held, TranscriptFilter};
-use agent_run_tracker::config::{ActiveRunLock, current_git_dir};
+use agent_run_tracker::config::current_git_dir;
 use agent_run_tracker::deferred::{self, Deferred, DeferredImport, Entry};
 use agent_run_tracker::git_dir::common_git_dir;
 use agent_run_tracker::identity::CLAUDE_TRANSCRIPT;
@@ -21,7 +21,7 @@ use agent_run_tracker::write::{DataRepo, RunOpen, RunRef, WriteError, run_has_en
 use serde_json::{Value, json};
 
 use super::{
-    ActiveWrite, CliError, GlobalOpts, active_data_root, bytes_digest, format_ms, no_current_run,
+    ActiveWrite, CliError, GlobalOpts, active_data_root, bytes_digest, format_ms, lock_active_run,
     now_ms, run_end,
 };
 
@@ -275,7 +275,12 @@ fn bind(id: &str, import: ImportPending, until: i64) -> Result<DeferredImport, C
 ///
 /// A record left by an interrupted deferral of the same Run is completed,
 /// never replaced: its cutoff stays.
-pub(super) fn defer(cwd: &Path, cli: &GlobalOpts, mut plan: Plan) -> Result<(), CliError> {
+pub(super) fn defer(
+    cwd: &Path,
+    cli: &GlobalOpts,
+    expected: Option<&str>,
+    mut plan: Plan,
+) -> Result<(), CliError> {
     // An empty list declares no gap, so `finalize` can still end complete.
     plan.gap_reason = declared(plan.gap_reason.as_deref()).map(str::to_owned);
     if pending_state::names_uncollected_tail(plan.gap_reason.as_deref()) {
@@ -284,8 +289,7 @@ pub(super) fn defer(cwd: &Path, cli: &GlobalOpts, mut plan: Plan) -> Result<(), 
                 .to_owned(),
         ));
     }
-    let tree = ActiveRunLock::acquire(cwd)?;
-    let active = tree.load()?.ok_or_else(|| no_current_run(cli, &tree))?;
+    let (tree, active) = lock_active_run(cwd, cli, expected)?;
     let id = active.run_id.clone();
     validate_run_id(&id).map_err(CliError::Validation)?;
     let root = active_data_root(cwd, cli, &active, ActiveWrite::Finish)?;
@@ -300,8 +304,10 @@ pub(super) fn defer(cwd: &Path, cli: &GlobalOpts, mut plan: Plan) -> Result<(), 
         },
         RunOpen::Existing,
     )?;
-    run_end::check_active_record(&txn, &active)?;
-    if run_has_ended(txn.contents()) {
+    if run_end::check_active_record(&txn, &active)?.is_some() {
+        if expected.is_some() {
+            return Err(super::active_error("active_run_ended"));
+        }
         return Err(CliError::Validation(format!(
             "Run `{id}` 已结束，不能推迟收尾；核对后用 art run clear-ended 清理指针 (deferred_run_ended)"
         )));

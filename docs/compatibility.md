@@ -14,6 +14,17 @@ repository pin before sharing such Runs. Existing files require no edits.
 Rebuilding a report cannot recover requests that a previous import
 refused. Verify the delegation and preview the original file again.
 
+The next release also adds [`--expect-run`](cli-design.md#guard-a-write-to-the-active-run)
+for writes to the active Run. It requires no record, pointer or cache
+migration. Existing commands keep their targeting rules. A conflicting
+status on an implicit end adds `code: "run_status_mismatch"` to the JSON
+error. Scripts that retry a write should save the start receipt and
+pass the same ID on every attempt. Check the command's help before use.
+With ART 0.12.1 or earlier, use the original explicit destination, Run
+and month where supported.
+Verify any end before clearing its matching pointer. Avoid an unguarded
+retry if another executor could have taken over.
+
 ## Upgrades move forward
 
 1. **Finish interrupted transfers.** Use the same build and private evidence

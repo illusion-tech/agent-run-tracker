@@ -14,6 +14,10 @@ are described on their GitHub Release pages.
   to check Run count, token bounds and gaps. Page through Run rows,
   warnings or member assignments with
   [`--limit` and `--offset`](docs/cli-design.md#select-task-fields).
+- **Protect a Run from a previous executor's retries** (#200). Supply the
+  original `--expect-run <RUN_ID>` to `run end`, `run defer`, `run link-task`,
+  `run link-commit` and direct imports that can use the current Run.
+  ART checks ownership under lock. A matching end clears the pointer.
 - **Import Codex children with inherited history in T3** (#197).
   Supply the complete numbered file and a verified native delegation.
   ART checks the parent and child headers and counts only the child's
@@ -33,6 +37,10 @@ are described on their GitHub Release pages.
 
 ### Upgrading
 
+- The guard is optional. Existing calls and stored data keep their
+  behavior. Update scripts that retry after a timeout to
+  [reuse the saved ID and verify the original record](docs/cli-design.md#guard-a-write-to-the-active-run).
+  Explicit `--run` continues to leave the pointer in place.
 - Upgrade readers and validators before sharing new records. ART 0.12.1
   cannot read the new `codex_child_history` observation. Older records
   remain readable without migration. Check for

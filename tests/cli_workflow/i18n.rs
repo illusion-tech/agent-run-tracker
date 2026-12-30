@@ -30,6 +30,19 @@ fn success(lang: &str, args: &[&str]) -> String {
 fn help_is_local_before_config_or_execution() {
     for lang in ["en", "zh-CN"] {
         let end = success(lang, &["run", "end", "--help"]);
+        assert!(
+            end.contains("--expect-run <RUN_ID>") && end.contains("clear-ended"),
+            "{end}"
+        );
+        for command in [
+            ["run", "link-commit"],
+            ["run", "link-task"],
+            ["run", "defer"],
+            ["ingest", "codex"],
+        ] {
+            let help = success(lang, &[command[0], command[1], "--help"]);
+            assert!(help.contains("--expect-run <RUN_ID>"), "{help}");
+        }
         for gap in [
             "pending_tool_result",
             "unresolved_tool_results",

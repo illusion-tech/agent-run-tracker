@@ -296,16 +296,30 @@ start, stop and reconcile the returned record before you retry.
 
 ## Record and verify
 
+Set `$run` and `$month` from the start receipt. Check the exact write
+command's `--help` for `--expect-run`. Where available, pass it on every
+write that uses the active pointer, including the first attempt. The ID
+check and write share the worktree lock. Never combine it with `--run`.
+A prior `run status` cannot reserve the worktree.
+
+If the option is missing (including ART 0.12.1), use the original
+`--repo "$repo" --data-repo "$data"` with `--run "$run" --year-month "$month"`
+where supported. An explicit end needs [separate pointer cleanup](references/reconciliation.md#clear-a-pointer-after-end).
+For a pointer-only operation such as `defer`, retain exclusive control or
+upgrade. [Reconcile a lost receipt](references/reconciliation.md#recover-a-lost-receipt)
+before retrying. Keep the saved ID even if another Run has started.
+
 - **Work items.** Link each work item that joins later with
-  `art --json run link-task --task "$task"` before the end. Links are only
-  added, and repeating one changes nothing. `art run end` refuses a Run without
-  a work item, and an ended Run takes no new one.
+  `art --json run link-task --expect-run "$run" --task "$task"` before the end.
+  Links are only added. Repeating one changes nothing. `art run end` refuses
+  a Run without a work item, and an ended Run takes no new one.
 - **Commits.** Recheck the active Run, then link each real commit by its
-  verified original OID with `art --json run link-commit --oid "$oid"`. Run it
-  in the Run's worktree, or with `--run` in a linked worktree of the same
-  repository while the Run is active. There an abbreviation is expanded, and
-  the returned `original_oid` is the full OID recorded. Anywhere else, such as
-  another clone, a fork or after the end, pass the full OID. Add
+  verified original OID. In the original worktree use
+  `art --json run link-commit --expect-run "$run" --oid "$oid"`.
+  In a linked worktree use the explicit Run and month instead. While the
+  Run is active in either worktree, ART expands an abbreviation and returns
+  the full OID as `original_oid`. In another clone, in a fork or after the
+  end, pass the full OID. Add
   `--role contributing` for a supporting Run. Use the returned `Agent-Run:`
   trailer only where project policy permits it.
 - **Usage and end.** [Inspect, import and end the Run](references/ingestion.md),

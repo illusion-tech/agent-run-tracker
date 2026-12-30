@@ -12,6 +12,8 @@ use serde_json::Value;
 
 use super::{art_bin, run_git, temp_dir};
 
+#[path = "expected_run.rs"]
+mod expected_run;
 #[path = "hosted.rs"]
 mod hosted;
 #[path = "registration.rs"]
@@ -736,6 +738,12 @@ fn linked_worktrees_and_explicit_run_targets_keep_independent_pointers() {
     let other_state = success(w.run(&other, &["status"]));
     assert_eq!(other_state["active"]["run_id"], second["run_id"]);
     let id = first["run_id"].as_str().unwrap();
+    {
+        let _held = ActiveRunLock::acquire(&w.tree).unwrap();
+        let other_id = second["run_id"].as_str().unwrap();
+        let linked = success(w.run(&other, &["link-commit", "--expect-run", other_id]));
+        assert_eq!(linked["run_id"], other_id);
+    }
     success(w.run(&other, &["link-commit", "--run", id, "--year-month", MONTH]));
     let ended = success(w.run(
         &other,

@@ -1004,7 +1004,7 @@ impl Input {
                     .get(i)
                     .or_else(|| self.year_month.first())
                     .cloned();
-                resolve_run_target(cwd, cfg, cli, Some(id.clone()), month)
+                resolve_run_target(cwd, cfg, cli, id.clone(), month)
             })
             .collect::<Result<_, _>>()?;
         let stdin = self.evidence_file == Path::new("-");

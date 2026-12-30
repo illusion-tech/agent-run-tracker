@@ -322,9 +322,9 @@ Follow these rules when you work with a Run:
   `--counter-start` cannot prove zero initial usage. Check
   [verified process metering](#verified-codex-process-metering) before
   importing a first turn that needs launch evidence.
-- For a normal end, run `art run end` in the original worktree without `--run`
-  and verify that the pointer clears. With `--run`, name the original
-  destination and month; this explicit end leaves the pointer in place.
+- For a normal end, use `art run end --expect-run "$run" --status succeeded`
+  in the original worktree with the saved ID and actual status. Check the
+  receipt and pointer. An explicit end with `--run` leaves the pointer in place.
 
 Both forms of end require one matching `run_started` in the target JSONL and
 compute the elapsed time from its timestamp. Before ART writes a new terminal
@@ -341,6 +341,58 @@ Releases before `v0.3.0` can record zero elapsed time on an explicit end
 without a matching active pointer, and give no warning. The Skill keeps
 [safeguards for saved Runs](../skills/agent-run-tracker/references/reconciliation.md#recover-a-saved-run)
 for these releases.
+
+### Guard a write to the active Run
+
+Save the `run_id` and `year_month` from the start receipt together with the
+data directory and dataset. Use that ID on the first write and every retry.
+The following commands assume an approved Codex CLI log and the original
+worktree.
+
+```sh
+art --json run link-task --expect-run "$run" --task "$task"
+art --json run link-commit --expect-run "$run" --oid "$oid"
+art --json ingest codex --expect-run "$run" --file "$log" --execution-id "$execution"
+art --json run end --expect-run "$run" --status succeeded
+```
+
+`--expect-run` checks the full ID under the worktree lock and keeps the
+lock through the write. A matching end or deferral releases the pointer.
+Links and imports leave it in place. The saved destination and month still
+apply. An optional `--repo`, `--data-repo` or supported `--year-month` must
+agree with the pointer. `--run` and `--expect-run` are mutually exclusive.
+Omitting both still selects the current Run. A separate `run status` check
+cannot reserve that Run for a later command.
+
+**If a receipt is lost**, first check the original JSONL and
+`art --json run status`. Check `art --json run deferred` for a deferral.
+If the write is present, verify its contents. For an end, check the status
+and times and [clear only a matching leftover pointer](#release-a-pointer-after-the-run-ended).
+If still needed, repeat the same guarded command, including the original
+OID, source, bounds and execution ID as applicable. Never replace the saved
+ID with the one from a later status check. If the pointer still names
+the ended Run, a retry with the same status returns `already_ended: true`,
+preserves the original end declaration and clears the matching pointer.
+
+These refusals exit with code 1 and include a stable `code` in JSON.
+They leave Run files and pointer ownership unchanged.
+
+| Code | Recovery |
+| --- | --- |
+| `no_active_run` | The pointer is absent. Check the saved records for completion and retain any `interrupted_start` notice. |
+| `active_run_mismatch` | Another Run owns the worktree. Leave it alone and reconcile the original Run separately. |
+| `handoff_pending` | [Resume the handoff](#hand-off-a-worktree) with its original evidence and `resume_selection`. |
+| `active_run_ended` | A guarded link, import or deferral found a terminal record. Verify it before cleanup. Use explicit targeting for authorized late evidence. |
+| `run_status_mismatch` | The stored end disagrees with `--status`. Verify the original result before clearing the pointer. |
+
+**Older writers.** Check the specific command's `--help`. ART 0.12.1 and
+earlier lack this guard. Where supported, use the verified original
+`--data-repo`, `--repo`, `--run` and `--year-month` from the outset.
+After an explicit end, verify the record and use `run clear-ended "$run"`
+only if the same pointer remains. For `defer` or an older command without
+explicit targeting, keep exclusive control of the worktree through
+verification and writing, or upgrade. Never retry an unguarded write
+after losing control of the worktree.
 
 ### Git directory discovery
 
@@ -376,16 +428,18 @@ require the original record.
 
 If the file disappears or changes, keep the pointer. Restore the data branch
 that holds the original JSONL, verify it against `art --json run status` and
-retry the same command. Do not create an empty JSONL or add `--run` to bypass
-the check: an import or commit link with an explicit `--run` can create a
-file. A producer ID registered before a failed commit can be reused on retry.
+[retry with the original ID](#guard-a-write-to-the-active-run). Do not create
+an empty JSONL or add `--run` to bypass the check. An explicit import or
+commit link can create a file. A producer ID registered before a failed
+commit can be reused on retry.
 
 Do not switch data branches while ART is writing. Git does not honor the Run
 lock and can change a path between the final check and the rename.
 
 ### Startup and failure recovery
 
-Start, end without `--run`, `defer` and `clear-ended` take an exclusive
+Start, end without `--run`, `defer`, `clear-ended` and writes with
+`--expect-run` take an exclusive
 `<git-dir>/art/active-run.json.lock` before they read the pointer, and then
 the Run file lock. Each linked worktree has a pointer lock of its own. Start
 exits with code `1` and writes no new Run if the Git directory cannot be
@@ -398,7 +452,8 @@ and retry only after you have fixed the cause and confirmed that the record is
 gone and the worktree idle. If the removal failed, keep the reported record
 for recovery.
 
-Repeat a command that was killed. The next command takes over a lock that the
+Before repeating an interrupted command, [verify the target and the saved result](#guard-a-write-to-the-active-run).
+The next command takes over a lock that the
 killed process left
 ([architecture section 6.8](architecture.md#lock-files)). It never takes over a
 lock that a process still holds, and refuses in two cases with exit code `1`:
@@ -471,9 +526,9 @@ before you upgrade. Work in the original worktree, with the build and the data
 branch that started the Run.
 
 1. Check `art --json run status` and confirm the original Run and JSONL. When
-   the work is complete, run `art run end` without `--run`, with the actual
-   status and coverage. Verify that `active` is null and that the file has one
-   end event.
+   the work is complete, retain exclusive control of the worktree and run
+   `art run end` without `--run`, with the actual status and coverage.
+   Verify that `active` is null and that the file has one end event.
 2. Stop all writers and move the complete JSONL into the correct `YYYY-MM`
    directory. Stop if another copy exists.
 3. Upgrade ART, validate the data and check the rebuilt event count.
@@ -506,7 +561,7 @@ art --json run status
 ```
 
 For an open Run that is ready to finish, pass the same absolute `--data-repo`
-to `art run end` without `--run`, with the actual outcome and coverage. Both
+to `art run end --expect-run "$run"` with the actual outcome and coverage. Both
 commands require that the old path resolves to the given directory and that
 the original record matches the pointer. Stop if you cannot establish the
 directory or if events were split across files. Never edit the pointer to
@@ -887,7 +942,7 @@ original release file. Do not run an older writer against a prepared ticket.
 
 #### Link work items
 
-`art run link-task --task <TASK_ID>... [--run <RUN_ID>] [--year-month <YYYY-MM>]`
+`art run link-task --task <TASK_ID>... [--expect-run <RUN_ID> | --run <RUN_ID>] [--year-month <YYYY-MM>]`
 links work items to the active Run, or to the Run that `--run` names.
 
 - Links are only added, never removed. A work item that the Run already links
@@ -899,7 +954,7 @@ links work items to the active Run, or to the Run that `--run` names.
 
 ```text
 art run link-commit [--oid <SHA>] [--role primary-author|contributing] [--pr <N>]
-                    [--run <RUN_ID>] [--year-month <YYYY-MM>]
+                    [--expect-run <RUN_ID> | --run <RUN_ID>] [--year-month <YYYY-MM>]
 ```
 
 `link-commit` records the full OID of a commit, which `art sync pr` maps and
@@ -954,7 +1009,8 @@ A refused `--oid` writes nothing:
 
 ```text
 art run end --status <STATUS> [--completeness <LEVEL>] [--gap-reason <TEXT>]
-            [--known-wait-ms <MS>] [--run <RUN_ID>] [--year-month <YYYY-MM>]
+            [--known-wait-ms <MS>] [--expect-run <RUN_ID> | --run <RUN_ID>]
+            [--year-month <YYYY-MM>]
 ```
 
 - The status is `succeeded`, `failed`, `cancelled`, `aborted` or `incomplete`.
@@ -1021,7 +1077,7 @@ can start another Run.
 
 ```text
 art run defer --status <STATUS> [--gap-reason <TEXT>] [--known-wait-ms <MS>]
-              [--until-ms <MS>]
+              [--until-ms <MS>] [--expect-run <RUN_ID>]
 ```
 
 - **Sources.** Only a Run that holds nothing but Claude Code transcript
@@ -1053,8 +1109,9 @@ art run defer --status <STATUS> [--gap-reason <TEXT>] [--known-wait-ms <MS>]
   recorded time counts. If a unit has no time at all, an explicit `--until-ms`
   is refused.
 - **Interrupted deferral.** If `defer` stopped between saving the record and
-  releasing the pointer, run it again. It completes the deferral with the
-  saved record, and the cutoff stays.
+  releasing the pointer, retry with `--expect-run` and the original ID.
+  It completes the deferral with the saved record and cutoff. If the
+  pointer has moved, check `run deferred` for the original ID.
 
 `--json` reports `run_id`, `path`, `deferred_at_ms`, `until_ms`, `status` and
 the number of `selections`. `defer` refuses with exit code `2` and leaves the
@@ -1333,10 +1390,15 @@ reads, what its bounds select, and what preview and import report.
 | `zcode` | Usage tables of a [ZCode session store](sources/zcode_session_store.md) | `--since-ms <MS>`, `--until-ms <MS>`; `--source-anchor` names the session and is required |
 | `opencode` | Sessions, messages and parts of an [OpenCode session store](sources/opencode_session_store.md) | `--from-seq <N>`, `--to-seq <M>`; `--source-anchor` names the session and is required |
 
-All of them take `--file <PATH>`, `--run <RUN_ID>`, `--year-month <YYYY-MM>`,
+All of them take `--file <PATH>`, `--year-month <YYYY-MM>`,
 `--producer-id <ID>`, `--source-anchor <ID>` and, unless the table says
-otherwise, `--finalize`. The [Copilot commands](#copilot-sources) take other
-options.
+otherwise, `--finalize`. For a direct import use
+[`--expect-run <RUN_ID>`](#guard-a-write-to-the-active-run) to guard the
+active destination or `--run <RUN_ID>` for an explicit target. A stale
+expectation stops the command before reading the native log or reserving
+a producer. The [Copilot commands](#copilot-sources), T3 imports and
+verified process metering still require explicit targets. The read-only
+preview does not accept `--expect-run`.
 
 `art ingest inspect <adapter> --file <PATH>` previews an import, where
 `<adapter>` is the name of the import command. It checks the parsed events for
@@ -2264,7 +2326,7 @@ put counters in the launch file.
 
 If an observed attempt still has no confirmed terminal, first seek a
 matching result. To close with that gap use
-`art run end --status succeeded --completeness partial --gap-reason unresolved_tool_results`
+`art run end --expect-run "$run" --status succeeded --completeness partial --gap-reason unresolved_tool_results`
 when the work succeeded. Choose the actual work status. Include separate
 reasons for missing model responses. An unresolved tool can later be
 confirmed by importing into its original Run, even after handoff. Inspect

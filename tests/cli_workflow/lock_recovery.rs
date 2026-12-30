@@ -39,7 +39,13 @@ impl Cli {
         let deadline = Instant::now() + Duration::from_secs(20);
         let left = loop {
             let text = fs::read_to_string(self.pointer_lock()).unwrap_or_default();
-            if text.ends_with('\n') && text.contains("run_id") == noted {
+            // On takeover the mark can still name the killed process. Only
+            // the OS guard proves that a writer has the worktree again.
+            if text.ends_with('\n')
+                && text.contains("run_id") == noted
+                && let Ok(guard) = fs::File::open(self.pointer_lock().with_extension("lock.guard"))
+                && matches!(guard.try_lock_shared(), Err(fs::TryLockError::WouldBlock))
+            {
                 break Some(text);
             }
             if Instant::now() > deadline || child.try_wait().unwrap().is_some() {
@@ -47,10 +53,15 @@ impl Cli {
             }
             std::thread::sleep(Duration::from_millis(2));
         };
+        // Seeing the lock file alone could catch a short-lived lookup.
+        // A competing writer must stay excluded while the data lock is held.
+        let contender = ActiveRunLock::acquire(&self.root);
         child.kill().unwrap();
         child.wait().unwrap();
         drop(held);
         let left = left.expect("art did not take the lock of the worktree");
+        let err = contender.unwrap_err();
+        assert!(err.ends_with("(lock_held)"), "{err}");
         assert_eq!(fs::read_to_string(self.pointer_lock()).unwrap(), left);
         left
     }
@@ -233,6 +244,31 @@ fn killed_commands_are_repeated_without_deleting_a_lock() {
 }
 
 #[test]
+fn expected_appends_hold_the_pointer_while_waiting_for_the_write_transaction() {
+    let cli = Cli::new();
+    let (id, run_file) = cli.start();
+    let log = cli.write(&unanswered());
+    let pointer = fs::read(cli.pointer()).unwrap();
+    let before = fs::read(&run_file).unwrap();
+    let task = ["run", "link-task", "--task", "gh:illusion-tech/demo#2"];
+    let import = ["ingest", "claude-code", "--file", &log];
+    for args in [task, import] {
+        let args = [&args[..], &["--expect-run", &id]].concat();
+        // The data lock prevents any commit. A lock-free lookup or a guard
+        // dropped at resolution would leave no worktree lock to recover.
+        cli.kill_waiting(&args, false);
+        assert_eq!(fs::read(cli.pointer()).unwrap(), pointer);
+        assert_eq!(fs::read(&run_file).unwrap(), before);
+        assert!(!cli.pending_record(&id).exists());
+        assert!(!cli.root.join("producers.json").exists());
+    }
+    let retry = [&import[..], &["--expect-run", &id]].concat();
+    assert_eq!(cli.json(&retry)["run_id"], id);
+    assert!(!cli.pointer_lock().exists());
+    assert!(cli.pending_record(&id).exists());
+}
+
+#[test]
 fn a_lock_with_a_live_holder_is_never_taken_over() {
     let cli = Cli::new();
     let (_, run_file) = cli.start();
@@ -340,6 +376,7 @@ fn a_run_that_an_interrupted_start_left_is_reported() {
     elsewhere[3] = "gh:illusion-tech/other#1";
     for (args, status) in [
         (&["run", "end", "--status", "succeeded"][..], 1),
+        (&["run", "link-commit", "--expect-run", &id][..], 1),
         (&elsewhere[..], 2),
     ] {
         interrupt();

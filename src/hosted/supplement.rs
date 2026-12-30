@@ -805,7 +805,7 @@ impl Evidence {
         if cli.repo.is_none() || cli.data_repo.is_none() {
             return Err(Reason::Context.error(cli));
         }
-        let target = resolve_run_target(cwd, cfg, cli, Some(self.run), self.year_month)?;
+        let target = resolve_run_target(cwd, cfg, cli, self.run, self.year_month)?;
         let raw = read(&self.evidence_file, cli)?;
         let checked = check(&target, &target.contents()?, &raw).map_err(|r| r.error(cli))?;
         let impact = checked
