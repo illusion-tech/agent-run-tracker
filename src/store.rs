@@ -2409,6 +2409,7 @@ impl TelemetryDb {
                     crate::schema::ExecutionFact::MemberChange(_)
                     | crate::schema::ExecutionFact::WorkResult(_)
                     | crate::schema::ExecutionFact::BackfillImport(_)
+                    | crate::schema::ExecutionFact::HostedBackfillImport(_)
                     | crate::schema::ExecutionFact::RunRegistration(_),
             } => {}
             EventPayload::ExecutionEvidence { fact } => {

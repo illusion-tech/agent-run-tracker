@@ -112,6 +112,7 @@ pub(crate) fn host_fact(event: &EventEnvelope) -> Option<&ExecutionFact> {
                 fact,
                 ExecutionFact::RootRuntimeDeclared(_)
                     | ExecutionFact::BackfillImport(_)
+                    | ExecutionFact::HostedBackfillImport(_)
                     | ExecutionFact::RunRegistration(_)
                     | ExecutionFact::CodexMeter(_)
                     | ExecutionFact::Outcome(_)
@@ -134,6 +135,7 @@ pub(crate) fn valid(fact: &ExecutionFact) -> bool {
         ExecutionFact::WorkResult(f) => f.valid(),
         ExecutionFact::RunRegistration(r) => r.valid(),
         ExecutionFact::BackfillImport(i) => i.valid(),
+        ExecutionFact::HostedBackfillImport(i) => i.valid(),
         ExecutionFact::PlannerBinding(_) => true,
         ExecutionFact::PlannerOrigin(o) => {
             (o.interval.is_some() || !o.tools.is_empty()) && o.tools.windows(2).all(|w| w[0] < w[1])

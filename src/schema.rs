@@ -552,6 +552,8 @@ pub enum ExecutionFact {
     RunRegistration(Box<crate::registration::Registration>),
     /// Bind newly imported records to a verified historical interval.
     BackfillImport(crate::registration::BackfillImport),
+    /// Selected T3 requests, including exact replays of older measurements.
+    HostedBackfillImport(Box<crate::registration::HostedBackfillImport>),
     /// An independently supplied host observation joined to a native record.
     HostedMember(Box<crate::execution::HostedMember>),
     /// Only the native turn configuration and sampling selection.

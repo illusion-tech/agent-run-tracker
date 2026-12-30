@@ -1,5 +1,6 @@
 //! Explicit, local T3 launch observations. No directory probing, host database
 //! access, host-provided usage, automatic trust or inferred delegation.
+mod backfill;
 mod diagnostic;
 pub(super) use diagnostic::Reason;
 use diagnostic::{check_record, check_run};
@@ -8,6 +9,7 @@ mod supplement;
 pub(super) mod timeline;
 pub(super) mod turn;
 mod uri;
+use crate::describe::Relations;
 use agent_run_tracker::adapters::antigravity::results as planner;
 
 use std::borrow::Cow;
@@ -42,6 +44,8 @@ pub(super) const REVERT_LAUNCH: u32 = 3;
 
 #[derive(clap::Args, Default)]
 pub(super) struct Import {
+    #[arg(long, needs = &["evidence_file"])]
+    receipts_only: bool,
     #[arg(long)]
     runtime: Option<String>,
     #[arg(long)]
@@ -258,6 +262,8 @@ pub(super) struct Guard {
     activity: Option<turn::Activity>,
     proof_digest: String,
     pub snapshot: String,
+    // Planner v2 normalizes mutable result fields before parsing usage.
+    planner_original: Option<String>,
     planners: BTreeMap<u64, planner::Planner>,
     origins: BTreeMap<u64, observations::planner::Witness>,
     planner_digest: Option<String>,
@@ -537,6 +543,7 @@ impl Guard {
             activity,
             proof_digest: crate::content_digest(&proof),
             snapshot: String::new(),
+            planner_original: None,
             planners: BTreeMap::new(),
             origins: BTreeMap::new(),
             planner_digest: None,
@@ -592,6 +599,7 @@ impl Guard {
             let selection = planner::guarded(&raw, l.from, l.to, l.ordered_tool_results, finalize)
                 .ok_or_else(|| Reason::Planner.error(cli))?;
             self.snapshot = selection.measurements;
+            self.planner_original = Some(raw);
             self.planners = selection.planners;
             self.planner_digest = Some(selection.digest);
         } else {
@@ -927,15 +935,16 @@ impl Guard {
         target: &RunTarget,
         held: &str,
         log: &SourceLog<'_>,
-        records: &mut Vec<EventEnvelope>,
-        diagnostics: Option<&codex::Diagnostics>,
+        native: (&mut Vec<EventEnvelope>, Option<&codex::Diagnostics>),
+        receipts_only: bool,
         cli: &GlobalOpts,
     ) -> Result<Batch, CliError> {
-        let (batch, checker) = self.collect(
+        let (records, diagnostics) = native;
+        let (mut batch, checker) = self.collect(
             target,
             held,
             log,
-            (records, diagnostics),
+            (records, diagnostics, receipts_only),
             &mut Witnesses::default(),
             cli,
         )?;
@@ -950,6 +959,20 @@ impl Guard {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| Reason::Held.error(cli))?;
         let known: HashSet<_> = history.iter().map(|e| &e.ingest_event_id).collect();
+        batch
+            .backfill
+            .finish(
+                &history,
+                records.iter().chain(&batch.facts),
+                &mut batch.selection,
+                receipts_only,
+            )
+            .map_err(|r| r.error(cli))?;
+        if batch.missing_compaction
+            && let Some(summary) = &mut batch.backfill.summary
+        {
+            summary["independent_gaps"] = json!(["missing_compaction_response"]);
+        }
         agent_run_tracker::attribution::preflight_append(
             &target.root,
             &target.repo,
@@ -958,6 +981,8 @@ impl Guard {
             records
                 .iter()
                 .chain(&batch.facts)
+                .filter(|_| !receipts_only)
+                .chain(&batch.backfill.receipts)
                 .filter(|e| !known.contains(&e.ingest_event_id)),
         )
         .map_err(|e| Reason::Rule(e).error(cli))?;
@@ -970,11 +995,11 @@ impl Guard {
         target: &RunTarget,
         held: &str,
         log: &SourceLog<'_>,
-        native: (&mut Vec<EventEnvelope>, Option<&codex::Diagnostics>),
+        native: (&mut Vec<EventEnvelope>, Option<&codex::Diagnostics>, bool),
         witnesses: &mut Witnesses,
         cli: &GlobalOpts,
     ) -> Result<(Batch, RunChecker), CliError> {
-        let (records, diagnostics) = native;
+        let (records, diagnostics, receipts_only) = native;
         let l = &self.launch;
         if diagnostics.is_some_and(|d| d.source != Some(CODEX_DESKTOP)) {
             return Err(Reason::Native.error(cli));
@@ -993,15 +1018,13 @@ impl Guard {
             return Err(Reason::Summary.error(cli));
         }
         // The direct reader emits a coverage-only revision when a compaction
-        // has no usage row. The bound turn retains the gap separately. An
-        // actual residual measurement must never pass as a request.
-        if l.turn.as_ref().is_some_and(|t| !t.compactions.is_empty())
-            && let Some(EventPayload::DesktopUsage {
-                usage: None,
-                provenance,
-                ..
-            }) = records.last().map(|e| &e.payload)
-            && provenance.gap_reason.as_deref() == Some("missing_compaction_response")
+        // has no usage row. A bound turn retains it separately. An evidence-
+        // only review can also separate this marker without writing usage.
+        let missing_compaction = matches!(records.last().map(|e| &e.payload),
+            Some(EventPayload::DesktopUsage { usage: None, provenance, .. })
+            if provenance.gap_reason.as_deref() == Some("missing_compaction_response"));
+        if missing_compaction
+            && (receipts_only || l.turn.as_ref().is_some_and(|t| !t.compactions.is_empty()))
         {
             records.pop();
         }
@@ -1037,17 +1060,22 @@ impl Guard {
         }
         let mut facts = Vec::new();
         let mut choices = Vec::new();
+        let mut changed = HashSet::new();
         let now = crate::now_ms();
         for (record, witness) in records.iter_mut().zip(&l.requests) {
             let mut member = self
                 .join(record, witness, &selection)
                 .map_err(|r| r.error(cli))?;
-            if child.is_some()
-                && known
-                    .get(&record.ingest_event_id)
-                    .is_some_and(|old| !old.same_record(record))
+            if known
+                .get(&record.ingest_event_id)
+                .is_some_and(|old| !old.same_record(record))
             {
-                return Err(Reason::Changed.error(cli));
+                if child.is_some() {
+                    return Err(Reason::Changed.error(cli));
+                }
+                // native_update may restore the original measurement while
+                // emitting a revision. That is not a replay of the original.
+                changed.insert(record.ingest_event_id.clone());
             }
             let usage = native_update(
                 record,
@@ -1211,6 +1239,8 @@ impl Guard {
         ))
         .expect("serializable selection");
         Ok((Batch {
+            missing_compaction,
+            backfill: backfill::Review::select(self, &known, &facts, &changed).map_err(|r| r.error(cli))?,
             selection: format!("sel_{}", crate::bytes_digest(&bytes)),
             members: records.len(),
             observed_usage,
@@ -1248,6 +1278,8 @@ struct NativeSelection {
 }
 
 pub(super) struct Batch {
+    missing_compaction: bool,
+    backfill: backfill::Review,
     pub selection: String,
     members: usize,
     pub complete_usage: bool,
@@ -1259,6 +1291,10 @@ pub(super) struct Batch {
 }
 
 impl Batch {
+    pub fn backfill_summary(&self) -> Option<&Value> {
+        self.backfill.summary.as_ref()
+    }
+
     pub fn summary(&self) -> Value {
         let EventPayload::ExecutionEvidence {
             fact: ExecutionFact::HostedMember(m),
@@ -1313,6 +1349,9 @@ impl Batch {
         if let Some(tools) = &self.native_tools {
             summary["native_tools"] = tools.clone();
         }
+        if let Some(review) = self.backfill_summary() {
+            summary["backfill"] = review.clone();
+        }
         summary
     }
 
@@ -1348,7 +1387,10 @@ impl Import {
         source: &str,
         cli: &GlobalOpts,
     ) -> Result<(), CliError> {
-        if self.runtime.as_deref() != Some(execution::CODEX) || self.agent_ref.is_some() {
+        if self.receipts_only
+            || self.runtime.as_deref() != Some(execution::CODEX)
+            || self.agent_ref.is_some()
+        {
             return Err(Reason::Meter.error(cli));
         }
         let (Some(proof), Some(expected)) = (&self.evidence_file, &self.expect_selection) else {
@@ -1453,8 +1495,8 @@ impl Import {
                         &target,
                         txn.contents(),
                         &log,
-                        &mut output.events,
-                        output.codex.as_ref(),
+                        (&mut output.events, output.codex.as_ref()),
+                        self.receipts_only,
                         cli,
                     )?;
                     if &batch.selection != expected {
@@ -1489,12 +1531,16 @@ impl Import {
                         }
                     }
                     binding = batch.summary();
-                    let mut events = output.events;
-                    events.extend(batch.facts);
+                    let mut events = Vec::new();
+                    if !self.receipts_only {
+                        events = output.events;
+                        events.extend(batch.facts);
+                    }
+                    events.extend(batch.backfill.receipts);
                     Ok(Cow::Owned(events))
                 },
                 || {
-                    if persist {
+                    if persist && !self.receipts_only {
                         crate::persist_producer_id(&target.id, name, log.file, &producer)?;
                     }
                     Ok(())
@@ -1512,6 +1558,9 @@ impl Import {
                 })
             );
         } else if !cli.quiet {
+            if let Some(review) = binding.get("backfill") {
+                cli.lang.field("host-backfill", 18, review);
+            }
             cli.lang.field("selection", 18, expected);
             cli.lang.field("host-written", 18, stats.written);
         }

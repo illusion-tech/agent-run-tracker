@@ -277,6 +277,7 @@ pub(crate) fn cross_run(e: &EventEnvelope) -> bool {
                 fact: ExecutionFact::GeminiResponse(_)
                     | ExecutionFact::PlannerBinding(_)
                     | ExecutionFact::BackfillImport(_)
+                    | ExecutionFact::HostedBackfillImport(_)
             }
         )
 }
@@ -690,7 +691,9 @@ impl Run {
     }
 
     pub fn observe(&mut self, e: &EventEnvelope) -> Result<()> {
-        self.header.imports.observe(e)?;
+        self.header
+            .imports
+            .observe(e, self.header.registration.as_deref(), &self.hosts)?;
         self.header.observe_endpoint(e);
         let mut request = None;
         let mut attempt = None;

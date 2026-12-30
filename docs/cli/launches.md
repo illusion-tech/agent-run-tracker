@@ -6,6 +6,10 @@ Check the launch, native owner and selected range before confirming an import.
 
 ## Import a verified launch
 
+When verifying an [ended T3 backfill](runs.md#verify-a-t3-backfill), add
+`--receipts-only` to both commands below and inspect `binding.backfill`.
+Each delegate requires a separate launch and reviewed source.
+
 In this synthetic example, replace the values with independently
 verified observations. Keep this local `--evidence-file` outside the data
 repository. Unknown fields, private text fields or supplied usage are

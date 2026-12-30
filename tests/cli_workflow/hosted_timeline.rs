@@ -20,11 +20,11 @@ pub(super) const FILES: [&str; 4] = [
     "last.jsonl",
 ];
 
-fn host(n: usize) -> String {
+pub(super) fn host(n: usize) -> String {
     format!("run:thread:{ROOT}:ordinal:{n}")
 }
 
-fn item(n: usize, engine: &str, kind: &str, native: &str) -> Value {
+pub(super) fn item(n: usize, engine: &str, kind: &str, native: &str) -> Value {
     json!({"runId":host(n), "type":kind, "visibility":"local",
         "itemId":format!("turn-item:provider:{engine}:native-item:{native}")})
 }
@@ -55,7 +55,7 @@ fn projection(run: &str) -> Value {
     })
 }
 
-fn codex_log(n: usize) -> String {
+pub(super) fn codex_log(n: usize) -> String {
     let session = format!("private-session-{n}");
     let turn = format!("private-turn-{n}");
     let event = |ordinal: u64, kind: &str| {

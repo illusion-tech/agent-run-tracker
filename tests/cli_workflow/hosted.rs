@@ -4,6 +4,8 @@ use crate::registry::workflow;
 use serde_json::{Value, json};
 use std::{fs, process::Output};
 
+#[path = "hosted_backfill.rs"]
+mod backfill;
 #[path = "hosted_child.rs"]
 mod child;
 #[path = "hosted_evidence.rs"]

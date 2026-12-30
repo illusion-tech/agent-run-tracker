@@ -69,6 +69,8 @@ Match original and rebased commits and preserve the reasons for unresolved links
 ### [Execution evidence](architecture/execution.md)
 
 Understand how an observation attaches to an executor and how later evidence revises measurements.
+See [hosted backfill receipts](architecture/execution.md#hosted-backfill-receipts)
+for the mapping from source lines to existing measurements.
 
 <a id="fixed-members-and-changes"></a><a id="registration-and-continuity"></a><a id="work-analysis"></a>
 

@@ -183,12 +183,116 @@ impl BackfillImport {
     }
 }
 
+/// One physical JSONL row and the corresponding native request. These
+/// coordinates are independent of the T3 launch ordinal.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostedRecord {
+    pub line: u64,
+    pub position: u64,
+    pub record: PublicAnchor,
+    pub member: PublicAnchor,
+}
+
+impl HostedRecord {
+    pub fn new(line: u64, position: u64, host: &crate::execution::HostedMember) -> Self {
+        Self {
+            line,
+            position,
+            record: host.record_digest.clone(),
+            member: PublicAnchor::derive(
+                "art-backfill-member-v1",
+                &serde_json::to_string(host).expect("typed host binding"),
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostedReader {
+    Codex,
+    Antigravity,
+}
+
+/// The source is the native request anchor, including a child's own
+/// thread. The digest commits to the exact, unnormalized physical lines.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostedBackfillImport {
+    pub registration: PublicAnchor,
+    pub interval: Interval,
+    pub source_digest: PublicAnchor,
+    pub reader: HostedReader,
+    pub records: Vec<HostedRecord>,
+}
+
+impl HostedBackfillImport {
+    pub(crate) fn valid(&self) -> bool {
+        self.interval.first > 0
+            && !self.records.is_empty()
+            && self
+                .records
+                .iter()
+                .all(|r| (self.interval.first..=self.interval.last).contains(&r.line))
+            && self
+                .records
+                .windows(2)
+                .all(|pair| pair[0].line < pair[1].line && pair[0].position < pair[1].position)
+    }
+
+    fn matches(
+        &self,
+        registration: &Registration,
+        hosts: &BTreeMap<String, crate::execution::HostedMember>,
+    ) -> bool {
+        use crate::identity::{AntigravityPart, DesktopRecord, RecordKey};
+        let Origin::Backfill {
+            interval,
+            source_digest,
+            ..
+        } = &registration.origin
+        else {
+            return false;
+        };
+        self.records.iter().all(|row| {
+            let anchor = self.interval.source.clone();
+            let key = match self.reader {
+                HostedReader::Codex => RecordKey::CodexDesktop {
+                    anchor,
+                    record: DesktopRecord::Position(row.position),
+                },
+                HostedReader::Antigravity => RecordKey::Antigravity {
+                    anchor,
+                    step: row.position,
+                    part: AntigravityPart::Request,
+                },
+            };
+            let Some(host) = hosts.get(&key.encode()) else {
+                return false;
+            };
+            if *row != HostedRecord::new(row.line, row.position, host) {
+                return false;
+            }
+            if host.agent_ref == "root" {
+                self.interval.first == interval.first
+                    && self.interval.last == interval.last
+                    && self.source_digest == *source_digest
+            } else {
+                host.delegation.is_some() && self.source_digest != *source_digest
+            }
+        })
+    }
+}
+
 /// Count persisted measurement records, independently of request counts
 /// and token completeness. Unbound records never inherit a later receipt.
 #[derive(Default, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BackfillCoverage {
     pub verified_records: usize,
     pub unverified_records: usize,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub hosted_sources: BTreeMap<PublicAnchor, usize>,
 }
 
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
@@ -198,7 +302,7 @@ pub(crate) struct Imports {
     coverage: BackfillCoverage,
 }
 
-pub(crate) fn measurement(e: &EventEnvelope) -> bool {
+pub fn measurement(e: &EventEnvelope) -> bool {
     matches!(
         &e.payload,
         EventPayload::RequestCompleted { .. }
@@ -215,9 +319,32 @@ pub(crate) fn measurement(e: &EventEnvelope) -> bool {
 }
 
 impl Imports {
-    pub(crate) fn observe(&mut self, e: &EventEnvelope) -> Result<(), &'static str> {
+    pub(crate) fn observe(
+        &mut self,
+        e: &EventEnvelope,
+        registration: Option<&Registration>,
+        hosts: &BTreeMap<String, crate::execution::HostedMember>,
+    ) -> Result<(), &'static str> {
         use crate::execution::record_digest;
         if let EventPayload::ExecutionEvidence {
+            fact: ExecutionFact::HostedBackfillImport(f),
+        } = &e.payload
+        {
+            if !f.valid()
+                || Some(&f.registration) != self.registration.as_ref()
+                || !registration.is_some_and(|r| f.matches(r, hosts))
+                || !f.records.iter().all(|r| self.outstanding.remove(&r.record))
+            {
+                return Err("invalid_hosted_backfill_import");
+            }
+            *self
+                .coverage
+                .hosted_sources
+                .entry(f.interval.source.clone())
+                .or_default() += f.records.len();
+            self.coverage.verified_records += f.records.len();
+            self.coverage.unverified_records -= f.records.len();
+        } else if let EventPayload::ExecutionEvidence {
             fact: ExecutionFact::BackfillImport(f),
         } = &e.payload
         {

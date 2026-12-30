@@ -75,6 +75,7 @@ arg-runtime = Registered execution engine ID, such as openai/codex.
 arg-agent-ref = Local subject of the independently recorded launch. Use root or child-N, with a positive N.
 arg-evidence-file = Private T3 evidence for this Run. For inspect, pair codex with openai/codex or antigravity with google/antigravity. Use v2 for Antigravity results and usage updates, v3 for verified Codex revert suffixes, or v4 for a numbered Codex root turn. Use v5 with ingest t3 for a task interval or Claude Code. For v4, use - to read the T3 item projection from stdin and omit ordinal bounds. Never publish this input.
 arg-expect-selection = Confirm the selection from ingest inspect for the same data repository, dataset, Run, source, range and evidence. Review again if it changes.
+arg-receipts-only = Verify an ended T3 backfill with the original source and launch. Append only receipts for matching stored requests on confirmation. Use the same flag for preview and confirmation.
 arg-ingest-inspect-located-stdin = Read locate --json --local from stdin and repeat the search within independently authorized bounds.
 arg-ingest-inspect-previous-ended-ms = Only with --turns. The ended_at_ms of the Run before this one in the same session. A turn that had begun by then belongs to that Run and is left out.
 arg-ingest-inspect-producer-id = Producer ID for this preview.

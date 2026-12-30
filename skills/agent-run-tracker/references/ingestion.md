@@ -282,6 +282,7 @@ separate worktrees. Reserve parent links for actual delegation.
    is missing, ambiguous or different, stop and verify the original source.
    Check `timing.backfill_coverage.unverified_records` before
    attributing all measured usage to the historical interval.
+   For a hosted backfill, check [each T3 source independently](t3.md#verify-an-ended-backfill).
    Check registration and observation times separately in `report runs`.
    Count each direct request once, including an individual Claude transcript
    request. A metadata update or a summary adds no request. A native Codex
