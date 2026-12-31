@@ -24,7 +24,7 @@ Select fields, page through details and diagnose unresolved commits.
 
 Check the destination and the [cache path](configuration.md#cache-file) first, and pass a
 verified `--db <PATH>` to every query. A repeated query is faster while the
-data is unchanged. Each query checks the files again and can see later records.
+data is unchanged, except `report compare`. Each query checks the files again and can see later records.
 
 ### Output formats
 

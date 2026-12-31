@@ -432,7 +432,9 @@ pub struct TelemetryDb {
 // Layout 54 tracks verified import receipts and samples canonical requests.
 // Layout 55 refreshes request timing after Codex meter projection.
 // Layout 56 keeps failed rewrite candidates on unresolved commit links.
-const CACHE_SCHEMA_VERSION: u32 = 56;
+// Layout 57 stamps a projection with its sources. Versions that add records
+// without removing the stamp do not open it.
+const CACHE_SCHEMA_VERSION: u32 = 57;
 
 /// The fewest hexadecimal digits by which the cache resolves an abbreviated
 /// commit link: Git's shortest default abbreviation.
@@ -3616,6 +3618,7 @@ impl TelemetryDb {
             .conn
             .unchecked_transaction()
             .map_err(|err| format!("开始 PR 同步事务失败: {err}"))?;
+        self.forget_sources()?;
         Self::index_pr(&tx, record)?;
         tx.commit()
             .map_err(|err| format!("提交 PR 同步事务失败: {err}"))
@@ -3967,11 +3970,8 @@ impl TelemetryDb {
     /// diagnose stale selections, but cannot charge them.
     pub fn rebuild_repo_dir(&mut self, dir: &Path) -> Result<usize, String> {
         let sources = reuse::Sources::of(dir);
-        self.atomically(|db| {
-            let n = db.reload_repo_dir(dir, |_, _| {})?;
-            db.validate_links().map_err(str::to_owned)?;
-            db.stamp(sources.as_ref(), n)?;
-            Ok(n)
+        self.load_stamped(dir, sources, |db| {
+            db.validate_links().map_err(str::to_owned)
         })
     }
 
