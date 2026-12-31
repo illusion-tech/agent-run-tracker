@@ -8,7 +8,9 @@
 //! the same digest, and nothing had changed shortly before the load, did the
 //! load read what the stamp describes. The digest includes the directories,
 //! which change when an entry comes or goes, so not even a file that was
-//! there only while the load read is missed.
+//! there only while the load read is missed. The path to the data must have no
+//! links. Exchanging a directory above the data repository and back during a
+//! load is not noticed.
 //!
 //! The stamp covers more than a load of one dataset reads: everything under
 //! `data/v1`, because a counter or a draft can reach into another dataset,
@@ -17,7 +19,7 @@
 //! the fingerprint of the ownership catalog. Whatever cannot be compared
 //! that way gives no stamp, and the projection is loaded again.
 
-use std::fs::{self, File};
+use std::fs::{self, File, FileType};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -33,17 +35,14 @@ const SOURCES: &str = "sources";
 
 /// A file changed this recently can change again without a new time stamp, on
 /// a file system with coarse times. It is loaded, but not taken as settled.
-const SETTLED_NS: i64 = if cfg!(test) {
-    50_000_000
-} else {
-    2_000_000_000
-};
+const SETTLED_NS: i64 = 2_000_000_000;
 
 /// What a load is about to read.
 pub(super) struct Sources {
     digest: String,
-    /// Whether every later change is certain to give another digest.
-    settled: bool,
+    /// When the comparison began, and the last change before it.
+    taken: i64,
+    newest: i64,
     /// Whether the directory of the draft receipts exists.
     drafts: bool,
 }
@@ -51,16 +50,11 @@ pub(super) struct Sources {
 impl Sources {
     /// `None` when the sources cannot be compared without reading them.
     pub(super) fn of(repo_data_dir: &Path) -> Option<Self> {
-        let now = i64::try_from(
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .ok()?
-                .as_nanos(),
-        )
-        .ok()?;
+        let taken = now()?;
         let (repos, key) = repo_location(repo_data_dir).ok()?;
         let root = data_root_of(repos)?;
-        let data = fs::canonicalize(repos.parent()?).ok()?;
+        let data = repos.parent()?;
+        real_path(data)?;
 
         let mut hash = Sha256::new();
         // A program built or installed again may project differently, even
@@ -68,28 +62,71 @@ impl Sources {
         let program = File::open(std::env::current_exe().ok()?).ok()?;
         Fingerprint::of(&program).ok()?.hash(&mut hash);
         field(&mut hash, key.as_bytes());
-        field(&mut hash, &path_key(&data));
+        field(&mut hash, &path_key(&fs::canonicalize(root).ok()?));
 
         let mut newest = 0;
-        walk(&data, &mut hash, &mut newest)?;
-        // As the reader of the receipts does, accept only real directories.
-        let local = root.join(".art");
-        if local.is_symlink() {
-            return None;
+        // Moving another directory to the place of the data and back changes
+        // the directories that hold it, or the moved ones themselves.
+        for dir in [root, data.parent()?] {
+            let print = Fingerprint::of(&open_dir(dir).ok()?).ok()?;
+            print.hash(&mut hash);
+            newest = newest.max(print.changed_at_ns());
         }
-        let drafts = local.join("drafts");
-        let drafts = match fs::symlink_metadata(&drafts) {
-            Ok(_) => walk(&drafts, &mut hash, &mut newest).map(|()| true)?,
-            Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-                false
-            }
-            Err(_) => return None,
+        walk(data, &mut hash, &mut newest)?;
+        // What the reader of the receipts takes for no receipts. It refuses
+        // anything else that is no directory.
+        let local = root.join(".art");
+        let receipts = local.join("drafts");
+        let drafts = match kind_of(&local)? {
+            Some(kind) if kind.is_dir() => kind_of(&receipts)?.is_some(),
+            Some(kind) if !kind.is_file() => return None,
+            _ => false,
         };
+        hash.update([u8::from(drafts)]);
+        if drafts {
+            walk(&receipts, &mut hash, &mut newest)?;
+        }
         Some(Self {
             digest: format!("{:x}", hash.finalize()),
-            settled: newest < now.saturating_sub(SETTLED_NS),
+            taken,
+            newest,
             drafts,
         })
+    }
+
+    /// Whether every later change is certain to give another digest.
+    fn settled(&self) -> bool {
+        self.newest < self.taken.saturating_sub(SETTLED_NS)
+    }
+}
+
+/// Nanoseconds of the Unix epoch.
+fn now() -> Option<i64> {
+    #[cfg(test)]
+    if let Some(now) = tests::CLOCK.get() {
+        return Some(now);
+    }
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+    let now = i64::try_from(now.as_nanos()).ok()?;
+    // Tests wait for another time stamp, not for the whole time.
+    Some(if cfg!(test) { now + SETTLED_NS } else { now })
+}
+
+/// `None` when a part of the path is a link or no directory. The load follows
+/// the path again for every file, and a link can lead elsewhere meanwhile.
+fn real_path(path: &Path) -> Option<()> {
+    let path = std::path::absolute(path).ok()?;
+    path.ancestors()
+        .all(|part| fs::symlink_metadata(part).is_ok_and(|meta| meta.is_dir()))
+        .then_some(())
+}
+
+/// The type of an entry: `Some(None)` when it does not exist.
+fn kind_of(path: &Path) -> Option<Option<FileType>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Some(Some(meta.file_type())),
+        Err(err) if err.kind() == ErrorKind::NotFound => Some(None),
+        Err(_) => None,
     }
 }
 
@@ -195,7 +232,7 @@ impl TelemetryDb {
             tests::reach(tests::Step::Loaded);
             // The settled sources are older than the load, so whatever changed
             // since they were taken has another time stamp now.
-            if let Some(sources) = sources.filter(|sources| sources.settled)
+            if let Some(sources) = sources.filter(Sources::settled)
                 && Sources::of(repo_data_dir).is_some_and(|now| now.digest == sources.digest)
             {
                 db.stamp(&sources, count)?;
@@ -241,18 +278,28 @@ mod tests {
     use rusqlite::OptionalExtension;
 
     struct Data {
+        /// Holds the data repository, the cache and what a test sets aside.
+        base: PathBuf,
         root: PathBuf,
         repo: PathBuf,
     }
 
     impl Data {
         fn new(label: &str) -> Self {
-            let root = std::env::temp_dir().join(format!(
+            // The temporary directory of macOS is behind a link.
+            let temp = std::path::absolute(std::env::temp_dir()).unwrap();
+            let temp = if cfg!(unix) {
+                fs::canonicalize(temp).unwrap()
+            } else {
+                temp
+            };
+            let base = temp.join(format!(
                 "art-reuse-{label}-{}",
                 crate::run_id::generate_run_id().unwrap()
             ));
+            let root = base.join("data-repo");
             let repo = root.join("data/v1/repos/demo");
-            let data = Self { root, repo };
+            let data = Self { base, root, repo };
             data.run("demo", RUN, "triage");
             data
         }
@@ -269,7 +316,7 @@ mod tests {
         }
 
         fn cache(&self) -> TelemetryDb {
-            TelemetryDb::open(&self.root.join("cache.sqlite")).unwrap()
+            TelemetryDb::open(&self.base.join("cache.sqlite")).unwrap()
         }
 
         /// Query the cache as a new process does. Returns whether it kept the
@@ -296,7 +343,7 @@ mod tests {
 
     impl Drop for Data {
         fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.root);
+            let _ = fs::remove_dir_all(&self.base);
         }
     }
 
@@ -311,6 +358,8 @@ mod tests {
 
     type Hook = Box<dyn FnMut(Step)>;
     thread_local! {
+        /// What `now` returns, instead of the time of the system.
+        pub(super) static CLOCK: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
         static HOOK: std::cell::RefCell<Option<Hook>> = const { std::cell::RefCell::new(None) };
     }
 
@@ -330,9 +379,15 @@ mod tests {
         result
     }
 
-    /// Let what was written until now settle.
+    type Load = fn(&mut TelemetryDb, &Path) -> Result<usize, String>;
+    const LOADS: [(&str, Load); 2] = [
+        ("refresh", TelemetryDb::refresh_repo_dir),
+        ("rebuild", TelemetryDb::rebuild_repo_dir),
+    ];
+
+    /// Let a later change have another time stamp than those until now.
     fn settle() {
-        std::thread::sleep(std::time::Duration::from_nanos(2 * SETTLED_NS as u64));
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
 
     const RUN: &str = "run_01kxy7z4000000000000000001";
@@ -400,7 +455,7 @@ mod tests {
             (
                 "replaced",
                 Box::new(|| {
-                    let other = data.root.join("other");
+                    let other = data.base.join("other");
                     fs::write(&other, started(RUN, "research")).unwrap();
                     fs::rename(&other, &file).unwrap();
                 }),
@@ -476,19 +531,14 @@ mod tests {
 
     #[test]
     fn what_was_there_only_during_a_load_is_not_reused() {
-        type Load = fn(&mut TelemetryDb, &Path) -> Result<usize, String>;
-        let loads: [(&str, Load); 2] = [
-            ("refresh", TelemetryDb::refresh_repo_dir),
-            ("rebuild", TelemetryDb::rebuild_repo_dir),
-        ];
-        for (name, load) in loads {
+        for (name, load) in LOADS {
             // A second Run arrives after the comparison. It leaves again
             // before the load ends, or only after it.
             for early in [true, false] {
                 let data = Data::new("arrives");
                 data.run("demo", NEXT, "review");
                 let file = data.file("demo", NEXT);
-                let aside = data.root.join("aside");
+                let aside = data.base.join("aside");
                 fs::rename(&file, &aside).unwrap();
                 settle();
                 let (from, to) = (aside.clone(), file.clone());
@@ -516,7 +566,7 @@ mod tests {
             let data = Data::new("away");
             data.run("demo", NEXT, "review");
             settle();
-            let (file, aside) = (data.file("demo", NEXT), data.root.join("aside"));
+            let (file, aside) = (data.file("demo", NEXT), data.base.join("aside"));
             let mut db = data.cache();
             let count = during(
                 move |step| match step {
@@ -528,6 +578,72 @@ mod tests {
             assert_eq!(count, 1);
             drop(db);
             assert!(!data.reused(), "{name}: away");
+        }
+    }
+
+    /// `root` itself, or a part of it.
+    fn at(root: &Path, part: &str) -> PathBuf {
+        root.components()
+            .chain(Path::new(part).components())
+            .collect()
+    }
+
+    /// Load while `path` leads to `other`, then as before.
+    fn exchanged(data: &Data, repo: &Path, path: &Path, other: &Path, load: Load) {
+        let away = data.base.join("away");
+        let (path, other) = (path.to_path_buf(), other.to_path_buf());
+        let mut db = data.cache();
+        let count = during(
+            move |step| match step {
+                Step::Compared => {
+                    fs::rename(&path, &away).unwrap();
+                    fs::rename(&other, &path).unwrap();
+                }
+                Step::Loaded => {
+                    fs::rename(&path, &other).unwrap();
+                    fs::rename(&away, &path).unwrap();
+                }
+            },
+            || load(&mut db, repo).unwrap(),
+        );
+        assert_eq!(count, 2, "the load reads the other data");
+        drop(db);
+        assert!(!data.reused_for(repo));
+        assert_eq!(data.cache().global_summary().unwrap().total_runs, 1);
+    }
+
+    #[test]
+    fn data_that_was_exchanged_only_during_a_load_is_not_reused() {
+        for (_, load) in LOADS {
+            for part in ["", "data", "data/v1"] {
+                let (data, other) = (Data::new("one"), Data::new("two"));
+                other.run("demo", NEXT, "review");
+                settle();
+                let (path, with) = (at(&data.root, part), at(&other.root, part));
+                exchanged(&data, &data.repo, &path, &with, load);
+                assert!(data.reused(), "{part}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_was_switched_only_during_a_load_is_not_reused() {
+        use std::os::unix::fs::symlink;
+        for (_, load) in LOADS {
+            for part in ["", "data", "data/v1"] {
+                let (data, other) = (Data::new("one"), Data::new("two"));
+                other.run("demo", NEXT, "review");
+                let current = data.base.join("current");
+                let entry = at(&current, part);
+                fs::create_dir_all(entry.parent().unwrap()).unwrap();
+                symlink(at(&data.root, part), &entry).unwrap();
+                let switched = data.base.join("switched");
+                symlink(at(&other.root, part), &switched).unwrap();
+                settle();
+                let repo = current.join("data/v1/repos/demo");
+                exchanged(&data, &repo, &entry, &switched, load);
+            }
         }
     }
 
@@ -600,12 +716,24 @@ mod tests {
     fn a_source_that_may_still_change_is_not_settled() {
         let data = Data::new("settled");
         let mut db = data.cache();
-        assert!(!Sources::of(&data.repo).unwrap().settled);
+        let newest = Sources::of(&data.repo).unwrap().newest;
+        for (age, stamped) in [
+            (0, false),
+            (SETTLED_NS - 1, false),
+            (SETTLED_NS, false),
+            (SETTLED_NS + 1, true),
+        ] {
+            CLOCK.set(Some(newest + age));
+            db.refresh_repo_dir(&data.repo).unwrap();
+            assert_eq!(db.state(SOURCES).unwrap().is_some(), stamped, "{age}");
+        }
+        db.set_state("mark", "1").unwrap();
         db.refresh_repo_dir(&data.repo).unwrap();
-        assert_eq!(db.state(SOURCES).unwrap(), None);
-        settle();
+        assert!(db.state("mark").unwrap().is_some(), "reused");
+        CLOCK.set(None);
+
         let sources = Sources::of(&data.repo).unwrap();
-        assert!(sources.settled && !sources.drafts);
+        assert!(!sources.drafts);
         // Nor is one with parts that could not be read, or with receipts
         // that were there only during the load.
         for state in [UNAVAILABLE_CONTEXT, INVALID_CONTEXT, DRAFT_ENDPOINTS] {
@@ -613,6 +741,22 @@ mod tests {
             db.set_state(state, "{}").unwrap();
             db.stamp(&sources, 1).unwrap();
             assert_eq!(db.state(SOURCES).unwrap(), None, "{state}");
+        }
+    }
+
+    #[test]
+    fn only_a_file_in_the_place_of_the_local_state_means_no_receipts() {
+        let data = Data::new("local");
+        let local = data.root.join(".art");
+        fs::write(&local, "x").unwrap();
+        assert!(!data.reused());
+        assert!(data.reused());
+        #[cfg(unix)]
+        {
+            fs::remove_file(&local).unwrap();
+            let _socket = std::os::unix::net::UnixListener::bind(&local).unwrap();
+            assert!(Sources::of(&data.repo).is_none());
+            assert!(data.cache().refresh_repo_dir(&data.repo).is_err());
         }
     }
 

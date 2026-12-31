@@ -237,6 +237,9 @@ difference, or if a source cannot be compared, such as a symbolic link, the
 command loads everything again. Data changed in the last two seconds is loaded
 each time. `report compare` and `sync rebuild` always load.
 
+For reuse, name the data repository by a path without symbolic links and keep
+the cache file out of its top directory. A subdirectory such as `.cache/` works.
+
 A load replaces the whole content of the cache in one transaction, so a
 failed load leaves the previous content. ART creates the file when it is
 absent, empties a cache of another layout version and recreates a damaged

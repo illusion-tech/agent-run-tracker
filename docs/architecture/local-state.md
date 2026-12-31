@@ -317,7 +317,11 @@ that was present only during the load changes the time of its directory. No
 stamp is stored when anything changed within two seconds before the load,
 because coarse file system times could hide another change, or when a counter
 context was unreadable or invalid. A symbolic link or special file prevents a
-stamp. Adding Run events or a PR record to a loaded projection removes it.
+stamp, also when it is part of the path to the data repository, because it could
+lead elsewhere during the load. The times of the data repository's top directory
+and of `data` count as well, so a cache file directly in one of them, whose
+journal changes the directory, is never reused. Exchanging a directory above the
+data repository and back during a load is not noticed. Adding Run events or a PR record to a loaded projection removes it.
 Versions before layout 57 do not know the stamp, and reset such a cache instead
 of adding to it. `report compare` always loads, because it also collects the
 snapshots before its cutoff, and leaves no stamp.

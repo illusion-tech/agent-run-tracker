@@ -31,7 +31,9 @@ for data formats, cache changes and the order in which to upgrade.
 
 - The SQLite cache has layout 57. ART rebuilds a cache file of another
   layout on first use. Versions with different layouts can share a cache
-  path, but each replaces the content of the other.
+  path, but each replaces the content of the other. Before upgrading, stop
+  every process that has the cache file open: the layout is checked only
+  when a file is opened.
 - Older Runs remain readable. Upgrade readers and validators before
   sharing `hosted_backfill_import` facts. ART 0.13.0 rejects them. A
   cache rebuild alone cannot supply missing source evidence.
