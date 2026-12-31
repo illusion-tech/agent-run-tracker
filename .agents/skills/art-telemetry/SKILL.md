@@ -127,7 +127,9 @@ evidence again. Never finalize a growing file.
 
 #### Consent boundary
 
-Being the same session does not make its whole history importable. With a
+Check two things separately: which content you may read, and which units
+you may import. Permission to read a whole file does not make all of it
+importable, and neither does being the same session. With a
 new opt-in, note the reader's native position when the answer arrives, such
 as the prompt, request, turn or ordinal that follows it. Import only units
 of this Run that began after consent. This overrides reader defaults that
@@ -139,7 +141,7 @@ already `true` when the session began, the ordinary Run boundary applies.
 | --- | --- |
 | Requests finished while the question was open, and later ones can be selected | Set the lower bound at the first unit after consent. Check in the preview that no earlier unit is selected. |
 | A request or turn spans the answer and cannot be split | Leave the whole unit out. Import the later units and declare `partial` with `uncertain_run_boundary`. |
-| The reader takes only the whole file, or the boundary cannot be proven | Import nothing. Declare `partial` with `missing_usage,uncertain_run_boundary`. |
+| The reader takes only a whole file or session that includes earlier work, or the boundary cannot be proven | Import nothing. Declare `partial` with `missing_usage,uncertain_run_boundary`. |
 
 Tell the developer what was left out and why. Do not ask again for the
 units that consent already covers.
