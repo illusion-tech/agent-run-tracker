@@ -45,6 +45,12 @@ instead of `--local` for all reads and writes. Resolve the shared path with
 | Invalid value or other config error | Report the error, leave the setting untouched, skip telemetry and continue the task. |
 
 Explain what ART collects, what stays private and how the choice persists.
+Opting in covers reading this session's own log or events and recording
+its redacted usage, model and tool metadata locally. Say so in the question,
+then do not ask again for that import. Follow the
+[consent scope](.agents/skills/art-telemetry/SKILL.md#consent-scope) for
+everything else.
+
 Ask before substantive work. Continue the primary task while waiting.
 Start only after consent and never backfill work before consent.
 

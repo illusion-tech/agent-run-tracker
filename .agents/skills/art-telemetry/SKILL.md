@@ -1,6 +1,6 @@
 ---
 name: art-telemetry
-description: Record authorized ART development Runs using the pinned CLI. Verify the data repository, scope, local collection and publication decisions separately.
+description: Record authorized ART development Runs using the pinned CLI. Opting in covers this session's own usage. Verify the data repository, scope and publication decision separately.
 ---
 
 # ART development telemetry
@@ -14,9 +14,29 @@ for reader-specific commands.
 ## 1. Local switch (`art.telemetry.enabled`)
 
 Apply the [shared opt-in rules](../../../AGENTS.md#telemetry-opt-in-check)
-first. Continue only for a confirmed `true`. Explain that ART records
-redacted task links, timestamps and outcomes. Usage, model and tool
-metadata require separately authorized collection. Keep prompts, paths and actual bills private. The setting persists in this clone's shared local Git config.
+first. Continue only for a confirmed `true`. The setting persists in this
+clone's shared local Git config.
+
+### Consent scope
+
+When asking, explain that ART reads this session's log or events and
+records redacted task links, timestamps, outcomes, usage, models and tool
+metadata. Prompts, messages, tool arguments, paths and actual bills stay
+private. Nothing is published without a separate approval.
+
+| Operation | Consent |
+| --- | --- |
+| Record this session's Runs, commits and outcomes | Covered by the opt-in |
+| Read this session's own log or events and import its redacted usage, model and tool metadata locally | Covered by the opt-in. Do not ask again. |
+| Read another session, a delegated child, a compaction log or any other additional source | Ask, naming the source |
+| Publish records, or enable auto-merge | Ask for each, as in [section 3.6](#36-preview-and-publish) |
+
+A setting that was already `true` may predate this scope. In the first
+reply, state that this session's usage will be collected and that the
+developer can decline. Continue without waiting for an answer. If they
+decline, import nothing and end the Run with `missing_usage`.
+
+### Publication mode
 
 Read `git config --local --get art.telemetry.publish` in the same shared
 scope, using `--file` for worktree config as above. If absent,
@@ -88,10 +108,12 @@ art --json --repo agent-run-tracker --data-repo "$data" run link-commit \
 With an older pin lacking the guard, use `--run "$run" --year-month "$month"`
 where supported. Resolve an uncertain outcome before repeating a write.
 
-### 3.3 Import (needs explicit authorization)
+### 3.3 Import
 
-Require explicit authorization for private source access and collection.
-Follow [the reader procedure](../../../skills/agent-run-tracker/references/ingestion.md#inspect-before-writing).
+The opt-in is the permission to read and import this session's own source.
+Any other source needs its own authorization ([consent scope](#consent-scope)).
+Import before the first publication of the Run. Follow
+[the reader procedure](../../../skills/agent-run-tracker/references/ingestion.md#inspect-before-writing).
 Inspect the exact file, range, session, models and pending counts. Stop on
 any redaction violation. Preserve hosted evidence requirements. On a
 supporting pin, bind the direct preview to the destination, Run and month
@@ -101,9 +123,11 @@ evidence again. Never finalize a growing file.
 ### 3.4 End
 
 End this Run with its actual outcome even if the work failed or stopped.
-Use `run readiness` and `--require-ready` when available. Without a usage
-import record `--completeness partial --gap-reason missing_usage` or the
-specific supported gap. Always retain the original ID. An explicit end
+Use `run readiness` and `--require-ready` when available. If the harness
+has a supported reader and the developer has not declined, import the usage
+first. Otherwise record `--completeness partial --gap-reason missing_usage`
+or the specific supported gap, and tell the developer why usage is missing.
+Always retain the original ID. An explicit end
 leaves the pointer in place. [Clear only a verified ended pointer](../../../skills/agent-run-tracker/references/recovery.md#clear-a-pointer-after-end).
 Recheck the destination and verify `active: null`.
 
