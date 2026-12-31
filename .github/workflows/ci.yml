@@ -25,7 +25,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-rust
-      - run: cargo test --locked --workspace --test cli_workflow
+      # 仅此作业优化反复建库和查询用的 SQLite，省去该依赖的调试信息以控制编译耗时。
+      # ART 和测试程序仍使用默认测试配置。
+      - run: >-
+          cargo --config profile.test.package.libsqlite3-sys.opt-level=1
+          --config profile.test.package.libsqlite3-sys.debug=0
+          test --locked --workspace --test cli_workflow
 
   # 分支规则要求 check。即使上游失败或跳过，也要明确检查两路结果。
   check:
