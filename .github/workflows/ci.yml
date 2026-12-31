@@ -25,12 +25,39 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-rust
+      - run: python3 -B .github/scripts/test_cli_cache.py
+      - id: deps
+        name: Identify CLI build inputs
+        continue-on-error: true
+        run: python3 .github/scripts/cli_cache.py key >> "$GITHUB_OUTPUT"
+      - id: restore
+        if: steps.deps.outputs.key != ''
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/art-cli-deps
+          key: ${{ steps.deps.outputs.key }}
+      - name: Verify dependency files before using them
+        if: steps.restore.outcome == 'success' && steps.restore.outputs.cache-hit == 'true'
+        continue-on-error: true
+        run: python3 .github/scripts/cli_cache.py restore
       # 仅此作业优化反复建库和查询用的 SQLite，省去该依赖的调试信息以控制编译耗时。
       # ART 和测试程序仍使用默认测试配置。
       - run: >-
           cargo --config profile.test.package.libsqlite3-sys.opt-level=1
           --config profile.test.package.libsqlite3-sys.debug=0
           test --locked --workspace --test cli_workflow
+      - id: stage
+        name: Collect third-party build outputs
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.deps.outputs.key != '' && steps.restore.outputs.cache-hit != 'true'
+        continue-on-error: true
+        run: python3 .github/scripts/cli_cache.py stage
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.stage.outcome == 'success'
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/art-cli-deps
+          key: ${{ steps.deps.outputs.key }}
 
   # 分支规则要求 check。即使上游失败或跳过，也要明确检查两路结果。
   check:
