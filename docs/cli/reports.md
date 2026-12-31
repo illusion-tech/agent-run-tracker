@@ -22,9 +22,11 @@ Select fields, page through details and diagnose unresolved commits.
 | [`report compare --cohort <FILE>`](compare.md#comparing-work-items) | How do groups of work items compare? |
 | [`report runs <TASK_ID>`](details.md#run-details-within-a-work-item) | What did a Run of the work item use? |
 
-Check the destination and the [cache path](configuration.md#cache-file) first, and pass a
-verified `--db <PATH>` to every query. A repeated query is faster while the
-data is unchanged, except `report compare`. Each query checks the files again and can see later records.
+Check the destination first. Queries keep a [local cache](configuration.md#cache-file)
+in the data repository. If you choose another one, pass the same verified
+`--db <PATH>` to every query. A repeated query is faster while the data is
+unchanged, except `report compare`. Each query checks the files again and can
+see later records.
 
 ### Output formats
 

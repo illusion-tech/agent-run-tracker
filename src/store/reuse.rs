@@ -22,7 +22,7 @@
 use std::fs::{self, File, FileType};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
@@ -38,6 +38,7 @@ const SOURCES: &str = "sources";
 const SETTLED_NS: i64 = 2_000_000_000;
 
 /// What a load is about to read.
+#[derive(Clone)]
 pub(super) struct Sources {
     digest: String,
     /// When the comparison began, and the last change before it.
@@ -192,7 +193,77 @@ fn open_dir(dir: &Path) -> std::io::Result<File> {
     options.open(dir)
 }
 
+/// A file name for any dataset key. Two keys with the same name would only
+/// replace each other's projection.
+fn shared_name(key: &str) -> String {
+    let digest = format!("{:x}", Sha256::digest(key.as_bytes()));
+    format!("{}.sqlite", &digest[..16])
+}
+
+/// How long a query waits for the shared cache of the data repository. Loading
+/// in memory instead soon costs less.
+const PATIENCE: Duration = Duration::from_secs(1);
+
 impl TelemetryDb {
+    /// The projection of one dataset for the queries of one command, and its
+    /// event count. It comes from the cache in the local state of the data
+    /// repository, or from memory whenever that cache cannot serve.
+    ///
+    /// # Errors
+    /// As for a load in memory. A problem with the cache is no failure.
+    pub fn for_queries(repo_data_dir: &Path) -> Result<(Self, usize), String> {
+        if let Some(found) = Self::shared(repo_data_dir) {
+            return Ok(found);
+        }
+        let mut db = Self::open_in_memory()?;
+        let count = db.load_repo_dir(repo_data_dir)?;
+        Ok((db, count))
+    }
+
+    /// The projection in the shared cache, loaded there first if the sources
+    /// have changed. `None` leaves the query to memory, and the cause to the
+    /// load there if the sources are at fault.
+    ///
+    /// The returned database is in a read transaction, so another command
+    /// cannot replace the projection before the queries have read it.
+    fn shared(repo_data_dir: &Path) -> Option<(Self, usize)> {
+        // What cannot be stamped would be written for nothing.
+        let sources = Sources::of(repo_data_dir).filter(Sources::settled)?;
+        let (repos, key) = repo_location(repo_data_dir).ok()?;
+        let root = data_root_of(repos)?;
+        let fresh = !root.join(".art").is_dir();
+        let dir = crate::write::local_state_dir(root).ok()?;
+        if fresh {
+            // Creating the directory changed the data repository.
+            return None;
+        }
+        let path = dir.join("projections").join(shared_name(&key));
+        let mut db = Self::open_waiting(&path, PATIENCE).ok()?;
+        if let Some(count) = db.hold(&sources) {
+            db.meter_context = Some(repos.to_path_buf());
+            return Some((db, count));
+        }
+        db.load_stamped(repo_data_dir, Some(sources.clone()), |_| Ok(()))
+            .ok()?;
+        #[cfg(test)]
+        tests::reach(tests::Step::Committed);
+        // Without this stamp, the sources changed or another command has
+        // replaced the projection since.
+        let count = db.hold(&sources)?;
+        Some((db, count))
+    }
+
+    /// Start a read transaction and keep it if the projection was made from
+    /// `sources`. Returns its event count.
+    fn hold(&self, sources: &Sources) -> Option<usize> {
+        self.conn.execute_batch("BEGIN").ok()?;
+        let count = self.reusable(sources);
+        if count.is_none() {
+            self.conn.execute_batch("ROLLBACK").ok()?;
+        }
+        count
+    }
+
     /// Like [`load_repo_dir`](Self::load_repo_dir), but keep the projection
     /// of a cache file that an earlier load made from the same, unchanged
     /// sources. Returns the event count of the projection either way.
@@ -354,6 +425,8 @@ mod tests {
         Compared,
         /// After the load read everything.
         Loaded,
+        /// After the load is in the shared cache, before a query reads it.
+        Committed,
     }
 
     type Hook = Box<dyn FnMut(Step)>;
@@ -364,11 +437,11 @@ mod tests {
     }
 
     pub(super) fn reach(step: Step) {
-        HOOK.with_borrow_mut(|hook| {
-            if let Some(hook) = hook {
-                hook(step);
-            }
-        });
+        // A load inside the hook has none.
+        if let Some(mut hook) = HOOK.take() {
+            hook(step);
+            HOOK.set(Some(hook));
+        }
     }
 
     /// Run `load` while `change` acts at the steps of the load.
@@ -547,7 +620,7 @@ mod tests {
                     move |step| match step {
                         Step::Compared => fs::rename(&from, &to).unwrap(),
                         Step::Loaded if early => fs::rename(&to, &from).unwrap(),
-                        Step::Loaded => {}
+                        _ => {}
                     },
                     || load(&mut db, &data.repo).unwrap(),
                 );
@@ -572,6 +645,7 @@ mod tests {
                 move |step| match step {
                     Step::Compared => fs::rename(&file, &aside).unwrap(),
                     Step::Loaded => fs::rename(&aside, &file).unwrap(),
+                    Step::Committed => {}
                 },
                 || load(&mut db, &data.repo).unwrap(),
             );
@@ -603,6 +677,7 @@ mod tests {
                     fs::rename(&path, &other).unwrap();
                     fs::rename(&away, &path).unwrap();
                 }
+                Step::Committed => {}
             },
             || load(&mut db, repo).unwrap(),
         );
@@ -645,6 +720,130 @@ mod tests {
                 exchanged(&data, &repo, &entry, &switched, load);
             }
         }
+    }
+
+    impl Data {
+        fn shared(&self) -> PathBuf {
+            self.root.join(".art/projections").join(shared_name("demo"))
+        }
+
+        /// Query as the CLI does without a cache file. Returns whether the
+        /// shared cache served, and checks the result against memory.
+        fn queried(&self) -> bool {
+            let (db, count) = TelemetryDb::for_queries(&self.repo).unwrap();
+            let mut fresh = TelemetryDb::open_in_memory().unwrap();
+            assert_eq!(fresh.load_repo_dir(&self.repo).unwrap(), count);
+            assert_eq!(db.global_summary(), fresh.global_summary());
+            assert_eq!(roles(&db), roles(&fresh));
+            assert_eq!(db.meter_context, fresh.meter_context);
+            db.conn.path().is_some_and(|path| !path.is_empty())
+        }
+    }
+
+    #[test]
+    fn queries_share_a_cache_in_the_local_state() {
+        let data = Data::new("shared");
+        settle();
+        // Creating the local state changes the data repository.
+        assert!(!data.queried());
+        assert!(data.root.join(".art/.gitignore").is_file());
+        assert!(!data.shared().exists());
+        settle();
+        assert!(data.queried());
+        let mark = |db: &TelemetryDb| db.state("mark").unwrap().is_some();
+        let cache = TelemetryDb::open(&data.shared()).unwrap();
+        cache.set_state("mark", "1").unwrap();
+        assert!(data.queried());
+        assert!(mark(&cache), "reused");
+
+        data.run("demo", NEXT, "review");
+        settle();
+        assert!(data.queried());
+        assert!(!mark(&cache), "loaded again");
+
+        // Another dataset has its own file.
+        cache.set_state("mark", "1").unwrap();
+        settle();
+        let other = data.root.join("data/v1/repos/other");
+        TelemetryDb::for_queries(&other).unwrap();
+        assert!(mark(&cache));
+    }
+
+    #[test]
+    fn queries_use_memory_when_the_shared_cache_cannot_serve() {
+        // Nothing to compare, or not settled: nothing is written.
+        let data = Data::new("memory");
+        let nowhere = data.base.join("none/data/v1/repos/demo");
+        assert_eq!(TelemetryDb::for_queries(&nowhere).unwrap().1, 0);
+        assert!(!data.base.join("none").exists());
+        fs::create_dir(data.root.join(".art")).unwrap();
+        CLOCK.set(Some(Sources::of(&data.repo).unwrap().newest));
+        assert!(!data.queried());
+        CLOCK.set(None);
+        assert!(!data.shared().exists());
+
+        // The file of someone else keeps its bytes.
+        settle();
+        fs::create_dir_all(data.shared().parent().unwrap()).unwrap();
+        fs::write(data.shared(), "not a cache").unwrap();
+        assert!(!data.queried());
+        assert_eq!(fs::read(data.shared()).unwrap(), b"not a cache");
+        fs::remove_file(data.shared()).unwrap();
+
+        // Another command holds the cache.
+        assert!(data.queried());
+        let writer = TelemetryDb::open(&data.shared()).unwrap();
+        writer.conn.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        assert!(!data.queried());
+        writer.conn.execute_batch("ROLLBACK").unwrap();
+        assert!(data.queried());
+
+        // Invalid data fails as it does in memory.
+        fs::write(data.file("demo", RUN), "{}\n").unwrap();
+        settle();
+        let direct = TelemetryDb::open_in_memory()
+            .unwrap()
+            .load_repo_dir(&data.repo);
+        assert!(direct.is_err());
+        assert_eq!(
+            TelemetryDb::for_queries(&data.repo).map(|(_, count)| count),
+            direct
+        );
+    }
+
+    #[test]
+    fn queries_never_mix_two_projections() {
+        let data = Data::new("mix");
+        fs::create_dir(data.root.join(".art")).unwrap();
+        settle();
+        // Another command replaces the projection right after the load.
+        let (root, repo) = (data.root.clone(), data.repo.clone());
+        let shared = data.shared();
+        let (db, count) = during(
+            move |step| {
+                if step == Step::Committed {
+                    let other = root.join("data/v1/repos/demo/runs/2026-07");
+                    fs::write(other.join(format!("{NEXT}.jsonl")), started(NEXT, "review"))
+                        .unwrap();
+                    settle();
+                    let mut db = TelemetryDb::open(&shared).unwrap();
+                    assert_eq!(db.refresh_repo_dir(&repo).unwrap(), 2);
+                }
+            },
+            || TelemetryDb::for_queries(&data.repo).unwrap(),
+        );
+        assert_eq!(count, 2);
+        assert_eq!(db.global_summary().unwrap().total_runs, 2);
+        drop(db);
+
+        // While a query reads, no command can replace what it reads.
+        let (db, _) = TelemetryDb::for_queries(&data.repo).unwrap();
+        fs::remove_file(data.file("demo", NEXT)).unwrap();
+        settle();
+        let (newer, count) = TelemetryDb::for_queries(&data.repo).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(newer.global_summary().unwrap().total_runs, 1);
+        assert_eq!(db.global_summary().unwrap().total_runs, 2);
     }
 
     #[test]

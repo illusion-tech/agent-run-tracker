@@ -226,10 +226,22 @@ requires UTF-8, so ART rejects any other cache path before it opens the file.
 
 `report`, `run list` and `sync rebuild` project the Run, PR, task and link
 files of the selected key into a SQLite cache. The cache file is `--db`, else
-`default_db_path`. Without either, `report` and `run list` use memory, and
-`sync rebuild` uses `<data-repo>/.cache/telemetry.db`.
+`default_db_path`. Without either:
 
-`report` and `run list` reuse the content of a cache file when nothing it was
+- `report` and `run list` keep one cache per dataset in
+  `<data-repo>/.art/projections/`, which Git ignores. If it cannot serve, they
+  load the records in memory and give the same result. This happens when the
+  directory is read-only, another command holds the cache for more than a
+  second, or the data cannot be compared or has just changed. The first query
+  that creates `.art/` also uses memory.
+- `report compare` uses memory.
+- `sync rebuild` uses `<data-repo>/.cache/telemetry.db`.
+
+Pass `--db :memory:` to use no cache file. You can delete
+`.art/projections/` at any time to free its space, about 55 MB for 100,000
+records. Keep the rest of `.art/`, which holds draft receipts.
+
+`report` and `run list` reuse the content of either cache when nothing it was
 made from has changed, and give the same result as a new load. ART compares
 the size, times and identity of every file and directory under `data/v1`, the
 local draft receipts, the dataset key and the `art` program itself. After any
@@ -238,7 +250,7 @@ command loads everything again. Data changed in the last two seconds is loaded
 each time. `report compare` and `sync rebuild` always load.
 
 For reuse, name the data repository by a path without symbolic links and keep
-the cache file out of its top directory. A subdirectory such as `.cache/` works.
+a cache file of your own out of its top directory. A subdirectory such as `.cache/` works.
 
 A load replaces the whole content of the cache in one transaction, so a
 failed load leaves the previous content. ART creates the file when it is

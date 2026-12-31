@@ -24,6 +24,8 @@ ignores itself through its own `.gitignore`, and nothing in it is published.
   all datasets ([Lock files](#lock-files)).
 - **`catalog.sqlite`** is a rebuildable cache of which Run file holds each
   claim, each source anchor and each counter stream.
+- **`projections/`** holds a rebuildable projection cache for each dataset that
+  a report has read without `--db` ([reuse](#cache-recovery-and-ownership)).
 - **`checkpoints/`** holds private, versioned progress for opted-in
   [incremental imports](../cli/checkpoints.md#resume-a-checkpointed-collection).
   Each dataset has a separate journal. The writer records hashed source
@@ -321,10 +323,19 @@ stamp, also when it is part of the path to the data repository, because it could
 lead elsewhere during the load. The times of the data repository's top directory
 and of `data` count as well, so a cache file directly in one of them, whose
 journal changes the directory, is never reused. Exchanging a directory above the
-data repository and back during a load is not noticed. Adding Run events or a PR record to a loaded projection removes it.
+data repository and back during a load is not noticed. Adding Run events or a
+PR record to a loaded projection removes it.
 Versions before layout 57 do not know the stamp, and reset such a cache instead
 of adding to it. `report compare` always loads, because it also collects the
 snapshots before its cutoff, and leaves no stamp.
+
+**Default cache.** Without a chosen cache file, a query uses
+`.art/projections/<name>.sqlite`, named by a digest of the dataset key
+(`TelemetryDb::for_queries`). It writes there only what it can stamp. The
+queries of a command read in one transaction that starts with a check of the
+stamp, so another command cannot replace the projection in between. Any
+problem with this cache, including a lock held for more than a second, leaves
+the query to a load in memory, which also reports invalid data.
 
 ### Trust Boundary
 
