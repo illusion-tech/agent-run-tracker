@@ -232,14 +232,15 @@ files of the selected key into a SQLite cache. The cache file is `--db`, else
   `<data-repo>/.art/projections/`, which Git ignores. If it cannot serve, they
   load the records in memory and give the same result. This happens when the
   directory is read-only, another command holds the cache for more than a
-  second, or the data cannot be compared or has just changed. The first query
-  that creates `.art/` also uses memory.
+  second, the data cannot be compared or has just changed, or the cache is
+  damaged. The directory has its own `.gitignore`. ART does not use it with
+  other rules there, and leaves any file alone that it did not create.
 - `report compare` uses memory.
 - `sync rebuild` uses `<data-repo>/.cache/telemetry.db`.
 
 Pass `--db :memory:` to use no cache file. You can delete
-`.art/projections/` at any time to free its space, about 55 MB for 100,000
-records. Keep the rest of `.art/`, which holds draft receipts.
+`.art/projections/` while no command uses it, to free its space, about 55 MB for
+100,000 records. Keep the rest of `.art/`, which holds draft receipts.
 
 `report` and `run list` reuse the content of either cache when nothing it was
 made from has changed, and give the same result as a new load. ART compares

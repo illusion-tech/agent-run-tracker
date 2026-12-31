@@ -1547,22 +1547,25 @@ fn resolve_data_repo(path: Option<&Path>, cfg: &UserConfig) -> Result<PathBuf, C
         .map_err(|e| CliError::Runtime(e).coded("data_repo_required"))
 }
 
-fn load_db_for_query(
+/// Answer the queries of a report. `read` can run a second time, so it only
+/// collects the answer.
+fn query_records<T>(
     data_repo: &Path,
     repo: &str,
     db_opt: Option<&Path>,
     cfg: &UserConfig,
-) -> Result<(TelemetryDb, usize), CliError> {
+    read: impl Fn(&TelemetryDb) -> Result<T, CliError>,
+) -> Result<T, CliError> {
     let repos = repos_dir(data_repo);
     let repo_dir = repos.join(repo_key(&repos, repo)?);
     if db_opt.or(cfg.default_db_path.as_deref()).is_none() {
-        return TelemetryDb::for_queries(&repo_dir).map_err(CliError::projection);
+        return TelemetryDb::query_repo_dir(&repo_dir, read).map_err(CliError::projection)?;
     }
     let mut store = query_store(db_opt, cfg)?;
-    let count = store
+    store
         .refresh_repo_dir(&repo_dir)
         .map_err(CliError::projection)?;
-    Ok((store, count))
+    read(&store)
 }
 
 fn query_store(db_opt: Option<&Path>, cfg: &UserConfig) -> Result<TelemetryDb, CliError> {
@@ -2604,8 +2607,9 @@ fn handle_run(
             }
             let data_repo = resolve_data_repo(cli.data_repo.as_deref(), cfg)?;
             let repo = resolve_repo_name(cli.repo.as_deref(), cfg);
-            let (store, _) = load_db_for_query(&data_repo, &repo, db.as_deref(), cfg)?;
-            let rows = store.list_runs(task.as_deref(), status.as_deref())?;
+            let rows = query_records(&data_repo, &repo, db.as_deref(), cfg, |store| {
+                Ok(store.list_runs(task.as_deref(), status.as_deref())?)
+            })?;
             if cli.json {
                 println!(
                     "{}",
@@ -6245,10 +6249,11 @@ fn handle_report(
             let repo = repo_key(&repos_dir(&data_repo), &repo)?;
             agent_run_tracker::store::links::check_link_task(&data_repo, &repo, &task_id)
                 .map_err(CliError::Links)?;
-            let (store, _) = load_db_for_query(&data_repo, &repo, db.as_deref(), cfg)?;
-            let result = store
-                .report_links(&task_id, run.as_deref(), same_clock)
-                .map_err(CliError::Links)?;
+            let result = query_records(&data_repo, &repo, db.as_deref(), cfg, |store| {
+                store
+                    .report_links(&task_id, run.as_deref(), same_clock)
+                    .map_err(CliError::Links)
+            })?;
             output.print(&result, report::Text::links)
         }
         ReportCommand::Task {
@@ -6269,9 +6274,10 @@ fn handle_report(
                         .coded("member_work_item_elsewhere"));
                 }
             }
-            let (store, _) = load_db_for_query(&data_repo, &repo, db.as_deref(), cfg)?;
             include_task.push(task_id.clone());
-            let summary = store.task_member_summary(&task_id, &include_task, members)?;
+            let summary = query_records(&data_repo, &repo, db.as_deref(), cfg, |store| {
+                Ok(store.task_member_summary(&task_id, &include_task, members)?)
+            })?;
             if projection.requested() {
                 output.print_json(&projection.select(&summary))
             } else {
@@ -6287,14 +6293,15 @@ fn handle_report(
             unmeasured,
             db,
         } => {
-            let (store, _) = load_db_for_query(&data_repo, &repo, db.as_deref(), cfg)?;
-            let filter = RunFilter {
-                run_id: run.as_deref(),
-                failed_or_cancelled,
-                incomplete,
-                unmeasured,
-            };
-            let report = store.filtered_run_details(&task_id, filter)?;
+            let report = query_records(&data_repo, &repo, db.as_deref(), cfg, |store| {
+                let filter = RunFilter {
+                    run_id: run.as_deref(),
+                    failed_or_cancelled,
+                    incomplete,
+                    unmeasured,
+                };
+                Ok(store.filtered_run_details(&task_id, filter)?)
+            })?;
             output.print(&report, report::Text::runs)
         }
         ReportCommand::Breakdown {
@@ -6303,8 +6310,9 @@ fn handle_report(
             same_clock,
             db,
         } => {
-            let (store, _) = load_db_for_query(&data_repo, &repo, db.as_deref(), cfg)?;
-            let report = store.task_breakdown(&task_id, by, same_clock)?;
+            let report = query_records(&data_repo, &repo, db.as_deref(), cfg, |store| {
+                Ok(store.task_breakdown(&task_id, by, same_clock)?)
+            })?;
             output.print(&report, report::Text::breakdown)
         }
         ReportCommand::Compare { cohort, db } => {
@@ -6339,14 +6347,16 @@ fn handle_report(
             output.print(&report, report::Text::compare)
         }
         ReportCommand::Summary { db } => {
-            let (store, _) = load_db_for_query(&data_repo, &repo, db.as_deref(), cfg)?;
-            let summary = store.global_summary()?;
+            let summary = query_records(&data_repo, &repo, db.as_deref(), cfg, |store| {
+                Ok(store.global_summary()?)
+            })?;
             output.print(&summary, report::Text::summary)
         }
 
         ReportCommand::Doctor { db } => {
-            let (store, _) = load_db_for_query(&data_repo, &repo, db.as_deref(), cfg)?;
-            let mut doctor = store.doctor_report()?;
+            let mut doctor = query_records(&data_repo, &repo, db.as_deref(), cfg, |store| {
+                Ok(store.doctor_report()?)
+            })?;
             doctor.art_pin = Some(pin::check_remote_head(
                 &data_repo,
                 &version::build().local(),
