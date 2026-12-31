@@ -179,6 +179,10 @@ pub struct Diagnostics {
     /// Captured before the compatibility label falls back to turn context.
     #[serde(skip)]
     pub sampling: BTreeMap<u64, crate::observations::Selection>,
+    /// Selected request ordinal to other native rows that supplied its
+    /// merged model or effort. Used only for local source-interval checks.
+    #[serde(skip)]
+    pub request_dependencies: BTreeMap<u64, BTreeSet<u64>>,
     #[serde(skip)]
     pub preview: super::preview::Evidence,
     pub source: Option<&'static str>,

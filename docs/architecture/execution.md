@@ -75,6 +75,17 @@ ordinal or an Antigravity step. Both line and position increase strictly.
 The T3 launch ordinal belongs to the launch evidence. It never indexes
 the source file.
 
+For Codex, optional `records[].dependencies` lists additional physical
+line and native position pairs that contributed to the measurement.
+The reader retains the original response identity while tracking the
+reconnect row that supplied a model, the selected turn context and the
+response that linked it. A later turn can also rule out a fallback.
+An unchanged duplicate or a late tool outcome adds no dependency.
+All contributors must fit inside the same reviewed interval. Several
+requests may reference the same context. Contexts are never counted as
+requests. The root interval stays fixed. Delegate bounds include only
+contributors explicitly selected by the guarded native range.
+
 The guarded reader matches original bytes and private identities. Public
 validation checks registration, earlier membership, native key, record
 digests and single coverage. It cannot authenticate the operator's private

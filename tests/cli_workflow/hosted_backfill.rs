@@ -238,6 +238,187 @@ fn receipts_use_original_lines_and_only_independently_selected_requests() {
 }
 
 #[test]
+fn reconnect_metadata_needs_its_own_physical_evidence_on_import_and_repair() {
+    let header = CODEX.lines().next().unwrap();
+    let request = CODEX.lines().nth(1).unwrap();
+    let first = request.replace("\"model\":\"gpt-5.4\",", "");
+    let second = request.replace("\"ordinal\":1", "\"ordinal\":7");
+    let repeat = request.replace("\"ordinal\":1", "\"ordinal\":9");
+    let state = json!({"ordinal":3,"type":"world_state","payload":{}});
+    let raw = format!("{header}\r\n{first}\r\n{state}\r\n{second}\r\n{repeat}\r\n");
+    for (last, covered) in [(2, false), (4, true)] {
+        let c = Case::new(&raw, SESSION, 1, last);
+        let proof = cx(&c.id);
+        let check = |review: &Value| {
+            assert_eq!(review["eligible_records"], usize::from(covered));
+            assert_eq!(review["remaining_records"], usize::from(!covered));
+            if !covered {
+                assert_eq!(review["reasons"]["backfill_metadata_outside_interval"], 1);
+            }
+        };
+        check(&c.import(&proof));
+        let imported = c.text();
+        let measurements: Vec<Value> = imported
+            .lines()
+            .map(|s| serde_json::from_str::<Value>(s).unwrap())
+            .filter(|v| v["event_type"] == "request_completed")
+            .collect();
+        assert_eq!(measurements.len(), 1);
+        assert_eq!(measurements[0]["raw_model_id"], "gpt-5.4");
+        assert_eq!(measurements[0]["usage"]["input_tokens"], 300);
+        assert_eq!(imported.contains("hosted_backfill_import"), covered);
+        c.end();
+        let before = c.legacy();
+        let old = c.detail();
+        let preview = success(c.guarded(&proof, true, None));
+        check(&preview["binding"]["backfill"]);
+        let token = preview["selection"].as_str();
+        assert_eq!(
+            success(c.guarded(&proof, true, token))["events_written"],
+            usize::from(covered)
+        );
+        assert_eq!(success(c.guarded(&proof, true, token))["events_written"], 0);
+        let saved = c.text();
+        let appended = saved.strip_prefix(&before).unwrap();
+        if covered {
+            let receipt: Value = serde_json::from_str(appended.trim()).unwrap();
+            assert_eq!(
+                receipt["fact"]["records"][0]["dependencies"],
+                json!([{"line":4,"position":7}])
+            );
+            let EventEnvelope {
+                payload:
+                    EventPayload::ExecutionEvidence {
+                        fact: ExecutionFact::HostedBackfillImport(receipt),
+                    },
+                ..
+            } = serde_json::from_str(appended.trim()).unwrap()
+            else {
+                panic!()
+            };
+            let original: Vec<EventEnvelope> = before
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            for (line, position) in [(5, 7), (2, 7), (4, 1)] {
+                let mut bad = receipt.clone();
+                bad.records[0].dependencies[0].line = line;
+                bad.records[0].dependencies[0].position = position;
+                let mut db = TelemetryDb::open_in_memory().unwrap();
+                db.ingest_events(&original).unwrap();
+                let invalid = ExecutionFact::HostedBackfillImport(bad).event(&c.id, 1);
+                assert!(db.ingest_events(&[invalid]).is_err());
+            }
+        } else {
+            assert!(appended.is_empty());
+        }
+        let after = c.detail();
+        assert_eq!(
+            after["timing"]["backfill_coverage"]["verified_records"],
+            usize::from(covered)
+        );
+        assert_eq!(
+            after["timing"]["backfill_coverage"]["unverified_records"],
+            usize::from(!covered)
+        );
+        assert_eq!(after["metric_coverage"], old["metric_coverage"]);
+        success(command(&c.w, &["validate"]));
+        success(command(&c.w, &["sync", "rebuild"]));
+        assert_eq!(after, c.detail());
+        assert_eq!(saved, c.text());
+    }
+}
+
+#[test]
+fn only_contributing_context_and_reconnect_rows_limit_each_request() {
+    let mut request: Value = serde_json::from_str(CODEX.lines().nth(1).unwrap()).unwrap();
+    let first = request.clone();
+    let context = json!({"ordinal":2,"type":"turn_context","payload":{"turn_id":"private-turn","effort":"high"}});
+    request["ordinal"] = json!(3);
+    request["payload"]["turn_id"] = json!("private-turn");
+    let mut other = first.clone();
+    other["ordinal"] = json!(4);
+    other["payload"]["response_id"] = json!("private-other");
+    let raw = format!("{CODEX}{context}\n{request}\n{other}\n");
+    let c = Case::new(&raw, SESSION, 1, 3);
+    let proof = cx(&c.id);
+    let review = c.import(&proof);
+    assert_eq!(review["reasons"]["backfill_metadata_outside_interval"], 1);
+    let c = Case::new(&raw, SESSION, 1, 4);
+    assert_eq!(c.import(&cx(&c.id))["eligible_records"], 1);
+    let saved = c.text();
+    let receipt: Value = serde_json::from_str(saved.lines().last().unwrap()).unwrap();
+    assert_eq!(
+        receipt["fact"]["records"][0]["dependencies"],
+        json!([{"line":3,"position":2},{"line":4,"position":3}])
+    );
+
+    // A fallback supplied before the registered interval is also evidence.
+    // The next explicit turn has no such dependency.
+    let mut independent = other.clone();
+    independent["ordinal"] = json!(5);
+    independent["payload"]["response_id"] = json!("private-independent");
+    independent["payload"]["turn_id"] = json!("private-unrelated");
+    let raw = format!("{CODEX}{context}\n{other}\n{independent}\n");
+    let c = Case::new(&raw, SESSION, 4, 5);
+    let mut proof = cx(&c.id);
+    proof["from"] = json!(4);
+    proof["to"] = json!(5);
+    proof["requests"] = json!([{"position":4,"response_id":"private-other"},{"position":5,"response_id":"private-independent"}]);
+    let review = c.import(&proof);
+    assert_eq!(review["reasons"]["backfill_metadata_outside_interval"], 1);
+    assert_eq!(review["eligible_records"], 1);
+    assert_eq!(
+        c.detail()["timing"]["backfill_coverage"]["unverified_records"],
+        1
+    );
+}
+
+#[test]
+fn a_child_can_review_its_own_context_but_never_claim_an_unselected_prefix() {
+    let c = Case::new(CODEX, SESSION, 1, 2);
+    c.import(&cx(&c.id));
+    let (mut rows, mut proof) = child::child(&c.id, "child-2");
+    rows.insert(
+        8,
+        json!({"type":"turn_context","payload":{"turn_id":"private-active","effort":"high"}}),
+    );
+    rows[9]["payload"]["turn_id"] = json!("private-active");
+    rows[12]["payload"]["turn_id"] = json!("private-unrelated");
+    proof["from"] = json!(9);
+    proof["to"] = json!(12);
+    proof["requests"][0]["position"] = json!(9);
+    proof["requests"][1]["position"] = json!(12);
+    child::put(&c.w, &rows, &proof);
+    let narrow = c.import(&proof);
+    assert_eq!(narrow["sources"][0]["interval"]["first"], 10);
+    assert_eq!(narrow["eligible_records"], 1);
+    assert_eq!(narrow["reasons"]["backfill_metadata_outside_interval"], 1);
+    c.end();
+    let before = c.text();
+    proof["from"] = json!(8);
+    let review = success(c.guarded(&proof, true, None));
+    let source = &review["binding"]["backfill"]["sources"][0];
+    assert_eq!(source["interval"]["first"], 9);
+    assert_eq!(source["eligible_records"], 1);
+    assert_eq!(source["already_covered_records"], 1);
+    let token = review["selection"].as_str();
+    assert_eq!(success(c.guarded(&proof, true, token))["events_written"], 1);
+    assert_eq!(success(c.guarded(&proof, true, token))["events_written"], 0);
+    let saved = c.text();
+    let receipt: Value = serde_json::from_str(saved.strip_prefix(&before).unwrap().trim()).unwrap();
+    assert_eq!(
+        receipt["fact"]["records"][0]["dependencies"],
+        json!([{"line":9,"position":8}])
+    );
+    assert_eq!(
+        c.detail()["timing"]["backfill_coverage"]["verified_records"],
+        3
+    );
+    success(command(&c.w, &["validate"]));
+}
+
+#[test]
 fn ended_run_adds_only_receipts_for_independent_sources_in_any_order() {
     let c = Case::new(CODEX, SESSION, 1, 2);
     let root = cx(&c.id);

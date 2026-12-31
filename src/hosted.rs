@@ -1240,7 +1240,7 @@ impl Guard {
         .expect("serializable selection");
         Ok((Batch {
             missing_compaction,
-            backfill: backfill::Review::select(self, &known, &facts, &changed).map_err(|r| r.error(cli))?,
+            backfill: backfill::Review::select(self, &known, &facts, &changed, diagnostics).map_err(|r| r.error(cli))?,
             selection: format!("sel_{}", crate::bytes_digest(&bytes)),
             members: records.len(),
             observed_usage,

@@ -99,6 +99,8 @@ pub fn breaks_history(kind: &str, missing_initial_baseline: bool) -> bool {
 
 #[derive(Clone, Default, Deserialize)]
 struct Context {
+    #[serde(skip)]
+    ordinal: u64,
     turn_id: Option<String>,
     model: Option<String>,
     effort: Option<String>,
@@ -116,6 +118,7 @@ struct Response {
 }
 
 struct ResponseMetadata {
+    ordinal: u64,
     model: Option<String>,
     turn_id: Option<String>,
     turn_context: Option<Context>,
@@ -130,6 +133,48 @@ struct ObservedResponse {
     matches_launch: bool,
     fallback_context: Option<Context>,
     records: Vec<ResponseMetadata>,
+}
+
+impl ObservedResponse {
+    /// Agreement checks inspect every value but select the first. Record
+    /// only its source, including the response that linked a turn context.
+    fn context_values<'a>(
+        &'a self,
+        field: fn(&Context) -> Option<&String>,
+        dependencies: &mut BTreeSet<u64>,
+    ) -> impl Iterator<Item = &'a str> {
+        self.records
+            .iter()
+            .filter_map(move |r| {
+                let context = r.turn_context.as_ref()?;
+                Some((field(context)?.as_str(), r.ordinal, context.ordinal))
+            })
+            .enumerate()
+            .map(move |(index, (value, request, context))| {
+                if index == 0 {
+                    dependencies.extend([request, context]);
+                }
+                value
+            })
+    }
+
+    fn fallback<'a>(
+        &'a self,
+        turn: Option<&str>,
+        field: fn(&Context) -> Option<&String>,
+        dependencies: &mut BTreeSet<u64>,
+    ) -> Option<&'a str> {
+        let context = self.fallback_context.as_ref()?;
+        let value = field(context)?;
+        if turn.is_some_and(|t| context.turn_id.as_deref() != Some(t)) {
+            // A later explicit turn can also remove a fallback value.
+            let source = self.records.iter().find(|r| r.turn_id.is_some())?;
+            dependencies.insert(source.ordinal);
+            return None;
+        }
+        dependencies.insert(context.ordinal);
+        Some(value)
+    }
 }
 
 #[derive(Deserialize)]
@@ -487,6 +532,7 @@ impl<'a> Rollout<'a> {
             }
             "turn_context" => {
                 self.context = decode(payload, ordinal)?;
+                self.context.ordinal = ordinal;
                 if let Some(id) = &self.context.turn_id {
                     self.contexts.insert(id.clone(), self.context.clone());
                 }
@@ -528,6 +574,7 @@ impl<'a> Rollout<'a> {
         usage.validate_subset_invariants()?;
         let turn_id = response.turn_id.filter(|id| !id.is_empty());
         let metadata = ResponseMetadata {
+            ordinal,
             model: response.model,
             turn_context: turn_id
                 .as_ref()
@@ -562,8 +609,12 @@ impl<'a> Rollout<'a> {
         Ok(())
     }
 
-    fn request_event(&self, response: &ObservedResponse) -> Result<EventEnvelope, String> {
+    fn request_event(
+        &self,
+        response: &ObservedResponse,
+    ) -> Result<(EventEnvelope, BTreeSet<u64>), String> {
         let ordinal = response.at.ordinal;
+        let mut dependencies = BTreeSet::new();
         let explicit_model = agreeing_models(
             response.records.iter().filter_map(|r| r.model.as_deref()),
             ordinal,
@@ -573,32 +624,25 @@ impl<'a> Rollout<'a> {
             ordinal,
             "所属 turn",
         )?;
-        let contexts = || {
-            response
-                .records
-                .iter()
-                .filter_map(|record| record.turn_context.as_ref())
-        };
-        let fallback = response.fallback_context.as_ref().filter(|context| {
-            explicit_turn.is_none_or(|turn| context.turn_id.as_deref() == Some(turn))
-        });
         let effort = agreeing_metadata(
-            contexts().filter_map(|context| context.effort.as_deref()),
+            response.context_values(|c| c.effort.as_ref(), &mut dependencies),
             ordinal,
             "effort",
         )?
-        .or_else(|| fallback.and_then(|context| context.effort.as_deref()));
+        .or_else(|| response.fallback(explicit_turn, |c| c.effort.as_ref(), &mut dependencies));
         let mut context = Context {
             effort: effort.map(str::to_owned),
             ..Context::default()
         };
-        if explicit_model.is_none() {
+        if let Some(source) = response.records.iter().find(|r| r.model.is_some()) {
+            dependencies.insert(source.ordinal);
+        } else {
             context.model = agreeing_models(
-                contexts().filter_map(|context| context.model.as_deref()),
+                response.context_values(|c| c.model.as_ref(), &mut dependencies),
                 ordinal,
             )?
-            .map(str::to_owned)
-            .or_else(|| fallback.and_then(|context| context.model.clone()));
+            .or_else(|| response.fallback(explicit_turn, |c| c.model.as_ref(), &mut dependencies))
+            .map(str::to_owned);
         }
         let mut gaps = Vec::new();
         if !response.identified {
@@ -622,7 +666,8 @@ impl<'a> Rollout<'a> {
                 })
                 .encode();
         }
-        Ok(event)
+        dependencies.remove(&ordinal);
+        Ok((event, dependencies))
     }
 
     fn message(
@@ -1091,8 +1136,12 @@ impl<'a> Rollout<'a> {
             }
         }
         for response in &self.responses {
-            let event = self.request_event(response)?;
+            let (event, dependencies) = self.request_event(response)?;
             if self.filter.includes(response.at.ordinal) {
+                if !dependencies.is_empty() {
+                    diag.request_dependencies
+                        .insert(response.at.ordinal, dependencies);
+                }
                 {
                     let configured = agreeing_models(
                         response

@@ -18,6 +18,8 @@ for data formats, cache changes and the order in which to upgrade.
 - Verify which T3 backfill requests came from each reviewed Codex or
   Antigravity source (#239). Preview and confirm `--receipts-only` on an
   ended Run to add evidence without changing usage, outcomes or ownership.
+  A Codex request stays unverified when the model or effort used in its
+  measurement depends on rows outside the reviewed interval.
 
 ### Upgrading
 
