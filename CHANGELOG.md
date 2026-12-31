@@ -6,6 +6,12 @@ for data formats, cache changes and the order in which to upgrade.
 
 ## Unreleased
 
+- **Repeat queries faster with a cache file** (#250). `report` and
+  `run list` reuse the content of `--db` or `default_db_path` while the
+  data repository is unchanged, instead of loading every record again.
+  Any changed file, another dataset or another `art` program loads again.
+  Queries without a cache file and `sync rebuild` work as before. Cache
+  files need no migration.
 ### Highlights
 
 - **Recover a completed T3 Codex turn** (#241). A command completion

@@ -229,7 +229,15 @@ files of the selected key into a SQLite cache. The cache file is `--db`, else
 `default_db_path`. Without either, `report` and `run list` use memory, and
 `sync rebuild` uses `<data-repo>/.cache/telemetry.db`.
 
-Each command replaces the whole content of the cache in one transaction, so a
+`report` and `run list` reuse the content of a cache file when nothing it was
+made from has changed, and give the same result as a new load. ART compares
+the size, times and identity of every file under `data/v1`, the local draft
+receipts, the dataset key and the `art` program itself. After any difference,
+or if a source cannot be compared, such as a symbolic link, the command
+loads everything again. A file changed in the last two seconds is loaded each
+time. `sync rebuild` always loads.
+
+A load replaces the whole content of the cache in one transaction, so a
 failed load leaves the previous content. ART creates the file when it is
 absent, empties a cache of another layout version and recreates a damaged
 cache of its own. It refuses any other file and leaves its bytes unchanged

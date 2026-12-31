@@ -23,8 +23,8 @@ Select fields, page through details and diagnose unresolved commits.
 | [`report runs <TASK_ID>`](details.md#run-details-within-a-work-item) | What did a Run of the work item use? |
 
 Check the destination and the [cache path](configuration.md#cache-file) first, and pass a
-verified `--db <PATH>` to every query. Each new query reads the data again and
-can see later records.
+verified `--db <PATH>` to every query. A repeated query is faster while the
+data is unchanged. Each query checks the files again and can see later records.
 
 ### Output formats
 

@@ -303,6 +303,20 @@ ownership mark, version and new schema together. A failed build rolls back.
 The CLI never deletes a `--db` path itself. Loading records replaces the
 projection in a separate transaction.
 
+**Reuse of a projection.** A load into a cache file also stores a stamp of its
+sources in `projection_state`, in the same transaction (`store::reuse`). The
+stamp digests the path and [fingerprint](#catalog) of every file under
+`data/v1` and of every draft receipt, the dataset key and the fingerprint of the
+running program, whose rules and registry decide the result. It covers all
+datasets because counters and draft claims reach across them. A query whose
+sources give the same stamp keeps the projection.
+
+The stamp is taken before the load reads anything, so a file that changes
+meanwhile no longer matches. No stamp is stored when a file changed within the
+last two seconds, because coarse file system times could hide another change,
+or when a counter context was unreadable or invalid. A symbolic link or special
+file prevents a stamp. Adding records to a loaded projection removes it.
+
 ### Trust Boundary
 
 The catalog defends against concurrent writers and ordinary repository
