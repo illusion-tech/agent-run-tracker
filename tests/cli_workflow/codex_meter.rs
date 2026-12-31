@@ -1224,6 +1224,7 @@ fn outcome_selection_accounts_for_a_predecessor_in_another_run() {
     let written = success(offer(now["selection"].as_str()));
     assert_ne!(now["selection"], old["selection"]);
     assert_eq!(written["projected_run"], now["projected_run"]);
+    super::evidence::assert_single_run_preview(&w, &b, &now);
     success(command(&w, &["sync", "rebuild"]));
     let r = task(&w, "two");
     assert!(r["total_tokens"].is_null(), "{r}");

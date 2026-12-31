@@ -643,7 +643,7 @@ impl Checked {
         }
         let repos = agent_run_tracker::layout::repos_dir(&target.root);
         let mut db = TelemetryDb::preview_in(&repos).ok()?;
-        let (coverage, models) = if self
+        if self
             .events
             .iter()
             .any(|e| matches!(outcomes::fact(e), Some(Fact::T3Run(_))))
@@ -652,12 +652,12 @@ impl Checked {
             // repository projection but keep the receipt scoped to this Run.
             db.load_repo_dir(&repos.join(&target.repo)).ok()?;
             db.ingest_events(&self.batch).ok()?;
-            db.run_evidence(&target.id).ok()?
         } else {
+            // The checked events all belong to the target Run. The meter
+            // still gets its predecessor context from preview_in.
             db.ingest_events(&self.events).ok()?;
-            let report = db.doctor_report().ok()?;
-            (report.request_coverage, report.model_evidence)
-        };
+        }
+        let (coverage, models) = db.run_evidence(&target.id).ok()?;
         Some(json!({
             "outcomes": db.run_outcomes(&target.id,coverage.request_count_known).ok()?,
             "request_coverage": coverage,
