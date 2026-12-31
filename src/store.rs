@@ -723,15 +723,25 @@ impl CounterObservation {
     }
 }
 
+/// Which files an opener may turn into a projection cache.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Claim {
+    /// Also a database without tables, or one of ART from before the mark.
+    /// The caller has chosen the path.
+    Any,
+    /// Only a new or empty file, or one with the mark.
+    NewOrMarked,
+}
+
 impl TelemetryDb {
     /// Open a projection cache. Only ART's own damaged caches may be
     /// removed and rebuilt from the Run files. Foreign files are left alone.
     pub fn open(path: &Path) -> Result<Self, String> {
-        Self::open_waiting(path, Duration::from_secs(5))
+        Self::open_with(path, Duration::from_secs(5), Claim::Any)
     }
 
     /// Open a cache whose other users may hold it for at most `patience`.
-    fn open_waiting(path: &Path, patience: Duration) -> Result<Self, String> {
+    fn open_with(path: &Path, patience: Duration, claim: Claim) -> Result<Self, String> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -747,7 +757,7 @@ impl TelemetryDb {
                 defer_recompute: false,
                 meter_context: None,
             };
-            Ok(db.init_schema()?.then_some(db))
+            Ok(db.init_schema(claim, path)?.then_some(db))
         };
         match attempt() {
             Ok(Some(db)) => Ok(db),
@@ -785,14 +795,14 @@ impl TelemetryDb {
             defer_recompute: false,
             meter_context: None,
         };
-        db.init_schema()
+        db.init_schema(Claim::Any, Path::new(""))
             .map_err(|err| format!("初始化 SQLite schema 失败: {err}"))?;
         Ok(db)
     }
 
     /// Create or reset the cache layout. Returns `false`, changing nothing,
     /// when the database is not a projection cache that ART may reset.
-    fn init_schema(&mut self) -> rusqlite::Result<bool> {
+    fn init_schema(&mut self, claim: Claim, path: &Path) -> rusqlite::Result<bool> {
         fn current(conn: &Connection) -> rusqlite::Result<bool> {
             let version: u32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
             let id: i32 = conn.query_row("PRAGMA application_id", [], |row| row.get(0))?;
@@ -814,6 +824,15 @@ impl TelemetryDb {
             reset = !current(&tx)?;
         }
         if reset {
+            // Under the writer slot, so no other opener creates it now.
+            if claim == Claim::NewOrMarked
+                && !matches!(
+                    cache_file::header(path, cache_file::PROJECTION),
+                    Ok(cache_file::Header::Absent | cache_file::Header::Owned)
+                )
+            {
+                return Ok(false);
+            }
             if !cache_file::ownership(
                 &tx,
                 cache_file::PROJECTION,
@@ -5207,7 +5226,9 @@ mod tests {
             let before = layout(&db.conn);
             // Allow the reset and the first tables, then exhaust the database.
             db.conn.execute_batch("PRAGMA max_page_count=8").unwrap();
-            let err = db.init_schema().unwrap_err();
+            let err = db
+                .init_schema(super::Claim::Any, std::path::Path::new(""))
+                .unwrap_err();
             assert_eq!(err.sqlite_error_code(), Some(rusqlite::ErrorCode::DiskFull));
             assert_eq!(layout(&db.conn), before);
             if stale {
@@ -5220,7 +5241,10 @@ mod tests {
             db.conn
                 .execute_batch("PRAGMA max_page_count=10000")
                 .unwrap();
-            assert!(db.init_schema().unwrap());
+            assert!(
+                db.init_schema(super::Claim::Any, std::path::Path::new(""))
+                    .unwrap()
+            );
             assert!(db.list_runs(None, None).unwrap().is_empty());
         }
     }

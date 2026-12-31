@@ -331,11 +331,21 @@ snapshots before its cutoff, and leaves no stamp.
 
 **Default cache.** Without a chosen cache file, a query uses
 `.art/projections/<name>.sqlite`, named by a digest of the dataset key
-(`TelemetryDb::for_queries`). It writes there only what it can stamp. The
-queries of a command read in one transaction that starts with a check of the
-stamp, so another command cannot replace the projection in between. Any
-problem with this cache, including a lock held for more than a second, leaves
-the query to a load in memory, which also reports invalid data.
+(`TelemetryDb::query_repo_dir`). The check of the stamp, a load if one is
+needed and all queries of the command share one transaction, so another command
+cannot replace the projection in between. A load that gets no stamp still
+answers, but is rolled back. The database refuses writes while it is queried.
+
+This cache is optional, so no problem with it fails a query. If it is locked
+for more than a second, or if its load or a query fails, the command loads the
+records in memory and queries them again, which also gives the error of invalid
+data. When memory answers what the cache could not, the cache is removed. The
+damage of a page that no query reads stays unnoticed.
+
+No user has chosen this path, so the rules are stricter than for `--db`. ART
+initializes only a missing or empty file and resets only a marked cache. It
+uses the directory only if that is a real directory whose own `.gitignore` is
+the one that ART writes, whatever the rules of `.art/` are.
 
 ### Trust Boundary
 

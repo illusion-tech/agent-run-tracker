@@ -16,7 +16,9 @@ fn projections(d: &Path) -> Vec<PathBuf> {
     let Ok(dir) = fs::read_dir(d.join(".art/projections")) else {
         return Vec::new();
     };
-    dir.map(|entry| entry.unwrap().path()).collect()
+    dir.map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "sqlite"))
+        .collect()
 }
 
 const REPORTS: [&[&str]; 7] = [
@@ -49,7 +51,7 @@ fn reports_reuse_a_cache_in_the_local_state() {
     let [cache] = &projections(&d)[..] else {
         panic!("one cache for one dataset");
     };
-    assert!(d.join(".art/.gitignore").is_file());
+    assert!(d.join(".art/projections/.gitignore").is_file());
     // A change of the cache alone shows that the next query reads it.
     let conn = rusqlite::Connection::open(cache).unwrap();
     conn.execute("DELETE FROM runs WHERE run_id = ?1", [REVIEW])

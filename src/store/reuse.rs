@@ -20,13 +20,14 @@
 //! that way gives no stamp, and the projection is loaded again.
 
 use std::fs::{self, File, FileType};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
-use super::{DRAFT_ENDPOINTS, INVALID_CONTEXT, TelemetryDb, UNAVAILABLE_CONTEXT};
+use super::{Claim, DRAFT_ENDPOINTS, INVALID_CONTEXT, TelemetryDb, UNAVAILABLE_CONTEXT};
+use crate::cache_file;
 use crate::catalog::{Fingerprint, path_key};
 use crate::layout::{data_root_of, repo_location};
 
@@ -200,68 +201,130 @@ fn shared_name(key: &str) -> String {
     format!("{}.sqlite", &digest[..16])
 }
 
+/// Where the shared cache of the dataset belongs, in a directory that Git
+/// ignores by a rule of its own. The rules of the user stay as they are.
+fn shared_path(repo_data_dir: &Path) -> Option<PathBuf> {
+    let (repos, key) = repo_location(repo_data_dir).ok()?;
+    let local = crate::write::local_state_dir(data_root_of(repos)?).ok()?;
+    let dir = local.join("projections");
+    fs::create_dir_all(&dir).ok()?;
+    if !kind_of(&dir)??.is_dir() {
+        return None;
+    }
+    let ignore = dir.join(".gitignore");
+    if kind_of(&ignore)?.is_none() {
+        let mut file = File::create_new(&ignore).ok()?;
+        file.write_all(IGNORE_ALL).ok()?;
+    }
+    // Git does not follow a link here.
+    if !kind_of(&ignore)??.is_file() || fs::read(&ignore).ok()? != IGNORE_ALL {
+        return None;
+    }
+    let path = dir.join(shared_name(&key));
+    kind_of(&path)?
+        .is_none_or(|kind| kind.is_file())
+        .then_some(path)
+}
+
+const IGNORE_ALL: &[u8] = b"*\n";
+
+/// What became of a query of the shared cache.
+enum Shared<T> {
+    Answer(T),
+    /// Not to be used now.
+    Unavailable,
+    /// Its load or the query failed. The data or the query can be the cause.
+    Failed(PathBuf),
+}
+
 /// How long a query waits for the shared cache of the data repository. Loading
 /// in memory instead soon costs less.
 const PATIENCE: Duration = Duration::from_secs(1);
 
 impl TelemetryDb {
-    /// The projection of one dataset for the queries of one command, and its
-    /// event count. It comes from the cache in the local state of the data
-    /// repository, or from memory whenever that cache cannot serve.
+    /// Answer the queries of one command about one dataset. They read the
+    /// cache in the local state of the data repository, or a projection in
+    /// memory whenever that cache cannot answer. `read` therefore runs again
+    /// if it fails on the cache, and must have no other effect. Its database
+    /// refuses writes.
     ///
     /// # Errors
-    /// As for a load in memory. A problem with the cache is no failure.
-    pub fn for_queries(repo_data_dir: &Path) -> Result<(Self, usize), String> {
-        if let Some(found) = Self::shared(repo_data_dir) {
-            return Ok(found);
-        }
+    /// As for a load in memory. A problem with the cache is no failure. The
+    /// inner result is that of `read`.
+    pub fn query_repo_dir<T, E>(
+        repo_data_dir: &Path,
+        read: impl Fn(&Self) -> Result<T, E>,
+    ) -> Result<Result<T, E>, String> {
+        let broken = match Self::query_shared(repo_data_dir, &read) {
+            Shared::Answer(answer) => return Ok(Ok(answer)),
+            Shared::Unavailable => None,
+            Shared::Failed(path) => Some(path),
+        };
         let mut db = Self::open_in_memory()?;
-        let count = db.load_repo_dir(repo_data_dir)?;
-        Ok((db, count))
+        db.load_repo_dir(repo_data_dir)?;
+        db.refuse_writes()?;
+        let answer = read(&db);
+        // The same sources answer in memory, so the cache is at fault. It is
+        // made anew by the next query. A failure to remove it costs only time.
+        if let Some(path) = broken
+            && answer.is_ok()
+        {
+            let _ = cache_file::remove_damaged(&path, cache_file::PROJECTION, "unreadable");
+        }
+        Ok(answer)
     }
 
-    /// The projection in the shared cache, loaded there first if the sources
-    /// have changed. `None` leaves the query to memory, and the cause to the
-    /// load there if the sources are at fault.
-    ///
-    /// The returned database is in a read transaction, so another command
-    /// cannot replace the projection before the queries have read it.
-    fn shared(repo_data_dir: &Path) -> Option<(Self, usize)> {
-        // What cannot be stamped would be written for nothing.
-        let sources = Sources::of(repo_data_dir).filter(Sources::settled)?;
-        let (repos, key) = repo_location(repo_data_dir).ok()?;
-        let root = data_root_of(repos)?;
-        let fresh = !root.join(".art").is_dir();
-        let dir = crate::write::local_state_dir(root).ok()?;
-        if fresh {
-            // Creating the directory changed the data repository.
-            return None;
+    /// Everything happens in one transaction, so another command cannot
+    /// replace the projection before the queries have read it.
+    fn query_shared<T, E>(
+        repo_data_dir: &Path,
+        read: &impl Fn(&Self) -> Result<T, E>,
+    ) -> Shared<T> {
+        // Data that is still changing would be written for nothing.
+        let Some(sources) = Sources::of(repo_data_dir).filter(Sources::settled) else {
+            return Shared::Unavailable;
+        };
+        let Some(path) = shared_path(repo_data_dir) else {
+            return Shared::Unavailable;
+        };
+        let Ok(mut db) = Self::open_with(&path, PATIENCE, Claim::NewOrMarked) else {
+            return Shared::Unavailable;
+        };
+        if db.conn.execute_batch("BEGIN").is_err() {
+            return Shared::Unavailable;
         }
-        let path = dir.join("projections").join(shared_name(&key));
-        let mut db = Self::open_waiting(&path, PATIENCE).ok()?;
-        if let Some(count) = db.hold(&sources) {
-            db.meter_context = Some(repos.to_path_buf());
-            return Some((db, count));
+        if db.reusable(&sources).is_none() {
+            // To write, wait for the lock and look again.
+            if db.conn.execute_batch("ROLLBACK; BEGIN IMMEDIATE").is_err() {
+                return Shared::Unavailable;
+            }
+            if db.reusable(&sources).is_none()
+                && db
+                    .load_stamped(repo_data_dir, Some(sources.clone()), |_| Ok(()))
+                    .is_err()
+            {
+                return Shared::Failed(path);
+            }
         }
-        db.load_stamped(repo_data_dir, Some(sources.clone()), |_| Ok(()))
-            .ok()?;
-        #[cfg(test)]
-        tests::reach(tests::Step::Committed);
-        // Without this stamp, the sources changed or another command has
-        // replaced the projection since.
-        let count = db.hold(&sources)?;
-        Some((db, count))
+        db.meter_context = repo_location(repo_data_dir)
+            .ok()
+            .map(|(repos, _)| repos.to_path_buf());
+        let answer = db.refuse_writes().ok().and_then(|()| read(&db).ok());
+        let Some(answer) = answer else {
+            return Shared::Failed(path);
+        };
+        // The answer holds even if the projection cannot be kept: without a
+        // stamp, or while other commands read the previous one.
+        if db.reusable(&sources).is_some() {
+            let _ = db.conn.execute_batch("COMMIT");
+        }
+        Shared::Answer(answer)
     }
 
-    /// Start a read transaction and keep it if the projection was made from
-    /// `sources`. Returns its event count.
-    fn hold(&self, sources: &Sources) -> Option<usize> {
-        self.conn.execute_batch("BEGIN").ok()?;
-        let count = self.reusable(sources);
-        if count.is_none() {
-            self.conn.execute_batch("ROLLBACK").ok()?;
-        }
-        count
+    fn refuse_writes(&self) -> Result<(), String> {
+        self.conn
+            .pragma_update(None, "query_only", true)
+            .map_err(|err| format!("设置只读查询失败: {err}"))
     }
 
     /// Like [`load_repo_dir`](Self::load_repo_dir), but keep the projection
@@ -345,6 +408,7 @@ impl TelemetryDb {
 
 #[cfg(test)]
 mod tests {
+    use super::super::GlobalSummary;
     use super::*;
     use rusqlite::OptionalExtension;
 
@@ -419,14 +483,12 @@ mod tests {
     }
 
     /// A moment in a load at which a test changes the sources.
-    #[derive(Clone, Copy, PartialEq, Eq)]
+    #[derive(Clone, Copy)]
     pub(in crate::store) enum Step {
         /// Before the load reads anything.
         Compared,
         /// After the load read everything.
         Loaded,
-        /// After the load is in the shared cache, before a query reads it.
-        Committed,
     }
 
     type Hook = Box<dyn FnMut(Step)>;
@@ -645,7 +707,6 @@ mod tests {
                 move |step| match step {
                     Step::Compared => fs::rename(&file, &aside).unwrap(),
                     Step::Loaded => fs::rename(&aside, &file).unwrap(),
-                    Step::Committed => {}
                 },
                 || load(&mut db, &data.repo).unwrap(),
             );
@@ -677,7 +738,6 @@ mod tests {
                     fs::rename(&path, &other).unwrap();
                     fs::rename(&away, &path).unwrap();
                 }
-                Step::Committed => {}
             },
             || load(&mut db, repo).unwrap(),
         );
@@ -723,20 +783,42 @@ mod tests {
     }
 
     impl Data {
+        /// Whether the shared cache holds a projection of the sources.
+        fn reusable(&self) -> bool {
+            let db = TelemetryDb::open(&self.shared()).unwrap();
+            db.reusable(&Sources::of(&self.repo).unwrap()).is_some()
+        }
+
         fn shared(&self) -> PathBuf {
             self.root.join(".art/projections").join(shared_name("demo"))
         }
 
         /// Query as the CLI does without a cache file. Returns whether the
-        /// shared cache served, and checks the result against memory.
+        /// shared cache answered, and checks the answer against memory.
         fn queried(&self) -> bool {
-            let (db, count) = TelemetryDb::for_queries(&self.repo).unwrap();
+            type Answer = (GlobalSummary, Option<String>, Option<PathBuf>);
+            let read = |db: &TelemetryDb| -> Result<(Answer, bool), String> {
+                let shared = db.conn.path().is_some_and(|path| !path.is_empty());
+                let context = db.meter_context.clone();
+                Ok(((db.global_summary()?, roles(db), context), shared))
+            };
+            let (answer, shared) = TelemetryDb::query_repo_dir(&self.repo, read)
+                .unwrap()
+                .unwrap();
             let mut fresh = TelemetryDb::open_in_memory().unwrap();
-            assert_eq!(fresh.load_repo_dir(&self.repo).unwrap(), count);
-            assert_eq!(db.global_summary(), fresh.global_summary());
-            assert_eq!(roles(&db), roles(&fresh));
-            assert_eq!(db.meter_context, fresh.meter_context);
-            db.conn.path().is_some_and(|path| !path.is_empty())
+            fresh.load_repo_dir(&self.repo).unwrap();
+            assert_eq!(answer, read(&fresh).unwrap().0);
+            shared
+        }
+
+        fn marked(&self) -> bool {
+            let db = TelemetryDb::open(&self.shared()).unwrap();
+            db.state("mark").unwrap().is_some()
+        }
+
+        fn mark(&self) {
+            let db = TelemetryDb::open(&self.shared()).unwrap();
+            db.set_state("mark", "1").unwrap();
         }
     }
 
@@ -744,29 +826,65 @@ mod tests {
     fn queries_share_a_cache_in_the_local_state() {
         let data = Data::new("shared");
         settle();
-        // Creating the local state changes the data repository.
-        assert!(!data.queried());
-        assert!(data.root.join(".art/.gitignore").is_file());
-        assert!(!data.shared().exists());
+        // Creating the local state changes the data repository: the load
+        // answers, but is not kept.
+        assert!(data.queried());
+        assert!(!data.reusable());
         settle();
         assert!(data.queried());
-        let mark = |db: &TelemetryDb| db.state("mark").unwrap().is_some();
-        let cache = TelemetryDb::open(&data.shared()).unwrap();
-        cache.set_state("mark", "1").unwrap();
+        data.mark();
         assert!(data.queried());
-        assert!(mark(&cache), "reused");
+        assert!(data.marked(), "reused");
 
         data.run("demo", NEXT, "review");
         settle();
         assert!(data.queried());
-        assert!(!mark(&cache), "loaded again");
+        assert!(!data.marked(), "loaded again");
 
         // Another dataset has its own file.
-        cache.set_state("mark", "1").unwrap();
-        settle();
+        data.mark();
         let other = data.root.join("data/v1/repos/other");
-        TelemetryDb::for_queries(&other).unwrap();
-        assert!(mark(&cache));
+        TelemetryDb::query_repo_dir(&other, TelemetryDb::global_summary)
+            .unwrap()
+            .unwrap();
+        assert!(data.marked());
+    }
+
+    #[test]
+    fn a_load_that_cannot_be_kept_answers_once() {
+        let data = Data::new("once");
+        settle();
+        data.queried();
+        settle();
+        data.queried();
+        data.mark();
+        data.run("demo", NEXT, "review");
+        settle();
+        // The sources change once more while the load reads.
+        let file = data.file("demo", "run_01kxy7z4000000000000000003");
+        let loads = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = loads.clone();
+        let (runs, shared) = during(
+            move |step| {
+                if matches!(step, Step::Loaded) {
+                    seen.set(seen.get() + 1);
+                    fs::write(&file, started("run_01kxy7z4000000000000000003", "review")).unwrap();
+                }
+            },
+            || {
+                TelemetryDb::query_repo_dir(&data.repo, |db| {
+                    let shared = db.conn.path().is_some_and(|path| !path.is_empty());
+                    db.global_summary().map(|all| (all.total_runs, shared))
+                })
+                .unwrap()
+                .unwrap()
+            },
+        );
+        // Not loaded again in memory, and the previous projection stays.
+        assert_eq!((runs, shared, loads.get()), (2, true, 1));
+        assert!(data.marked());
+        settle();
+        assert!(data.queried());
     }
 
     #[test]
@@ -774,76 +892,163 @@ mod tests {
         // Nothing to compare, or not settled: nothing is written.
         let data = Data::new("memory");
         let nowhere = data.base.join("none/data/v1/repos/demo");
-        assert_eq!(TelemetryDb::for_queries(&nowhere).unwrap().1, 0);
+        let empty = TelemetryDb::query_repo_dir(&nowhere, TelemetryDb::global_summary);
+        assert_eq!(empty.unwrap().unwrap().total_runs, 0);
         assert!(!data.base.join("none").exists());
-        fs::create_dir(data.root.join(".art")).unwrap();
         CLOCK.set(Some(Sources::of(&data.repo).unwrap().newest));
         assert!(!data.queried());
         CLOCK.set(None);
-        assert!(!data.shared().exists());
-
-        // The file of someone else keeps its bytes.
-        settle();
-        fs::create_dir_all(data.shared().parent().unwrap()).unwrap();
-        fs::write(data.shared(), "not a cache").unwrap();
-        assert!(!data.queried());
-        assert_eq!(fs::read(data.shared()).unwrap(), b"not a cache");
-        fs::remove_file(data.shared()).unwrap();
+        assert!(!data.root.join(".art").exists());
 
         // Another command holds the cache.
+        settle();
+        assert!(data.queried());
+        settle();
         assert!(data.queried());
         let writer = TelemetryDb::open(&data.shared()).unwrap();
         writer.conn.execute_batch("BEGIN EXCLUSIVE").unwrap();
         assert!(!data.queried());
         writer.conn.execute_batch("ROLLBACK").unwrap();
+        drop(writer);
         assert!(data.queried());
 
-        // Invalid data fails as it does in memory.
+        // Invalid data and a failing query give the error of memory.
+        let refused = TelemetryDb::query_repo_dir(&data.repo, |_| Err::<(), _>("refused"));
+        assert_eq!(refused, Ok(Err("refused")));
+        assert!(data.shared().exists(), "the cache is not at fault");
         fs::write(data.file("demo", RUN), "{}\n").unwrap();
         settle();
         let direct = TelemetryDb::open_in_memory()
             .unwrap()
-            .load_repo_dir(&data.repo);
-        assert!(direct.is_err());
-        assert_eq!(
-            TelemetryDb::for_queries(&data.repo).map(|(_, count)| count),
-            direct
-        );
+            .load_repo_dir(&data.repo)
+            .unwrap_err();
+        let found = TelemetryDb::query_repo_dir(&data.repo, TelemetryDb::global_summary);
+        assert_eq!(found, Err(direct));
     }
 
     #[test]
-    fn queries_never_mix_two_projections() {
-        let data = Data::new("mix");
-        fs::create_dir(data.root.join(".art")).unwrap();
+    fn a_file_of_someone_else_keeps_its_bytes() {
+        let data = Data::new("foreign");
         settle();
-        // Another command replaces the projection right after the load.
-        let (root, repo) = (data.root.clone(), data.repo.clone());
-        let shared = data.shared();
-        let (db, count) = during(
-            move |step| {
-                if step == Step::Committed {
-                    let other = root.join("data/v1/repos/demo/runs/2026-07");
-                    fs::write(other.join(format!("{NEXT}.jsonl")), started(NEXT, "review"))
-                        .unwrap();
-                    settle();
-                    let mut db = TelemetryDb::open(&shared).unwrap();
-                    assert_eq!(db.refresh_repo_dir(&repo).unwrap(), 2);
-                }
-            },
-            || TelemetryDb::for_queries(&data.repo).unwrap(),
-        );
-        assert_eq!(count, 2);
-        assert_eq!(db.global_summary().unwrap().total_runs, 2);
-        drop(db);
+        data.queried();
+        let path = data.shared();
+        let sqlite = |sql: &str| {
+            fs::remove_file(&path).unwrap();
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(sql).unwrap();
+        };
+        let foreign: [&dyn Fn(); 4] = [
+            &|| fs::write(&path, "not a cache").unwrap(),
+            // No table, but not empty either.
+            &|| sqlite("PRAGMA user_version = 23"),
+            &|| sqlite("CREATE TABLE mine (x)"),
+            &|| sqlite("PRAGMA application_id = 7"),
+        ];
+        for make in foreign {
+            make();
+            let bytes = fs::read(&path).unwrap();
+            assert!(!bytes.is_empty());
+            settle();
+            assert!(!data.queried());
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+        // An empty file is a new cache.
+        fs::write(&path, "").unwrap();
+        settle();
+        assert!(data.queried() && data.reusable());
+    }
 
-        // While a query reads, no command can replace what it reads.
-        let (db, _) = TelemetryDb::for_queries(&data.repo).unwrap();
-        fs::remove_file(data.file("demo", NEXT)).unwrap();
+    #[test]
+    fn a_cache_that_fails_a_query_is_replaced() {
+        let data = Data::new("damaged");
         settle();
-        let (newer, count) = TelemetryDb::for_queries(&data.repo).unwrap();
-        assert_eq!(count, 1);
-        assert_eq!(newer.global_summary().unwrap().total_runs, 1);
-        assert_eq!(db.global_summary().unwrap().total_runs, 2);
+        data.queried();
+        settle();
+        data.queried();
+        assert!(data.reusable());
+        // Damage the pages of a table that the check of the stamp never reads.
+        let conn = rusqlite::Connection::open(data.shared()).unwrap();
+        let number = |sql: &str| conn.query_row(sql, [], |row| row.get::<_, u64>(0)).unwrap();
+        let size = number("PRAGMA page_size");
+        let page = number("SELECT rootpage FROM sqlite_master WHERE name = 'runs'");
+        drop(conn);
+        let mut bytes = fs::read(data.shared()).unwrap();
+        let start = usize::try_from((page - 1) * size).unwrap();
+        bytes[start..start + usize::try_from(size).unwrap()].fill(0xff);
+        fs::write(data.shared(), bytes).unwrap();
+        assert!(data.reusable(), "the stamp is still readable");
+
+        assert!(!data.queried(), "memory answers");
+        assert!(!data.shared().exists());
+        assert!(data.queried(), "a new cache");
+        assert!(data.reusable());
+    }
+
+    #[test]
+    fn queries_need_a_directory_that_git_ignores() {
+        let data = Data::new("ignored");
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&data.root)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        git(&["init", "--quiet"]);
+        // The user keeps other rules for the local state.
+        let rules = data.root.join(".art/.gitignore");
+        fs::create_dir(data.root.join(".art")).unwrap();
+        fs::write(&rules, "catalog.sqlite\n").unwrap();
+        settle();
+        assert!(data.queried() && data.reusable());
+        fs::write(data.shared().with_extension("sqlite-journal"), "x").unwrap();
+        assert_eq!(fs::read(&rules).unwrap(), b"catalog.sqlite\n");
+        let status = git(&["status", "--porcelain", "-uall"]);
+        assert!(status.contains(".art/.gitignore"), "{status}");
+        assert!(!status.contains("projections"), "{status}");
+        fs::remove_file(data.shared().with_extension("sqlite-journal")).unwrap();
+
+        // Rules of someone else in the directory itself are not replaced.
+        let own = data.shared().with_file_name(".gitignore");
+        fs::remove_file(data.shared()).unwrap();
+        fs::write(&own, "# none\n").unwrap();
+        settle();
+        assert!(!data.queried());
+        assert_eq!(fs::read(&own).unwrap(), b"# none\n");
+        assert!(!data.shared().exists());
+    }
+
+    #[test]
+    fn a_query_reads_one_projection_and_writes_nothing() {
+        let data = Data::new("mix");
+        settle();
+        data.queried();
+        settle();
+        data.queried();
+        let record: crate::schema::PrSyncRecord = serde_json::from_str(
+            r#"{"schema_version":1,"repo":"demo","pr_number":7,"task_id":null,"merged":true,
+                "review_rework_rounds":0,"first_review_passed":null,"commit_mappings":[]}"#,
+        )
+        .unwrap();
+        let runs = TelemetryDb::query_repo_dir(&data.repo, |db| {
+            assert!(db.apply_pr_sync(&record).is_err());
+            let before = db.global_summary()?.total_runs;
+            // Another command with newer data cannot replace what this reads.
+            data.run("demo", NEXT, "review");
+            settle();
+            let newer = TelemetryDb::query_repo_dir(&data.repo, TelemetryDb::global_summary)??;
+            Ok::<_, String>((before, newer.total_runs, db.global_summary()?.total_runs))
+        });
+        assert_eq!(runs, Ok(Ok((1, 2, 1))));
+        // A projection in memory refuses writes as well.
+        CLOCK.set(Some(0));
+        let refused = TelemetryDb::query_repo_dir(&data.repo, |db| {
+            Ok::<_, String>(db.apply_pr_sync(&record).is_err())
+        });
+        CLOCK.set(None);
+        assert_eq!(refused, Ok(Ok(true)));
     }
 
     #[test]
