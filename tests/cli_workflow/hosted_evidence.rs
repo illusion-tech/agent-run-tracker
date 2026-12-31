@@ -66,6 +66,53 @@ pub(super) fn append(w: &Workspace, run: &str, observation: &Value) {
     assert!(!published.contains("private-") && !published.contains("sel_"));
 }
 
+// For single-event supplements, rebuild the pre-append preview from the
+// unchanged lines and the one appended event. Keep the full diagnostic
+// here as an independent reference for the narrower production query.
+#[track_caller]
+pub(super) fn assert_single_run_preview(w: &Workspace, run: &str, preview: &Value) {
+    use agent_run_tracker::{layout::repos_dir, schema::EventEnvelope, store::TelemetryDb};
+    use sha2::{Digest, Sha256};
+
+    let text = fs::read_to_string(w.runs().join(format!("{run}.jsonl"))).unwrap();
+    let lines: Vec<_> = text.lines().collect();
+    let events: Vec<EventEnvelope> = lines
+        .iter()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let mut db = TelemetryDb::preview_in(&repos_dir(&w.data)).unwrap();
+    db.ingest_events(&events).unwrap();
+    let report = db.doctor_report().unwrap();
+    let coverage = report.request_coverage;
+    let models = report.model_evidence;
+    let impact = json!({
+        "outcomes": db.run_outcomes(run, coverage.request_count_known).unwrap(),
+        "request_coverage": coverage,
+        "bound_requests": models.bound_requests,
+        "routing_differences": models.routing_differences,
+        "provider_conflicts": models.provider_reported.get("conflicting").map_or(0, |v| v.requests),
+        "usage_conflicts": models.usage_conflicts,
+    });
+    assert_eq!(preview["projected_run"], impact);
+
+    let raw = fs::read(w.tree.join("proof.json")).unwrap();
+    let bound = serde_json::to_vec(&(
+        "art-supplement-v2",
+        "demo",
+        MONTH,
+        run,
+        format!("{:x}", Sha256::digest(raw)),
+        [&events.last().unwrap().payload],
+        &lines[..lines.len() - 1],
+    ))
+    .unwrap();
+    let key = serde_json::to_vec(&(bound, impact)).unwrap();
+    assert_eq!(
+        preview["selection"],
+        format!("sel_{:x}", Sha256::digest(key))
+    );
+}
+
 fn receipt(response: Value) -> Value {
     json!({"source":"openai_responses","instance_id":"private-openai","session_id":SESSION,
         "thread_id":SESSION,"response":response})
@@ -184,6 +231,7 @@ fn an_independent_inventory_can_arrive_first_and_never_creates_a_request() {
         json!(["missing_members"])
     );
     append(&w, &run, &full);
+    assert_single_run_preview(&w, &run, &dry);
     crate::diagnostics::check_receipt(&["ingest", "evidence"], &[], &dry);
     let replay = success(evidence(&w, &run, &full, dry["selection"].as_str()));
     crate::diagnostics::check_receipt(&["ingest", "evidence"], &["expect_selection"], &replay);
@@ -550,6 +598,7 @@ fn a01_late_sampling_and_same_name_confirmation_keep_one_immutable_call() {
     let projected = success(evidence(&w, &run, &wrong, None));
     assert_eq!(projected["projected_run"]["provider_conflicts"], 1);
     append(&w, &run, &wrong);
+    assert_single_run_preview(&w, &run, &projected);
     rebuild(&w);
     check(name, "conflicting");
     assert!(fs::read(&path).unwrap().starts_with(&before));
@@ -730,6 +779,7 @@ fn new_subset_evidence_can_withdraw_a_parent_total_without_losing_the_other_fiel
     let dry = success(evidence(&w, &run, &supplement, None));
     assert_eq!(dry["projected_run"]["usage_conflicts"]["input_tokens"], 1);
     append(&w, &run, &supplement);
+    assert_single_run_preview(&w, &run, &dry);
     rebuild(&w);
     let result = task(&w);
     assert!(result["input_tokens"].is_null());
