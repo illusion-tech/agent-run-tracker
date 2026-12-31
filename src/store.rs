@@ -729,7 +729,8 @@ enum Claim {
     /// Also a database without tables, or one of ART from before the mark.
     /// The caller has chosen the path.
     Any,
-    /// Only a new or empty file, or one with the mark.
+    /// Only a new or empty file, or one with the mark. A damaged one stays:
+    /// other commands may use it, or may have replaced it since.
     NewOrMarked,
 }
 
@@ -765,7 +766,7 @@ impl TelemetryDb {
                 "{} 不是 ART 创建的投影缓存，未作改动",
                 path.display()
             )),
-            Err(err) if is_damaged(&err) => {
+            Err(err) if claim == Claim::Any && is_damaged(&err) => {
                 // Only a cache that ART created is removed and rebuilt; any
                 // other file keeps its bytes.
                 cache_file::remove_damaged(path, cache_file::PROJECTION, &err.to_string())?;
@@ -824,14 +825,16 @@ impl TelemetryDb {
             reset = !current(&tx)?;
         }
         if reset {
-            // Under the writer slot, so no other opener creates it now.
-            if claim == Claim::NewOrMarked
-                && !matches!(
-                    cache_file::header(path, cache_file::PROJECTION),
-                    Ok(cache_file::Header::Absent | cache_file::Header::Owned)
-                )
-            {
-                return Ok(false);
+            // Under the writer slot, so no other opener creates it now. Never
+            // open the file here: closing it again would release the locks
+            // of this process on Unix. A new database is empty until it is
+            // committed.
+            if claim == Claim::NewOrMarked {
+                let id: i32 = tx.query_row("PRAGMA application_id", [], |row| row.get(0))?;
+                let empty = || fs::metadata(path).is_ok_and(|meta| meta.len() == 0);
+                if id != cache_file::PROJECTION && !empty() {
+                    return Ok(false);
+                }
             }
             if !cache_file::ownership(
                 &tx,
@@ -842,6 +845,8 @@ impl TelemetryDb {
             {
                 return Ok(false);
             }
+            #[cfg(test)]
+            reuse::claimed();
             // The cache is derived: an earlier layout leaves nothing behind,
             // whatever tables, indexes, views or triggers it had.
             drop_schema(&tx)?;

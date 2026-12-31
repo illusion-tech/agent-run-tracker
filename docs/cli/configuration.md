@@ -240,7 +240,7 @@ files of the selected key into a SQLite cache. The cache file is `--db`, else
 
 Pass `--db :memory:` to use no cache file. You can delete
 `.art/projections/` while no command uses it, to free its space, about 55 MB for
-100,000 records. Keep the rest of `.art/`, which holds draft receipts.
+100,000 records, or if reports stay slow because the cache is damaged. Keep the rest of `.art/`, which holds draft receipts.
 
 `report` and `run list` reuse the content of either cache when nothing it was
 made from has changed, and give the same result as a new load. ART compares
@@ -256,7 +256,7 @@ a cache file of your own out of its top directory. A subdirectory such as `.cach
 A load replaces the whole content of the cache in one transaction, so a
 failed load leaves the previous content. ART creates the file when it is
 absent, empties a cache of another layout version and recreates a damaged
-cache of its own. It refuses any other file and leaves its bytes unchanged
+cache of its own at a path that you chose. It refuses any other file and leaves its bytes unchanged
 ([architecture section 6.8](../architecture/local-state.md#68-local-state-ingest-lock-and-catalog)).
 Use `--db` only for a disposable cache.
 
