@@ -27,7 +27,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use sha2::{Digest, Sha256};
 
 use super::{Claim, DRAFT_ENDPOINTS, INVALID_CONTEXT, TelemetryDb, UNAVAILABLE_CONTEXT};
-use crate::cache_file;
 use crate::catalog::{Fingerprint, path_key};
 use crate::layout::{data_root_of, repo_location};
 
@@ -228,15 +227,6 @@ fn shared_path(repo_data_dir: &Path) -> Option<PathBuf> {
 
 const IGNORE_ALL: &[u8] = b"*\n";
 
-/// What became of a query of the shared cache.
-enum Shared<T> {
-    Answer(T),
-    /// Not to be used now.
-    Unavailable,
-    /// Its load or the query failed. The data or the query can be the cause.
-    Failed(PathBuf),
-}
-
 /// How long a query waits for the shared cache of the data repository. Loading
 /// in memory instead soon costs less.
 const PATIENCE: Duration = Duration::from_secs(1);
@@ -255,70 +245,47 @@ impl TelemetryDb {
         repo_data_dir: &Path,
         read: impl Fn(&Self) -> Result<T, E>,
     ) -> Result<Result<T, E>, String> {
-        let broken = match Self::query_shared(repo_data_dir, &read) {
-            Shared::Answer(answer) => return Ok(Ok(answer)),
-            Shared::Unavailable => None,
-            Shared::Failed(path) => Some(path),
-        };
+        if let Some(answer) = Self::query_shared(repo_data_dir, &read) {
+            return Ok(Ok(answer));
+        }
         let mut db = Self::open_in_memory()?;
         db.load_repo_dir(repo_data_dir)?;
         db.refuse_writes()?;
-        let answer = read(&db);
-        // The same sources answer in memory, so the cache is at fault. It is
-        // made anew by the next query. A failure to remove it costs only time.
-        if let Some(path) = broken
-            && answer.is_ok()
-        {
-            let _ = cache_file::remove_damaged(&path, cache_file::PROJECTION, "unreadable");
-        }
-        Ok(answer)
+        Ok(read(&db))
     }
 
+    /// `None` when the cache cannot answer, whatever the reason. The cache
+    /// then stays as it is: by now the path can lead to a file that another
+    /// command has made anew.
+    ///
     /// Everything happens in one transaction, so another command cannot
     /// replace the projection before the queries have read it.
     fn query_shared<T, E>(
         repo_data_dir: &Path,
         read: &impl Fn(&Self) -> Result<T, E>,
-    ) -> Shared<T> {
+    ) -> Option<T> {
         // Data that is still changing would be written for nothing.
-        let Some(sources) = Sources::of(repo_data_dir).filter(Sources::settled) else {
-            return Shared::Unavailable;
-        };
-        let Some(path) = shared_path(repo_data_dir) else {
-            return Shared::Unavailable;
-        };
-        let Ok(mut db) = Self::open_with(&path, PATIENCE, Claim::NewOrMarked) else {
-            return Shared::Unavailable;
-        };
-        if db.conn.execute_batch("BEGIN").is_err() {
-            return Shared::Unavailable;
-        }
+        let sources = Sources::of(repo_data_dir).filter(Sources::settled)?;
+        let path = shared_path(repo_data_dir)?;
+        let mut db = Self::open_with(&path, PATIENCE, Claim::NewOrMarked).ok()?;
+        db.conn.execute_batch("BEGIN").ok()?;
         if db.reusable(&sources).is_none() {
             // To write, wait for the lock and look again.
-            if db.conn.execute_batch("ROLLBACK; BEGIN IMMEDIATE").is_err() {
-                return Shared::Unavailable;
-            }
-            if db.reusable(&sources).is_none()
-                && db
-                    .load_stamped(repo_data_dir, Some(sources.clone()), |_| Ok(()))
-                    .is_err()
-            {
-                return Shared::Failed(path);
+            db.conn.execute_batch("ROLLBACK; BEGIN IMMEDIATE").ok()?;
+            if db.reusable(&sources).is_none() {
+                db.load_stamped(repo_data_dir, Some(sources.clone()), |_| Ok(()))
+                    .ok()?;
             }
         }
-        db.meter_context = repo_location(repo_data_dir)
-            .ok()
-            .map(|(repos, _)| repos.to_path_buf());
-        let answer = db.refuse_writes().ok().and_then(|()| read(&db).ok());
-        let Some(answer) = answer else {
-            return Shared::Failed(path);
-        };
+        db.meter_context = Some(repo_location(repo_data_dir).ok()?.0.to_path_buf());
+        db.refuse_writes().ok()?;
+        let answer = read(&db).ok()?;
         // The answer holds even if the projection cannot be kept: without a
         // stamp, or while other commands read the previous one.
         if db.reusable(&sources).is_some() {
             let _ = db.conn.execute_batch("COMMIT");
         }
-        Shared::Answer(answer)
+        Some(answer)
     }
 
     fn refuse_writes(&self) -> Result<(), String> {
@@ -406,6 +373,12 @@ impl TelemetryDb {
     }
 }
 
+/// A cache is about to be initialized or reset.
+#[cfg(test)]
+pub(super) fn claimed() {
+    tests::reach(tests::Step::Claimed);
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::GlobalSummary;
@@ -485,6 +458,8 @@ mod tests {
     /// A moment in a load at which a test changes the sources.
     #[derive(Clone, Copy)]
     pub(in crate::store) enum Step {
+        /// After an opener has decided to initialize or reset a cache.
+        Claimed,
         /// Before the load reads anything.
         Compared,
         /// After the load read everything.
@@ -705,6 +680,7 @@ mod tests {
             let mut db = data.cache();
             let count = during(
                 move |step| match step {
+                    Step::Claimed => {}
                     Step::Compared => fs::rename(&file, &aside).unwrap(),
                     Step::Loaded => fs::rename(&aside, &file).unwrap(),
                 },
@@ -730,6 +706,7 @@ mod tests {
         let mut db = data.cache();
         let count = during(
             move |step| match step {
+                Step::Claimed => {}
                 Step::Compared => {
                     fs::rename(&path, &away).unwrap();
                     fs::rename(&other, &path).unwrap();
@@ -958,8 +935,69 @@ mod tests {
         assert!(data.queried() && data.reusable());
     }
 
+    /// Another process that tries to write to the database of this variable.
+    const PROBE: &str = "ART_TEST_LOCK_PROBE";
+
+    /// Not a test of its own: the other process of the next one.
     #[test]
-    fn a_cache_that_fails_a_query_is_replaced() {
+    fn lock_probe() {
+        let Some(path) = std::env::var_os(PROBE) else {
+            return;
+        };
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.busy_timeout(Duration::ZERO).unwrap();
+        let free = conn.execute_batch("BEGIN IMMEDIATE").is_ok();
+        std::process::exit(if free { 10 } else { 11 });
+    }
+
+    fn writable_by_another_process(path: &Path) -> bool {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "store::reuse::tests::lock_probe"])
+            .env(PROBE, path)
+            .output()
+            .unwrap();
+        match out.status.code() {
+            Some(10) => true,
+            Some(11) => false,
+            _ => panic!("{out:?}"),
+        }
+    }
+
+    /// Reading the file by another descriptor would release the lock on Unix.
+    #[test]
+    fn initializing_the_shared_cache_keeps_the_lock() {
+        let data = Data::new("lock");
+        settle();
+        data.queried();
+        let path = data.shared();
+        let earlier = "PRAGMA user_version = 1";
+        for old in [None, Some(earlier)] {
+            if let Some(sql) = old {
+                let conn = rusqlite::Connection::open(&path).unwrap();
+                conn.execute_batch(sql).unwrap();
+            } else {
+                fs::remove_file(&path).unwrap();
+            }
+            settle();
+            let seen = std::rc::Rc::new(std::cell::Cell::new(None));
+            let (held, probe) = (seen.clone(), path.clone());
+            during(
+                move |step| {
+                    if matches!(step, Step::Claimed) {
+                        held.set(Some(!writable_by_another_process(&probe)));
+                    }
+                },
+                || TelemetryDb::query_repo_dir(&data.repo, TelemetryDb::global_summary),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(seen.get(), Some(true), "{old:?}");
+            assert!(writable_by_another_process(&path));
+        }
+    }
+
+    #[test]
+    fn a_cache_that_fails_a_query_stays_and_memory_answers() {
         let data = Data::new("damaged");
         settle();
         data.queried();
@@ -975,13 +1013,20 @@ mod tests {
         let mut bytes = fs::read(data.shared()).unwrap();
         let start = usize::try_from((page - 1) * size).unwrap();
         bytes[start..start + usize::try_from(size).unwrap()].fill(0xff);
-        fs::write(data.shared(), bytes).unwrap();
+        fs::write(data.shared(), &bytes).unwrap();
         assert!(data.reusable(), "the stamp is still readable");
 
-        assert!(!data.queried(), "memory answers");
-        assert!(!data.shared().exists());
-        assert!(data.queried(), "a new cache");
-        assert!(data.reusable());
+        for _ in 0..2 {
+            assert!(!data.queried(), "memory answers");
+            assert_eq!(fs::read(data.shared()).unwrap(), bytes);
+        }
+        // Damage that already prevents opening it.
+        bytes[100..].fill(0xff);
+        fs::write(data.shared(), &bytes).unwrap();
+        assert!(!data.queried());
+        assert_eq!(fs::read(data.shared()).unwrap(), bytes);
+        fs::remove_file(data.shared()).unwrap();
+        assert!(data.queried() && data.reusable(), "a new cache");
     }
 
     #[test]

@@ -278,7 +278,7 @@ Damage to a cache never blocks a write. When a writer that opens, refreshes or
 queries the catalog finds the SQLite file damaged or not a database, it removes
 the file, rebuilds it from the Run files and runs the operation once more. A
 reader that finds the catalog unusable scans the Run files. The projection
-cache applies the same rule.
+cache of a `--db` path applies the same rule.
 
 Only a cache that ART created is removed. Any other file at a cache path, such
 as a Run file passed by mistake, keeps its bytes, and the caller gets an error.
@@ -339,11 +339,15 @@ answers, but is rolled back. The database refuses writes while it is queried.
 This cache is optional, so no problem with it fails a query. If it is locked
 for more than a second, or if its load or a query fails, the command loads the
 records in memory and queries them again, which also gives the error of invalid
-data. When memory answers what the cache could not, the cache is removed. The
-damage of a page that no query reads stays unnoticed.
+data. Unlike a `--db` path, a damaged default cache is never removed: other
+commands may use it, or may have replaced it since. Queries that meet the damage
+use memory until a user deletes the file. The damage of a page that no query
+reads stays unnoticed.
 
 No user has chosen this path, so the rules are stricter than for `--db`. ART
 initializes only a missing or empty file and resets only a marked cache. It
+decides this under the SQLite writer lock without opening the file again, since
+closing a second descriptor would release that lock on Unix. It
 uses the directory only if that is a real directory whose own `.gitignore` is
 the one that ART writes, whatever the rules of `.art/` are.
 
