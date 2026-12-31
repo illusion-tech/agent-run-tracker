@@ -45,14 +45,17 @@ instead of `--local` for all reads and writes. Resolve the shared path with
 | Invalid value or other config error | Report the error, leave the setting untouched, skip telemetry and continue the task. |
 
 Explain what ART collects, what stays private and how the choice persists.
-Opting in covers reading this session's own log or events and recording
-the redacted usage, model and tool metadata of work begun after consent
-locally. Say so in the question, then do not ask again for that import. Follow the
-[consent scope](.agents/skills/art-telemetry/SKILL.md#consent-scope) for
-everything else.
+Opting in covers the redacted usage, model and tool metadata of **every**
+session of the developer that works on this project's development tasks. It
+includes delegated children, continued sessions and usage from before the
+answer. Say so in the question, then do not ask again for each session or
+source. The developer names anything to leave out. Publication still needs
+its own approval. See the
+[consent scope](.agents/skills/art-telemetry/SKILL.md#consent-scope).
 
 Ask before substantive work. Continue the primary task while waiting.
-Start only after consent and never backfill work before consent.
+Start recording only after consent. Once given, it also covers the earlier
+usage of the task at hand.
 
 ### Unattended Sessions
 
