@@ -200,6 +200,10 @@ pub(super) fn launch_event(
     ExecutionFact::Outcome(Box::new(Fact::T3Run(row))).event(run, now)
 }
 
+// Each segment reads an immutable snapshot per file. A launch can lend
+// evidence only to a later turn in that same snapshot.
+type CodexCommands = HashMap<usize, turn::CommandOwners>;
+
 impl Plan {
     fn validate(
         &self,
@@ -378,6 +382,10 @@ impl Plan {
                     let (raw, diagnostic) =
                         load_sources(&mut logs, files, i, run.auxiliary_index(), cli)?;
                     if targets.is_empty() {
+                        // The import reader starts afresh for each segment.
+                        if changed || pending {
+                            identities.codex_commands.clear();
+                        }
                         identities.check(&self, &run, &refs, &files[i], raw, diagnostic)
                     } else if run.engine() == Some(CLAUDE) {
                         claude::session(raw, &refs)
@@ -390,6 +398,9 @@ impl Plan {
                     return Err(pages::at(cli, run.ordinal, Reason::Session.error(cli)));
                 }
                 restarted = pending || native.as_ref().is_some_and(|old| old != &key);
+                if restarted {
+                    identities.codex_commands.retain(|index, _| *index == i);
+                }
                 pending = false;
                 native = Some(key);
             }
@@ -432,7 +443,13 @@ impl Plan {
         Ok(segments)
     }
 
-    fn codex(&self, r: &Run, items: &[&Item], raw: &str) -> Result<Guard, Reason> {
+    fn codex(
+        &self,
+        r: &Run,
+        items: &[&Item],
+        raw: &str,
+        commands: &mut CodexCommands,
+    ) -> Result<Guard, Reason> {
         let thread = &self.thread;
         // One explicit anchor selects the whole native turn, including tool
         // activity. No inference from neighboring items or their timestamps.
@@ -446,7 +463,15 @@ impl Plan {
             "item":item
         })).map_err(|_|Reason::Format)?;
         activity.command_items.clone_from(&r.command_items);
-        let launch = activity.resolve(raw, false)?;
+        let owners = commands
+            .entry(r.file_index.ok_or(Reason::Range)?)
+            .or_default();
+        let launch = activity.resolve_with_owners(raw, false, owners)?;
+        if let Some(turn) = &launch.turn
+            && !turn.unlinked_commands.is_empty()
+        {
+            owners.insert(turn.native_turn.clone(), r.command_items.clone());
+        }
         Ok(Guard {
             launch,
             activity: Some(activity),
@@ -571,6 +596,7 @@ impl Plan {
 
 #[derive(Default)]
 struct Checked {
+    codex_commands: CodexCommands,
     sources: checkpoint::Sources,
     primary: BTreeSet<String>,
     auxiliary: BTreeMap<u64, String>,
@@ -707,7 +733,10 @@ impl Reader<'_> {
         let producer = instance.as_str();
         match r.engine() {
             Some(CODEX) => {
-                let guard = self.plan.codex(r, items, raw).map_err(err)?;
+                let guard = self
+                    .plan
+                    .codex(r, items, raw, &mut checked.codex_commands)
+                    .map_err(err)?;
                 details = self.native(file, producer, &guard, checked)?;
             }
             Some(CLAUDE) => {
