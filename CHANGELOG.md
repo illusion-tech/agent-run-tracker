@@ -6,14 +6,14 @@ for data formats, cache changes and the order in which to upgrade.
 
 ## Unreleased
 
+### Highlights
+
 - **Repeat queries faster with a cache file** (#250). `report` and
   `run list` reuse the content of `--db` or `default_db_path` while the
   data repository is unchanged, instead of loading every record again.
   Any changed file, another dataset or another `art` program loads again.
-  Queries without a cache file and `sync rebuild` work as before. Cache
-  files need no migration.
-### Highlights
-
+  `report compare` and `sync rebuild` still load every time. Queries
+  without a cache file work as before.
 - **Recover a completed T3 Codex turn** (#241). A command completion
   written after `task_complete` can update its original attempt while
   the turn keeps the same requests and usage. Preview the original
@@ -29,6 +29,9 @@ for data formats, cache changes and the order in which to upgrade.
 
 ### Upgrading
 
+- The SQLite cache has layout 57. ART rebuilds a cache file of another
+  layout on first use. Versions with different layouts can share a cache
+  path, but each replaces the content of the other.
 - Older Runs remain readable. Upgrade readers and validators before
   sharing `hosted_backfill_import` facts. ART 0.13.0 rejects them. A
   cache rebuild alone cannot supply missing source evidence.

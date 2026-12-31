@@ -305,17 +305,22 @@ projection in a separate transaction.
 
 **Reuse of a projection.** A load into a cache file also stores a stamp of its
 sources in `projection_state`, in the same transaction (`store::reuse`). The
-stamp digests the path and [fingerprint](#catalog) of every file under
-`data/v1` and of every draft receipt, the dataset key and the fingerprint of the
+stamp digests the path and [fingerprint](#catalog) of every file and directory
+under `data/v1` and `.art/drafts`, the dataset key and the fingerprint of the
 running program, whose rules and registry decide the result. It covers all
 datasets because counters and draft claims reach across them. A query whose
 sources give the same stamp keeps the projection.
 
-The stamp is taken before the load reads anything, so a file that changes
-meanwhile no longer matches. No stamp is stored when a file changed within the
-last two seconds, because coarse file system times could hide another change,
-or when a counter context was unreadable or invalid. A symbolic link or special
-file prevents a stamp. Adding records to a loaded projection removes it.
+The sources are compared before and after a load. The stamp is stored only if
+both give the same digest, so it describes exactly what the load read. A file
+that was present only during the load changes the time of its directory. No
+stamp is stored when anything changed within two seconds before the load,
+because coarse file system times could hide another change, or when a counter
+context was unreadable or invalid. A symbolic link or special file prevents a
+stamp. Adding Run events or a PR record to a loaded projection removes it.
+Versions before layout 57 do not know the stamp, and reset such a cache instead
+of adding to it. `report compare` always loads, because it also collects the
+snapshots before its cutoff, and leaves no stamp.
 
 ### Trust Boundary
 

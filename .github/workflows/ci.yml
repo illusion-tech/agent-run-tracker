@@ -54,6 +54,8 @@ jobs:
       - uses: ./.github/actions/setup-rust
       - run: cargo test --locked --bin art
       - run: "cargo test --locked --test cli_workflow i18n::"
+      # Reusing a cache relies on the file and directory times of NTFS.
+      - run: "cargo test --locked --lib store::reuse::"
 
   advisories:
     name: Dependency advisories

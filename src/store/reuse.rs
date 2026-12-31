@@ -4,7 +4,13 @@
 //! it commits, it also stores a stamp of what it read. A later query whose
 //! sources still have that stamp takes the projection as it is.
 //!
-//! The stamp covers more than a load of one dataset reads: every file under
+//! The sources are compared before and after the load. Only when both give
+//! the same digest, and nothing had changed shortly before the load, did the
+//! load read what the stamp describes. The digest includes the directories,
+//! which change when an entry comes or goes, so not even a file that was
+//! there only while the load read is missed.
+//!
+//! The stamp covers more than a load of one dataset reads: everything under
 //! `data/v1`, because a counter or a draft can reach into another dataset,
 //! the local draft receipts, the dataset key and the running program, whose
 //! rules and registry decide what a record becomes. Files are compared by
@@ -18,7 +24,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
-use super::{INVALID_CONTEXT, TelemetryDb, UNAVAILABLE_CONTEXT};
+use super::{DRAFT_ENDPOINTS, INVALID_CONTEXT, TelemetryDb, UNAVAILABLE_CONTEXT};
 use crate::catalog::{Fingerprint, path_key};
 use crate::layout::{data_root_of, repo_location};
 
@@ -27,13 +33,19 @@ const SOURCES: &str = "sources";
 
 /// A file changed this recently can change again without a new time stamp, on
 /// a file system with coarse times. It is loaded, but not taken as settled.
-const SETTLED_NS: i64 = if cfg!(test) { 0 } else { 2_000_000_000 };
+const SETTLED_NS: i64 = if cfg!(test) {
+    50_000_000
+} else {
+    2_000_000_000
+};
 
 /// What a load is about to read.
 pub(super) struct Sources {
     digest: String,
     /// Whether every later change is certain to give another digest.
     settled: bool,
+    /// Whether the directory of the draft receipts exists.
+    drafts: bool,
 }
 
 impl Sources {
@@ -66,14 +78,17 @@ impl Sources {
             return None;
         }
         let drafts = local.join("drafts");
-        match fs::symlink_metadata(&drafts) {
-            Ok(_) => walk(&drafts, &mut hash, &mut newest)?,
-            Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+        let drafts = match fs::symlink_metadata(&drafts) {
+            Ok(_) => walk(&drafts, &mut hash, &mut newest).map(|()| true)?,
+            Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                false
+            }
             Err(_) => return None,
-        }
+        };
         Some(Self {
             digest: format!("{:x}", hash.finalize()),
             settled: newest < now.saturating_sub(SETTLED_NS),
+            drafts,
         })
     }
 }
@@ -84,36 +99,60 @@ fn field(hash: &mut Sha256, bytes: &[u8]) {
     hash.update(bytes);
 }
 
-/// Hash the path and fingerprint of every file below `dir`. A link or a
-/// special file gives `None`: its target can change without a trace here.
+/// Hash the path and fingerprint of `dir` and of everything below it. A link
+/// or a special file gives `None`: its target can change without a trace here.
+///
+/// A directory changes with its entries. It therefore shows an entry that
+/// came and went between two walks, and an empty directory where a file
+/// belongs.
 fn walk(dir: &Path, hash: &mut Sha256, newest: &mut i64) -> Option<()> {
     if !fs::symlink_metadata(dir).ok()?.is_dir() {
         return None;
     }
+    let mut found: Vec<(PathBuf, bool, Fingerprint)> = Vec::new();
     let mut dirs = vec![dir.to_path_buf()];
-    let mut files: Vec<PathBuf> = Vec::new();
     while let Some(dir) = dirs.pop() {
+        // Before its entries, so that a later one is a change.
+        let print = Fingerprint::of(&open_dir(&dir).ok()?).ok()?;
         for entry in fs::read_dir(&dir).ok()? {
             let entry = entry.ok()?;
             let kind = entry.file_type().ok()?;
+            let path = entry.path();
             if kind.is_dir() {
-                dirs.push(entry.path());
+                dirs.push(path);
             } else if kind.is_file() {
-                files.push(entry.path());
+                let print = Fingerprint::of(&File::open(&path).ok()?).ok()?;
+                found.push((path, false, print));
             } else {
                 return None;
             }
         }
+        found.push((dir, true, print));
     }
-    files.sort();
-    hash.update((files.len() as u64).to_le_bytes());
-    for path in files {
-        let print = Fingerprint::of(&File::open(&path).ok()?).ok()?;
+    found.sort_by(|(a, ..), (b, ..)| a.cmp(b));
+    hash.update((found.len() as u64).to_le_bytes());
+    for (path, is_dir, print) in found {
         field(hash, &path_key(path.strip_prefix(dir).ok()?));
+        hash.update([u8::from(is_dir)]);
         print.hash(hash);
         *newest = (*newest).max(print.changed_at_ns());
     }
     Some(())
+}
+
+/// Open a directory to read its metadata.
+fn open_dir(dir: &Path) -> std::io::Result<File> {
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        };
+        options.custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    options.open(dir)
 }
 
 impl TelemetryDb {
@@ -128,8 +167,6 @@ impl TelemetryDb {
         if self.conn.path().is_none_or(str::is_empty) {
             return self.load_repo_dir(repo_data_dir);
         }
-        // Taken before the load reads anything: a source that changes during
-        // the load no longer matches it.
         let sources = Sources::of(repo_data_dir);
         if let Some(sources) = &sources
             && let Some(count) = self.reusable(sources)
@@ -138,9 +175,31 @@ impl TelemetryDb {
             self.meter_context = Some(repo_location(repo_data_dir)?.0.to_path_buf());
             return Ok(count);
         }
+        self.load_stamped(repo_data_dir, sources, |_| Ok(()))
+    }
+
+    /// Load the projection, `check` it and stamp it with what it was made of.
+    /// `sources` were taken before the load.
+    pub(super) fn load_stamped(
+        &mut self,
+        repo_data_dir: &Path,
+        sources: Option<Sources>,
+        check: impl FnOnce(&Self) -> Result<(), String>,
+    ) -> Result<usize, String> {
         self.atomically(|db| {
+            #[cfg(test)]
+            tests::reach(tests::Step::Compared);
             let count = db.reload_repo_dir(repo_data_dir, |_, _| {})?;
-            db.stamp(sources.as_ref(), count)?;
+            check(db)?;
+            #[cfg(test)]
+            tests::reach(tests::Step::Loaded);
+            // The settled sources are older than the load, so whatever changed
+            // since they were taken has another time stamp now.
+            if let Some(sources) = sources.filter(|sources| sources.settled)
+                && Sources::of(repo_data_dir).is_some_and(|now| now.digest == sources.digest)
+            {
+                db.stamp(&sources, count)?;
+            }
             Ok(count)
         })
     }
@@ -154,13 +213,14 @@ impl TelemetryDb {
     }
 
     /// Remember what the projection was made from.
-    pub(super) fn stamp(&self, sources: Option<&Sources>, count: usize) -> Result<(), String> {
-        let Some(sources) = sources.filter(|sources| sources.settled) else {
-            return Ok(());
-        };
+    fn stamp(&self, sources: &Sources, count: usize) -> Result<(), String> {
         // An unreadable part can become readable without any change to a file
         // that the stamp covers.
         if self.state(UNAVAILABLE_CONTEXT)?.is_some() || self.state(INVALID_CONTEXT)?.is_some() {
+            return Ok(());
+        }
+        // The receipts came with a directory that has left again.
+        if !sources.drafts && self.state(DRAFT_ENDPOINTS)?.is_some() {
             return Ok(());
         }
         self.set_state(SOURCES, &format!("{} {count}", sources.digest))
@@ -220,6 +280,7 @@ mod tests {
         }
 
         fn reused_for(&self, repo: &Path) -> bool {
+            settle();
             let mut db = self.cache();
             let count = db.refresh_repo_dir(repo).unwrap();
             let kept = db.state("mark").unwrap().is_some();
@@ -237,6 +298,41 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.root);
         }
+    }
+
+    /// A moment in a load at which a test changes the sources.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(in crate::store) enum Step {
+        /// Before the load reads anything.
+        Compared,
+        /// After the load read everything.
+        Loaded,
+    }
+
+    type Hook = Box<dyn FnMut(Step)>;
+    thread_local! {
+        static HOOK: std::cell::RefCell<Option<Hook>> = const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn reach(step: Step) {
+        HOOK.with_borrow_mut(|hook| {
+            if let Some(hook) = hook {
+                hook(step);
+            }
+        });
+    }
+
+    /// Run `load` while `change` acts at the steps of the load.
+    fn during<T>(change: impl FnMut(Step) + 'static, load: impl FnOnce() -> T) -> T {
+        HOOK.set(Some(Box::new(change)));
+        let result = load();
+        HOOK.set(None);
+        result
+    }
+
+    /// Let what was written until now settle.
+    fn settle() {
+        std::thread::sleep(std::time::Duration::from_nanos(2 * SETTLED_NS as u64));
     }
 
     const RUN: &str = "run_01kxy7z4000000000000000001";
@@ -273,6 +369,7 @@ mod tests {
         assert!(data.reused());
         assert!(data.reused());
         // An explicit rebuild loads again, and its result can be reused.
+        settle();
         data.cache().rebuild_repo_dir(&data.repo).unwrap();
         assert!(data.cache().state("mark").unwrap().is_none());
         data.cache().set_state("mark", "1").unwrap();
@@ -378,6 +475,115 @@ mod tests {
     }
 
     #[test]
+    fn what_was_there_only_during_a_load_is_not_reused() {
+        type Load = fn(&mut TelemetryDb, &Path) -> Result<usize, String>;
+        let loads: [(&str, Load); 2] = [
+            ("refresh", TelemetryDb::refresh_repo_dir),
+            ("rebuild", TelemetryDb::rebuild_repo_dir),
+        ];
+        for (name, load) in loads {
+            // A second Run arrives after the comparison. It leaves again
+            // before the load ends, or only after it.
+            for early in [true, false] {
+                let data = Data::new("arrives");
+                data.run("demo", NEXT, "review");
+                let file = data.file("demo", NEXT);
+                let aside = data.root.join("aside");
+                fs::rename(&file, &aside).unwrap();
+                settle();
+                let (from, to) = (aside.clone(), file.clone());
+                let mut db = data.cache();
+                let count = during(
+                    move |step| match step {
+                        Step::Compared => fs::rename(&from, &to).unwrap(),
+                        Step::Loaded if early => fs::rename(&to, &from).unwrap(),
+                        Step::Loaded => {}
+                    },
+                    || load(&mut db, &data.repo).unwrap(),
+                );
+                assert_eq!(count, 2, "{name}: the load reads both");
+                assert_eq!(db.global_summary().unwrap().total_runs, 2);
+                drop(db);
+                if !early {
+                    fs::rename(&file, &aside).unwrap();
+                }
+                assert!(!data.reused(), "{name}, early: {early}");
+                assert_eq!(data.cache().global_summary().unwrap().total_runs, 1);
+                assert!(data.reused());
+            }
+
+            // A Run is away only while the load reads.
+            let data = Data::new("away");
+            data.run("demo", NEXT, "review");
+            settle();
+            let (file, aside) = (data.file("demo", NEXT), data.root.join("aside"));
+            let mut db = data.cache();
+            let count = during(
+                move |step| match step {
+                    Step::Compared => fs::rename(&file, &aside).unwrap(),
+                    Step::Loaded => fs::rename(&aside, &file).unwrap(),
+                },
+                || load(&mut db, &data.repo).unwrap(),
+            );
+            assert_eq!(count, 1);
+            drop(db);
+            assert!(!data.reused(), "{name}: away");
+        }
+    }
+
+    #[test]
+    fn a_pr_record_written_to_the_cache_is_not_reused() {
+        let data = Data::new("pr");
+        data.reused();
+        let record: crate::schema::PrSyncRecord = serde_json::from_str(
+            r#"{"schema_version":1,"repo":"demo","pr_number":7,"task_id":null,"merged":true,
+                "review_rework_rounds":0,"first_review_passed":null,"commit_mappings":[]}"#,
+        )
+        .unwrap();
+
+        // A failed write leaves the projection, so it can still be reused.
+        let db = data.cache();
+        db.conn
+            .execute_batch(
+                "CREATE TEMP TRIGGER refuse BEFORE INSERT ON main.pr_reviews
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END",
+            )
+            .unwrap();
+        assert!(db.apply_pr_sync(&record).is_err());
+        drop(db);
+        assert!(data.reused());
+
+        let db = data.cache();
+        db.apply_pr_sync(&record).unwrap();
+        assert_eq!(db.global_summary().unwrap().pr_rework.zero_round_prs, 1);
+        drop(db);
+        assert!(!data.reused());
+        assert!(data.reused());
+    }
+
+    #[test]
+    fn a_receipt_that_is_no_file_fails_every_query() {
+        let data = Data::new("receipt");
+        let drafts = data.root.join(".art/drafts");
+        fs::create_dir_all(&drafts).unwrap();
+        data.reused();
+        assert!(data.reused());
+        let receipt = drafts.join(format!("{RUN}.json"));
+        fs::create_dir(&receipt).unwrap();
+        for _ in 0..2 {
+            settle();
+            let direct = TelemetryDb::open_in_memory()
+                .unwrap()
+                .load_repo_dir(&data.repo);
+            assert!(direct.is_err());
+            assert_eq!(data.cache().refresh_repo_dir(&data.repo), direct);
+        }
+        fs::remove_dir(&receipt).unwrap();
+        assert!(!data.reused());
+        assert!(data.reused());
+    }
+
+    #[test]
     fn a_failed_load_keeps_the_previous_stamp_out_of_use() {
         let data = Data::new("failed");
         data.reused();
@@ -394,17 +600,20 @@ mod tests {
     fn a_source_that_may_still_change_is_not_settled() {
         let data = Data::new("settled");
         let mut db = data.cache();
-        let mut sources = Sources::of(&data.repo).unwrap();
-        assert!(sources.settled);
-        sources.settled = false;
-        db.load_repo_dir(&data.repo).unwrap();
-        db.stamp(Some(&sources), 1).unwrap();
+        assert!(!Sources::of(&data.repo).unwrap().settled);
+        db.refresh_repo_dir(&data.repo).unwrap();
         assert_eq!(db.state(SOURCES).unwrap(), None);
-        // Nor is one with parts that could not be read.
-        sources.settled = true;
-        db.set_state(UNAVAILABLE_CONTEXT, "reason").unwrap();
-        db.stamp(Some(&sources), 1).unwrap();
-        assert_eq!(db.state(SOURCES).unwrap(), None);
+        settle();
+        let sources = Sources::of(&data.repo).unwrap();
+        assert!(sources.settled && !sources.drafts);
+        // Nor is one with parts that could not be read, or with receipts
+        // that were there only during the load.
+        for state in [UNAVAILABLE_CONTEXT, INVALID_CONTEXT, DRAFT_ENDPOINTS] {
+            db.load_repo_dir(&data.repo).unwrap();
+            db.set_state(state, "{}").unwrap();
+            db.stamp(&sources, 1).unwrap();
+            assert_eq!(db.state(SOURCES).unwrap(), None, "{state}");
+        }
     }
 
     #[cfg(unix)]
