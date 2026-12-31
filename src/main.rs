@@ -1555,6 +1555,9 @@ fn load_db_for_query(
 ) -> Result<(TelemetryDb, usize), CliError> {
     let repos = repos_dir(data_repo);
     let repo_dir = repos.join(repo_key(&repos, repo)?);
+    if db_opt.or(cfg.default_db_path.as_deref()).is_none() {
+        return TelemetryDb::for_queries(&repo_dir).map_err(CliError::projection);
+    }
     let mut store = query_store(db_opt, cfg)?;
     let count = store
         .refresh_repo_dir(&repo_dir)

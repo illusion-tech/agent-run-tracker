@@ -305,13 +305,12 @@ impl TelemetryDb {
             crate::run_id::validate_run_id(id).map_err(|_| "无效的 Run ID")?;
         }
         // Hold the same cache snapshot across membership and evidence reads.
-        let tx = self
-            .conn
-            .unchecked_transaction()
+        let _snapshot = self
+            .snapshot()
             .map_err(|err| format!("开始 Run 查询失败: {err}"))?;
         // Count real Runs, including when none match. A link with no
         // run_started record contributes no row to either report.
-        let total_runs = tx.query_row(
+        let total_runs = self.conn.query_row(
             "SELECT COUNT(*) FROM run_tasks t JOIN runs r ON r.run_id = t.run_id WHERE t.task_id = ?1",
             [task_id], |row| row.get(0),
         ).map_err(|err| format!("统计工作项 Run 数量失败: {err}"))?;
@@ -370,8 +369,6 @@ impl TelemetryDb {
             })
             .collect::<Result<Vec<_>, String>>()?;
         let member_work = self.member_work(&[task_id.to_owned()], true, filter)?;
-        tx.commit()
-            .map_err(|err| format!("结束 Run 查询失败: {err}"))?;
         Ok(RunDetails {
             member_work,
             task_id: task_id.to_owned(),

@@ -137,10 +137,7 @@ impl TelemetryDb {
         same_clock: bool,
     ) -> Result<Breakdown, String> {
         crate::work_item::parse_work_item(task_id).map_err(|_| "无效的工作项 ID")?;
-        let tx = self
-            .conn
-            .unchecked_transaction()
-            .map_err(|err| err.to_string())?;
+        let _snapshot = self.snapshot().map_err(|err| err.to_string())?;
         let runs = self.run_rows(Some(task_id), None, RunFilter::default())?;
         let rounds = self.pr_rework_summary(Some(task_id))?;
         let mut timeline = timing::Timeline::default();
@@ -180,7 +177,6 @@ impl TelemetryDb {
             .map_err(str::to_owned)?;
         let member_work =
             self.member_work(&[task_id.to_owned()], by == By::Agent, RunFilter::default())?;
-        tx.commit().map_err(|err| err.to_string())?;
         for message in coverage.warnings.iter().chain(&coverage.cost_warnings) {
             if let Some((code, _)) = message.split_once(':') {
                 warnings.insert(code.to_owned());

@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
@@ -726,6 +727,11 @@ impl TelemetryDb {
     /// Open a projection cache. Only ART's own damaged caches may be
     /// removed and rebuilt from the Run files. Foreign files are left alone.
     pub fn open(path: &Path) -> Result<Self, String> {
+        Self::open_waiting(path, Duration::from_secs(5))
+    }
+
+    /// Open a cache whose other users may hold it for at most `patience`.
+    fn open_waiting(path: &Path, patience: Duration) -> Result<Self, String> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -733,7 +739,10 @@ impl TelemetryDb {
         }
         let attempt = || -> Result<Option<Self>, rusqlite::Error> {
             let mut db = Self {
-                conn: Connection::open(path)?,
+                conn: Connection::open(path).and_then(|conn| {
+                    conn.busy_timeout(patience)?;
+                    Ok(conn)
+                })?,
                 dirty_streams: HashSet::new(),
                 defer_recompute: false,
                 meter_context: None,
@@ -4665,18 +4674,18 @@ impl TelemetryDb {
         self.read_snapshot(|| self.read_task_summary(task_id, items, details))
     }
 
-    fn read_snapshot<T>(&self, read: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-        let tx = self
-            .conn
+    /// Let every read see the same content of a shared cache file until the
+    /// guard is dropped. An open transaction already does.
+    fn snapshot(&self) -> rusqlite::Result<Option<rusqlite::Transaction<'_>>> {
+        self.conn
             .is_autocommit()
             .then(|| self.conn.unchecked_transaction())
             .transpose()
-            .map_err(|e| e.to_string())?;
-        let summary = read()?;
-        if let Some(tx) = tx {
-            tx.commit().map_err(|e| e.to_string())?;
-        }
-        Ok(summary)
+    }
+
+    fn read_snapshot<T>(&self, read: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        let _snapshot = self.snapshot().map_err(|e| e.to_string())?;
+        read()
     }
 
     fn read_task_summary(

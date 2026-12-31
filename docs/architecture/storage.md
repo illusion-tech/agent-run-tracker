@@ -106,7 +106,7 @@ data/v1/repos/<repo>/
 └── tasks/<thousand-bucket>/links-<n>.json  ◀── Optional verified scopes
         │
         ▼ (idempotent ingestion / `art sync rebuild`)
-Local SQLite cache (telemetry.db)      ◀── Derived index only (.gitignore'd, disposable)
+Local SQLite cache                     ◀── Derived index only (.gitignore'd, disposable)
 ```
 
 A **data repository** is a Git repository with this layout. A **dataset** is

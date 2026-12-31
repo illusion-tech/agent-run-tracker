@@ -8,12 +8,14 @@ for data formats, cache changes and the order in which to upgrade.
 
 ### Highlights
 
-- **Repeat queries faster with a cache file** (#250). `report` and
-  `run list` reuse the content of `--db` or `default_db_path` while the
-  data repository is unchanged, instead of loading every record again.
-  Any changed file, another dataset or another `art` program loads again.
-  `report compare` and `sync rebuild` still load every time. Queries
-  without a cache file work as before.
+- **Repeat queries faster** (#250, #254). `report` and `run list` keep a
+  cache and reuse it while the data repository is unchanged, instead of
+  loading every record again. Without `--db` or `default_db_path` it is in
+  `.art/projections/` of the data repository, which Git ignores. Any
+  changed file, another dataset or another `art` program loads again. If
+  the cache cannot be used, queries load in memory as before. Pass
+  `--db :memory:` to write no cache. `report compare` and `sync rebuild`
+  still load every time.
 - **Recover a completed T3 Codex turn** (#241). A command completion
   written after `task_complete` can update its original attempt while
   the turn keeps the same requests and usage. Preview the original
@@ -29,6 +31,9 @@ for data formats, cache changes and the order in which to upgrade.
 
 ### Upgrading
 
+- `report` and `run list` now write to the local state of the data
+  repository by default. `describe` lists `local_state` for them under
+  `without_db`.
 - The SQLite cache has layout 57. ART rebuilds a cache file of another
   layout on first use. Versions with different layouts can share a cache
   path, but each replaces the content of the other. Before upgrading, stop

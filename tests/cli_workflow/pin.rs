@@ -83,7 +83,7 @@ fn pin_checks_describe_git_reads_even_without_a_db_in_a_partial_clone() {
         let check = if path[1] == "doctor" {
             assert_eq!(
                 desc["effects"]["without_db"],
-                json!({"writes":["git_objects"]})
+                json!({"writes":["local_state", "git_objects"]})
             );
             doctor_pin(&data)
         } else {

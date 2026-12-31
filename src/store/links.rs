@@ -206,10 +206,7 @@ impl TelemetryDb {
     /// Inspect stored claims. Only a specific Run expands request identities.
     pub fn report_links(&self, task: &str, focus: Option<&str>, clock: bool) -> Result<Report> {
         parse_work_item(task).map_err(|_| "invalid_task")?;
-        let tx = self
-            .conn
-            .unchecked_transaction()
-            .map_err(|_| "read_failed")?;
+        let _snapshot = self.snapshot().map_err(|_| "read_failed")?;
         let record = self
             .link_record(task)?
             .unwrap_or_else(|| Record::empty(String::new(), task.to_owned()));
@@ -263,7 +260,6 @@ impl TelemetryDb {
             });
         }
         let candidates = focus.map(|id| evidence.candidates(id)).transpose()?;
-        tx.commit().map_err(|_| "read_failed")?;
         Ok(Report {
             task_id: task.to_owned(),
             links,

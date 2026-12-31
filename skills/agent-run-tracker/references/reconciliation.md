@@ -127,11 +127,12 @@ write is followed by zero checked files or a missing Run.
 
 **Do this before any report, `run list` or `sync rebuild`.** These commands can
 delete and recreate an existing SQLite file. Without a `default_db_path` in the
-config, reports and lists build their index in memory. Otherwise pass
-`--db "$cache"` to every query, with a verified, disposable, private path that
-only this project uses. Never point it at source data or a shared database.
-Later versions than 0.13.0 reuse this file while the data is unchanged, so keep
-the same path for the queries of a session. Older versions load every time.
+config, reports and lists need no `--db`: later versions than 0.13.0 keep a
+cache in the ignored `.art/projections/` of the data repository and reuse it
+while the data is unchanged. Older versions build the index in memory. With a
+`default_db_path`, pass `--db "$cache"` to every query, with a verified,
+disposable, private path that only this project uses. Never point it at source
+data or a shared database.
 
 JSONL and the PR and task JSON files are authoritative. Only if you need a
 persistent index, build one at an approved disposable path and keep it private:

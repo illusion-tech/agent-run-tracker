@@ -161,9 +161,16 @@ impl Access {
                 &["config", "records", "git"],
                 &["records", "git_objects", "local_state"],
             ),
-            Cache | Report | TaskReport | List => (&["config", "records"], &["cache"]),
+            Cache => (&["config", "records"], &["cache"]),
+            Report | TaskReport | List => (
+                &["config", "records", "local_state"],
+                &["cache", "local_state"],
+            ),
             Compare => (&["config", "records", "sources"], &["cache"]),
-            Doctor => (&["config", "records", "git"], &["cache", "git_objects"]),
+            Doctor => (
+                &["config", "records", "local_state", "git"],
+                &["cache", "local_state", "git_objects"],
+            ),
             Validate => (&["config", "records", "git"], &["git_objects"]),
             Publish => (
                 &["config", "records", "git"],
@@ -184,13 +191,15 @@ impl Access {
             }
             Links => effects["writes_if"] = json!({"absent":"dry_run"}),
             Hooks => effects["writes_if"] = json!({"absent":"print"}),
-            Report | TaskReport | Compare | List => {
-                effects["writes_if"] = json!({"configured":"db"})
+            // Without a chosen cache, these keep one in the local state. The
+            // pin check of the doctor is independent of either.
+            Report | TaskReport | List => {
+                effects["without_db"] = json!({"writes":["local_state"]});
             }
             Doctor => {
-                // The pin check is independent of the optional SQLite cache.
-                effects["without_db"] = json!({"writes":["git_objects"]});
+                effects["without_db"] = json!({"writes":["local_state","git_objects"]});
             }
+            Compare => effects["writes_if"] = json!({"configured":"db"}),
             LinkCommit => {
                 // The default reads HEAD. Only an explicit OID is peeled to a commit.
                 effects["without_oid"] =

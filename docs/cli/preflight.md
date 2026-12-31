@@ -160,14 +160,15 @@ installed binary, even if a different release wrote the data.
   never checks the repository. Apply `writes_if` and replace only the fields
   supplied by a matching `dry_run`, `plan`, `without_base`, `without_oid` or `without_db`
   override. For example, `without_db` applies when neither `--db` nor the
-  configuration selects a persistent cache.
+  configuration selects a cache file. Reports then keep their cache in
+  `local_state`.
   For `ingest t3 --pages --plan`, only source inputs are read. Planning
   requires no repository and returns no Run ID or selection. Preview with
   Run IDs omits `--expect-selection` and writes no records. A publication
   preview can read the network. A real publication may update a branch, a
   pull request and auto-merge. Capabilities grant no permission to use them.
   `local_state` includes draft receipts, pending and deferred records,
-  transaction locks and the local claims cache. Both `sync pr` and a non-preview `sync links`
+  transaction locks, the local claims cache and the default cache of reports. Both `sync pr` and a non-preview `sync links`
   can create local lock files even when the operation fails. `links` names
   the per-task link records written by `sync links`.
   `sources` includes input files such as the cohort of `report compare`.
