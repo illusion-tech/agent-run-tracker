@@ -213,6 +213,13 @@ verifies the original launch's own anchor and local activity. It uses
 that proof only within the same segment, source snapshot and native
 thread. Only the original launch reports the unlinked completion.
 
+If A's nested command finishes during B, an independent, complete C
+can still be selected alone, including in a later checkpoint. Missing
+activity for A leaves the old result unclaimed. B can close as ordinary
+history, but it cannot then prove ownership of another late result in C
+or isolate an earlier disconnect. Identity conflicts, references to
+interrupted turns and holes in the required sequence still fail verification.
+
 ### Earlier disconnects
 
 Suppose root A has no terminal event and you want to select root C.

@@ -139,6 +139,8 @@ impl Index {
         })
     }
 
+    // None means there is no invocation or local activity for this ID in
+    // the selection. Contradictory evidence always remains an error.
     pub(super) fn verify(
         &self,
         event: &Event,
@@ -147,7 +149,7 @@ impl Index {
         from: u64,
         to: u64,
         activities: Option<&HashSet<String>>,
-    ) -> Result<Join, Reason> {
+    ) -> Result<Option<Join>, Reason> {
         let item = event.item.as_ref().ok_or(Reason::Turn)?;
         let id = item
             .id
@@ -167,11 +169,13 @@ impl Index {
         }
         let status = item.result()?;
         let Some((n, call)) = self.calls.get(id) else {
+            if !activities.is_some_and(|items| items.contains(id)) {
+                return Ok(None);
+            }
             // Code Mode assigns the nested process its own exec- ID. The
             // same local T3 command is independent evidence of its owner.
             // Never use a process number, time or output to guess a script.
-            if !activities.is_some_and(|items| items.contains(id))
-                || !native_id(id, "exec-")
+            if !native_id(id, "exec-")
                 || item.call_id.is_some()
                 || item.source.as_ref().and_then(|s| s.as_str()) != Some("unified_exec_startup")
                 || !item
@@ -185,7 +189,7 @@ impl Index {
             }
             let evidence =
                 serde_json::to_string(&(id, &item.process_id, status)).expect("command evidence");
-            return Ok(Join::Activity(crate::content_digest(&evidence)));
+            return Ok(Some(Join::Activity(crate::content_digest(&evidence))));
         };
         if *n <= from
             || *n >= to
@@ -199,6 +203,6 @@ impl Index {
         {
             return Err(Reason::Turn);
         }
-        Ok(Join::Call(*n, status))
+        Ok(Some(Join::Call(*n, status)))
     }
 }

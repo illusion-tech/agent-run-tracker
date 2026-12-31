@@ -14,6 +14,17 @@ pub(super) fn pages(
     runs: &[String],
     key: Option<&str>,
 ) -> Output {
+    pages_in_scope(w, input, sources, runs, key, None)
+}
+
+fn pages_in_scope(
+    w: &Workspace,
+    input: &Value,
+    sources: &[(&str, &str)],
+    runs: &[String],
+    key: Option<&str>,
+    checkpoint: Option<(&str, &str)>,
+) -> Output {
     let mut cmd = w.command(&w.tree);
     if !runs.is_empty() {
         cmd.args(["--repo", "demo", "--data-repo"]).arg(&w.data);
@@ -29,6 +40,9 @@ pub(super) fn pages(
     }
     for (name, path) in sources {
         cmd.args(["--source", name, path]);
+    }
+    if let Some((first, last)) = checkpoint {
+        cmd.args(["--checkpoint", first, last]);
     }
     if let Some(key) = key {
         cmd.args(["--expect-selection", key]);
@@ -74,9 +88,11 @@ fn sample() -> Value {
     serde_json::from_str(SAMPLE).unwrap()
 }
 
-// Each invocation closes during the following turn. The last turn has no tools.
-fn consecutive_commands(nested: bool) -> (Value, String) {
-    let count = if nested { 2 } else { 3 };
+// Each invocation closes during the following turn. An independent final
+// turn has no incoming result and no invocation of its own.
+fn consecutive_commands(nested: bool, independent: bool) -> (Value, String) {
+    let calls = if nested { 1 } else { 2 };
+    let count = calls + 1 + usize::from(independent);
     let mut input = sample();
     input["toOrdinal"] = json!(count + 1);
     input["pages"][0]["thread"]["runCount"] = json!(count + 1);
@@ -114,7 +130,7 @@ fn consecutive_commands(nested: bool) -> (Value, String) {
         turn[2]["payload"]["item"]["id"] = json!(message);
         rows.extend_from_slice(&turn[..2]);
         rows.extend(late.take());
-        if i + 1 < count {
+        if i < calls {
             let command = format!("exec-private-command-{i:04}");
             let mut completion = turn[2].clone();
             completion["payload"]["item"] =
@@ -155,7 +171,7 @@ fn check_consecutive_commands(nested: bool) {
     let (w, id) = started("pages-consecutive-commands");
     let runs = [id];
     let sources = [("cx", "t3-codex.jsonl")];
-    let (input, log) = consecutive_commands(nested);
+    let (input, log) = consecutive_commands(nested, false);
     fs::write(w.tree.join(sources[0].1), &log).unwrap();
     let before = snapshot(&w, &runs);
     let plan = success(pages(&w, &input, &sources, &[], None));
@@ -264,6 +280,169 @@ fn a_verified_nested_completion_during_the_next_turn_stays_with_its_owner() {
 #[test]
 fn consecutive_late_completions_leave_each_historical_owner_verifiable() {
     check_consecutive_commands(false);
+}
+
+// A's nested completion arrives during B. C is a separate complete root.
+pub(in super::super) fn independent_c() -> (Value, Value, String) {
+    let (mut ab, log) = consecutive_commands(true, true);
+    let mut c = ab.clone();
+    c["fromOrdinal"] = json!(4);
+    c["bindings"].as_array_mut().unwrap().drain(..2);
+    ab["toOrdinal"] = json!(3);
+    ab["bindings"].as_array_mut().unwrap().pop();
+    (ab, c, log)
+}
+
+fn assert_independent_c(dry: &Value) {
+    let turns = dry["turns"].as_array().unwrap();
+    assert_eq!(turns.len(), 1);
+    let c = &turns[0];
+    assert_eq!(c["ordinal"], 4);
+    assert_eq!(
+        c["codex_turn"],
+        json!({"from":11,"to":14,"active_prefix":false})
+    );
+    assert_eq!(c["requests"], 1);
+    assert_eq!(c["observed_usage"]["input_tokens"], 32);
+    assert_eq!(c["observed_usage"]["output_tokens"], 7);
+    assert_eq!(c["native_tools"]["attempts"], 0);
+    assert!(c.get("unlinked_command_completions").is_none());
+}
+
+#[test]
+fn independent_c_pages_need_no_unselected_nested_proof() {
+    let (w, id) = started("independent-c-pages");
+    let runs = [id];
+    let (_, c, log) = independent_c();
+    let sources = [("cx", "cx.jsonl")];
+    fs::write(w.tree.join("cx.jsonl"), log).unwrap();
+    let before = snapshot(&w, &runs);
+    let plan = success(pages(&w, &c, &sources, &[], None));
+    assert_eq!(plan["required_runs"], 1);
+    assert_eq!(plan["gaps"], json!([]));
+    let import = |key| success(pages(&w, &c, &sources, &runs, key));
+    let dry = import(None);
+    assert_independent_c(&dry);
+    assert_eq!(snapshot(&w, &runs), before);
+    let key = dry["selection"].as_str().unwrap();
+    assert_eq!(import(Some(key))["turns"], dry["turns"]);
+    assert_eq!(import(Some(key))["events_written"], 0);
+}
+
+#[test]
+fn independent_c_cannot_rely_on_an_unverified_intervening_root() {
+    let (w, id) = started("unverified-history");
+    let runs = [id];
+    let (_, c, nested) = independent_c();
+    let rows = |log: &str| {
+        log.lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let history = rows(&nested);
+    let before = snapshot(&w, &runs);
+    let rejects = |log: &[Value]| {
+        fs::write(
+            w.tree.join("cx.jsonl"),
+            log.iter().map(|r| format!("{r}\n")).collect::<String>(),
+        )
+        .unwrap();
+        for targets in [&[][..], &runs[..]] {
+            reject(
+                pages(&w, &c, &[("cx", "cx.jsonl")], targets, None),
+                "unverified_codex_turn",
+            );
+        }
+    };
+
+    // B's own late command now lands in C. Without A's local activity
+    // the B window cannot establish ownership of this second completion.
+    let mut chained = rows(&consecutive_commands(false, false).1);
+    for i in [3, 8] {
+        chained[i] = history[i].clone();
+    }
+    rejects(&chained);
+
+    // B must also be independently verified to isolate a disconnect (#194).
+    let mut interrupted = history.clone();
+    let mut lost = history[6].clone();
+    lost["payload"]["turn_id"] = json!("private-lost");
+    lost["payload"]["root_turn_id"] = json!("private-lost");
+    interrupted.insert(6, lost);
+    for (n, row) in interrupted.iter_mut().enumerate() {
+        row["ordinal"] = json!(n);
+    }
+    rejects(&interrupted);
+
+    // Continue to reject conflicting identity and missing ordinals.
+    let mut wrong_thread = history.clone();
+    wrong_thread[8]["payload"]["thread_id"] = json!("other");
+    rejects(&wrong_thread);
+    let mut claims_c = history.clone();
+    claims_c[8]["payload"]["root_turn_id"] = json!("turn-2");
+    rejects(&claims_c);
+    let mut hole = history;
+    hole.remove(7);
+    rejects(&hole);
+    assert_eq!(snapshot(&w, &runs), before);
+}
+
+#[test]
+fn independent_c_checkpoint_keeps_the_original_nested_attempt_pending() {
+    let (w, id) = started("independent-c-checkpoint");
+    let runs = [id];
+    let (ab, c, log) = independent_c();
+    let source = w.tree.join("cx.jsonl");
+    let import = |input: &Value, key: Option<&str>| {
+        success(pages_in_scope(
+            &w,
+            input,
+            &[("cx", "cx.jsonl")],
+            &runs,
+            key,
+            Some(("2", "4")),
+        ))
+    };
+    fs::write(
+        &source,
+        log.split_inclusive('\n').take(11).collect::<String>(),
+    )
+    .unwrap();
+    let first = import(&ab, None);
+    assert_eq!(first["turns"][0]["native_tools"]["pending"], 1);
+    assert_eq!(first["turns"][0]["unlinked_command_completions"], 1);
+    import(&ab, first["selection"].as_str());
+    assert_eq!(
+        checkpoint::progress(&w, &runs[0])["unconfirmed"],
+        json!([{"first":4,"last":4}])
+    );
+    let prefix = snapshot(&w, &runs);
+    fs::write(&source, log).unwrap();
+    let dry = import(&c, None);
+    assert_independent_c(&dry);
+    assert_eq!(snapshot(&w, &runs), prefix);
+    let key = dry["selection"].as_str().unwrap();
+    assert_eq!(import(&c, Some(key))["turns"], dry["turns"]);
+    let saved = snapshot(&w, &runs);
+    let added = saved[0].strip_prefix(&prefix[0]).unwrap();
+    let new_requests = added
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|event| event["event_type"] == "request_completed")
+        .count();
+    assert_eq!(new_requests, 1);
+    for input in [&ab, &c] {
+        let replay = import(input, None);
+        assert_eq!(
+            import(input, replay["selection"].as_str())["events_written"],
+            0
+        );
+    }
+    assert_eq!(snapshot(&w, &runs), saved);
+    let report = success(command(&w, &["report", "task", &work_item("one")]));
+    assert_eq!(report["tool_total_attempts"], 1);
+    assert_eq!(report["outcomes"]["tools"]["results"], json!({"pending":1}));
+    assert_eq!(report["request_coverage"]["observed_request_count"], 3);
 }
 
 #[test]
