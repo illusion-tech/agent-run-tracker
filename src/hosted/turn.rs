@@ -548,15 +548,22 @@ impl Activity {
                     if has_gap(&gaps, to, *n) {
                         return Err(Reason::Turn);
                     }
-                    commands.verify(
-                        e,
-                        &thread,
-                        owner,
-                        from,
-                        to,
-                        owners.get(&native_turn(&thread, owner)),
-                    )?;
-                    continue;
+                    if commands
+                        .verify(
+                            e,
+                            &thread,
+                            owner,
+                            from,
+                            to,
+                            owners.get(&native_turn(&thread, owner)),
+                        )?
+                        .is_some()
+                    {
+                        continue;
+                    }
+                    // An out-of-range launch may have no local activity here.
+                    // Let check_open disqualify the receiving root as proof.
+                    // An active selection still rejects the foreign item below.
                 }
             }
             prior.check_open(&record, &thread);
@@ -611,14 +618,17 @@ impl Activity {
                                 Some(to) if self.complete() && !has_gap(&gaps, to, n) => to,
                                 Some(_) => return Err(Reason::Turn),
                             };
-                            match commands.verify(
-                                &e,
-                                &thread,
-                                &turn,
-                                from,
-                                bound,
-                                end.map(|_| &self.command_items),
-                            )? {
+                            match commands
+                                .verify(
+                                    &e,
+                                    &thread,
+                                    &turn,
+                                    from,
+                                    bound,
+                                    end.map(|_| &self.command_items),
+                                )?
+                                .ok_or(Reason::Turn)?
+                            {
                                 commands::Join::Call(ordinal, status) => {
                                     if !self.running() || ordinal <= point {
                                         results.push((ordinal, status));

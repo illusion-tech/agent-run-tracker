@@ -106,6 +106,39 @@ fn read(w: &Workspace, run: &str, p: &Value, token: Option<&str>, extra: &[&str]
 }
 
 #[test]
+fn independent_c_v4_needs_no_unselected_nested_proof() {
+    let (w, id) = started("independent-c-v4");
+    let (_, c, log) = super::super::timeline::pages::independent_c();
+    fs::write(w.tree.join("cx.jsonl"), log).unwrap();
+    let page = &c["pages"][0];
+    let item = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["itemId"] == c["bindings"][0]["itemId"])
+        .unwrap();
+    let p = json!({"schema_version":4,"run_id":id,
+        "thread":{"threadId":page["thread"]["threadId"],"activeRunId":null},
+        "run":page["recentRuns"][2],"item":item});
+    let import = |key| success(read(&w, &id, &p, key, &[]));
+    let dry = import(None);
+    assert_eq!(dry["requests"], 1);
+    assert_eq!(
+        dry["binding"]["codex_turn"],
+        json!({"from":11,"to":14,"active_prefix":false})
+    );
+    assert_eq!(dry["binding"]["observed_usage"]["input_tokens"], 32);
+    assert_eq!(dry["binding"]["observed_usage"]["output_tokens"], 7);
+    assert_eq!(dry["binding"]["native_tools"]["attempts"], 0);
+    let key = dry["selection"].as_str().unwrap();
+    import(Some(key));
+    assert_eq!(import(Some(key))["events_written"], 0);
+    close(&w);
+    rebuild(&w);
+    assert_eq!(task(&w)["total_tokens"], 39);
+}
+
+#[test]
 fn a_single_turn_cannot_select_a_t3_delegate_as_root() {
     let (w, id) = started("turn-delegate");
     source(&w, &rows());
