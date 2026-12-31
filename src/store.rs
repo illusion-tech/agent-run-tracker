@@ -41,6 +41,7 @@ pub mod members;
 mod meter;
 pub mod metrics;
 pub mod outcomes;
+mod reuse;
 mod rewrites;
 pub mod run_state;
 pub mod t3;
@@ -2051,6 +2052,9 @@ impl TelemetryDb {
             admit(event, Path::new("待投影批次"), idx + 1)?;
         }
         self.atomically(|db| {
+            if !db.defer_recompute {
+                db.forget_sources()?;
+            }
             // File rebuilds already filter verified drafts. An incremental
             // batch must use the same snapshot, even after reopening SQLite
             // and even if no event would trigger a delegation check.
@@ -3962,9 +3966,11 @@ impl TelemetryDb {
     /// Rebuild for validation or an explicit sync. Read-only reports may still
     /// diagnose stale selections, but cannot charge them.
     pub fn rebuild_repo_dir(&mut self, dir: &Path) -> Result<usize, String> {
+        let sources = reuse::Sources::of(dir);
         self.atomically(|db| {
             let n = db.reload_repo_dir(dir, |_, _| {})?;
             db.validate_links().map_err(str::to_owned)?;
+            db.stamp(sources.as_ref(), n)?;
             Ok(n)
         })
     }

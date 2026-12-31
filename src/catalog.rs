@@ -63,7 +63,7 @@ const SUSPECT_STREAM: &str = "";
 
 /// What identifies one version of a Run file without reading it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Fingerprint {
+pub(crate) struct Fingerprint {
     len: i64,
     mtime_ns: i64,
     /// Volume and file identity: replacing a file changes it.
@@ -81,7 +81,7 @@ fn nanos(time: std::io::Result<std::time::SystemTime>) -> i64 {
 impl Fingerprint {
     /// The fingerprint of an open file, read through its handle so that it
     /// describes the same file whose contents are read next.
-    fn of(file: &File) -> std::io::Result<Self> {
+    pub(crate) fn of(file: &File) -> std::io::Result<Self> {
         let meta = file.metadata()?;
         let (file_id, changed_ns) = platform_identity(file, &meta)?;
         Ok(Self {
@@ -90,6 +90,36 @@ impl Fingerprint {
             file_id,
             changed_ns,
         })
+    }
+
+    /// When the file last changed, in nanoseconds of the Unix epoch.
+    pub(crate) fn changed_at_ns(&self) -> i64 {
+        #[cfg(windows)]
+        {
+            // `ChangeTime` counts 100 ns from 1601.
+            const UNIX_EPOCH_TICKS: i64 = 116_444_736_000_000_000;
+            self.changed_ns
+                .saturating_sub(UNIX_EPOCH_TICKS)
+                .saturating_mul(100)
+        }
+        #[cfg(unix)]
+        {
+            self.changed_ns
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            self.changed_ns.max(self.mtime_ns)
+        }
+    }
+
+    /// Add every part to a digest of several files.
+    pub(crate) fn hash(&self, hash: &mut sha2::Sha256) {
+        use sha2::Digest;
+        for part in [self.len, self.mtime_ns, self.changed_ns] {
+            hash.update(part.to_le_bytes());
+        }
+        hash.update((self.file_id.len() as u64).to_le_bytes());
+        hash.update(&self.file_id);
     }
 }
 
@@ -156,7 +186,7 @@ fn platform_identity(_: &File, meta: &fs::Metadata) -> std::io::Result<(Vec<u8>,
 
 /// Lossless key of a path relative to the data repository: the platform's
 /// native path bytes, never a lossy string.
-fn path_key(relative: &Path) -> Vec<u8> {
+pub(crate) fn path_key(relative: &Path) -> Vec<u8> {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;

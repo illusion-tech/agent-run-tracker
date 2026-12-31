@@ -1557,7 +1557,7 @@ fn load_db_for_query(
     let repo_dir = repos.join(repo_key(&repos, repo)?);
     let mut store = query_store(db_opt, cfg)?;
     let count = store
-        .load_repo_dir(&repo_dir)
+        .refresh_repo_dir(&repo_dir)
         .map_err(CliError::projection)?;
     Ok((store, count))
 }
