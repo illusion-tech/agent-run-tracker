@@ -191,13 +191,22 @@ source without native launch evidence.
 
 Keep the original JSONL, including line endings. For the root, ART
 rechecks the registered session and the digest of the full registered
-physical interval. Only matched requests inside it qualify. For a native
-child or host delegate, review the separate source interval from its first
-selected request row to its last. Confirm its own digest, request set and
-delegation. Parsing a prefix, a copied parent request, a neighboring turn
-or a late tool result cannot extend the set. A changed selection requires
-a fresh preview. An invalid launch, owner conflict or unreadable file
-stops that source.
+physical interval. For a native child or host delegate, the reviewed
+interval spans its selected requests and contributing metadata within the
+explicit launch range. Confirm its own digest, request set and delegation.
+Parsing a prefix, a copied parent request, a neighboring turn or a late
+tool result cannot extend the set. A changed selection requires a fresh
+preview. An invalid launch, owner conflict or unreadable file stops that
+source.
+
+A Codex request can take its model or effort from a turn context or a
+reconnected response. If any contributing row falls outside the reviewed
+interval, the preview reports `backfill_metadata_outside_interval`.
+ART keeps the merged measurement and withholds its receipt. For example,
+if lines 1–2 are registered and line 3 supplies a missing model, the
+request on line 2 stays unverified. A later identical repeat that adds
+no fields does not prevent verification. For a delegate, review its own
+authorized context rows explicitly when choosing the launch bounds.
 
 Inspect `timing.backfill_coverage.hosted_sources` in `report runs` for
 counts by native source. Repeating a confirmation skips existing receipts.

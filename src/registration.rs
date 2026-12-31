@@ -183,6 +183,14 @@ impl BackfillImport {
     }
 }
 
+/// A native row contributing metadata to a different request row.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostedPosition {
+    pub line: u64,
+    pub position: u64,
+}
+
 /// One physical JSONL row and the corresponding native request. These
 /// coordinates are independent of the T3 launch ordinal.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -190,6 +198,8 @@ impl BackfillImport {
 pub struct HostedRecord {
     pub line: u64,
     pub position: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependencies: Vec<HostedPosition>,
     pub record: PublicAnchor,
     pub member: PublicAnchor,
 }
@@ -199,6 +209,7 @@ impl HostedRecord {
         Self {
             line,
             position,
+            dependencies: Vec::new(),
             record: host.record_digest.clone(),
             member: PublicAnchor::derive(
                 "art-backfill-member-v1",
@@ -229,16 +240,38 @@ pub struct HostedBackfillImport {
 
 impl HostedBackfillImport {
     pub(crate) fn valid(&self) -> bool {
-        self.interval.first > 0
-            && !self.records.is_empty()
-            && self
-                .records
-                .iter()
-                .all(|r| (self.interval.first..=self.interval.last).contains(&r.line))
-            && self
-                .records
-                .windows(2)
-                .all(|pair| pair[0].line < pair[1].line && pair[0].position < pair[1].position)
+        if self.interval.first == 0 || self.records.is_empty() {
+            return false;
+        }
+        let range = self.interval.first..=self.interval.last;
+        let mut positions = BTreeMap::new();
+        let mut last = 0;
+        for row in &self.records {
+            if row.line <= last || !range.contains(&row.line) {
+                return false;
+            }
+            last = row.line;
+            positions.insert(row.line, row.position);
+        }
+        let requests = positions.clone();
+        for row in &self.records {
+            let mut previous = 0;
+            for d in &row.dependencies {
+                // Several requests may draw on the same turn context.
+                if self.reader != HostedReader::Codex
+                    || d.line <= previous
+                    || !range.contains(&d.line)
+                    || requests.contains_key(&d.line)
+                    || positions
+                        .insert(d.line, d.position)
+                        .is_some_and(|p| p != d.position)
+                {
+                    return false;
+                }
+                previous = d.line;
+            }
+        }
+        positions.values().is_sorted_by(|a, b| a < b)
     }
 
     fn matches(
@@ -271,7 +304,8 @@ impl HostedBackfillImport {
             let Some(host) = hosts.get(&key.encode()) else {
                 return false;
             };
-            if *row != HostedRecord::new(row.line, row.position, host) {
+            let binding = HostedRecord::new(row.line, row.position, host);
+            if row.record != binding.record || row.member != binding.member {
                 return false;
             }
             if host.agent_ref == "root" {

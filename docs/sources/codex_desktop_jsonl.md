@@ -68,6 +68,11 @@ A CLI measurement of the same thread blocks an ordinary Desktop
 measurement. A header, empty range or tool alone contributes no usage.
 Within a guarded selection, repeated copies of a response after a
 reconnect require one request witness. Incompatible copies are refused.
+For a [hosted backfill](../cli/runs.md#verify-a-t3-backfill), the first
+ordinal identifies the request. If another row supplies its model or
+effort, the receipt must cover that row and any contributing turn context
+as well. An identical repeat that supplies no metadata needs no extra
+evidence. Tool outcomes keep their own evidence rules.
 Verified revert suffixes distinguish new work at a reused ordinal.
 An ordinary aggregate cannot establish a separate contribution to
 a hosted selection on that thread, including after an offline merge.

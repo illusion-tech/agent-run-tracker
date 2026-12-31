@@ -2,9 +2,12 @@
 //! request to its launch. Only the original bytes have physical coordinates.
 use super::{Guard, Reason};
 use agent_run_tracker::{
+    adapters::codex,
     execution::{HostedMember, record_digest},
     identity::{PublicAnchor, RecordKey},
-    registration::{self, HostedBackfillImport, HostedReader, HostedRecord, Interval, Origin},
+    registration::{
+        self, HostedBackfillImport, HostedPosition, HostedReader, HostedRecord, Interval, Origin,
+    },
     schema::{EventEnvelope, EventPayload, ExecutionFact},
 };
 use serde::Deserialize;
@@ -40,9 +43,17 @@ fn locate(
     guard: &Guard,
     registered: Option<&Interval>,
     source: PublicAnchor,
+    dependencies: &BTreeMap<u64, BTreeSet<u64>>,
 ) -> Result<(Interval, PublicAnchor, BTreeMap<u64, u64>), Reason> {
     let raw = guard.planner_original.as_deref().unwrap_or(&guard.snapshot);
     let l = &guard.launch;
+    let mut required = BTreeSet::new();
+    for witness in &l.requests {
+        required.insert(witness.position);
+        if let Some(rows) = dependencies.get(&witness.position) {
+            required.extend(rows);
+        }
+    }
     let mut positions = BTreeMap::new();
     let mut first = None;
     let mut last = 0;
@@ -53,7 +64,7 @@ fn locate(
         let n = i as u64 + 1;
         let text = line.trim_start_matches('\u{feff}').trim();
         let mut selected = false;
-        if !text.is_empty() && positions.len() < l.requests.len() {
+        if !text.is_empty() && !required.is_empty() {
             let row: Position = serde_json::from_str(text).map_err(|_| Reason::Position)?;
             let p = if l.thread_id.is_some() {
                 row.ordinal
@@ -61,9 +72,11 @@ fn locate(
                 row.step_index
             }
             .ok_or(Reason::Position)?;
-            if p == l.requests[positions.len()].position {
+            if required.remove(&p) {
                 positions.insert(p, n);
-                selected = true;
+                // A delegate can review a contributing context or reconnect
+                // only within the explicitly authorized native launch range.
+                selected = (l.from..=l.to).contains(&p);
             }
         }
         if registered.map_or(selected, |r| (r.first..=r.last).contains(&n)) {
@@ -75,11 +88,11 @@ fn locate(
             end = offset + line.len();
         }
         offset += line.len();
-        if positions.len() == l.requests.len() && registered.is_none_or(|r| n >= r.last) {
+        if required.is_empty() && registered.is_none_or(|r| n >= r.last) {
             break;
         }
     }
-    if positions.len() != l.requests.len() || registered.is_some_and(|r| last != r.last) {
+    if !required.is_empty() || registered.is_some_and(|r| last != r.last) {
         return Err(Reason::Range);
     }
     let digest = public_digest(&raw.as_bytes()[start..end]);
@@ -109,6 +122,7 @@ impl Review {
         known: &HashMap<String, EventEnvelope>,
         facts: &[EventEnvelope],
         changed: &HashSet<String>,
+        diagnostics: Option<&codex::Diagnostics>,
     ) -> Result<Self, Reason> {
         let mut review = Self::default();
         let Some((registration, original, digest)) = known.values().find_map(|e| {
@@ -133,7 +147,14 @@ impl Review {
             .ok_or(Reason::Identity)?
             .clone();
         let root = l.agent_ref == "root";
-        let (interval, source_digest, positions) = locate(guard, root.then_some(original), source)?;
+        let empty = BTreeMap::new();
+        let dependencies = if l.thread_id.is_some() {
+            &diagnostics.ok_or(Reason::Native)?.request_dependencies
+        } else {
+            &empty
+        };
+        let (interval, source_digest, positions) =
+            locate(guard, root.then_some(original), source, dependencies)?;
         let problem = if l.history.is_some() {
             Some("unsupported_history")
         } else if root && registration::session_anchor(&l.session_id) != original.source {
@@ -150,10 +171,23 @@ impl Review {
             None
         };
         let mut records = Vec::new();
+        let range = interval.first..=interval.last;
         for (host, witness) in hosts.into_iter().zip(&l.requests) {
             let line = positions[&witness.position];
-            let gap = if !(interval.first..=interval.last).contains(&line) {
+            let mut record = HostedRecord::new(line, witness.position, host);
+            if let Some(rows) = dependencies.get(&witness.position) {
+                record.dependencies = rows
+                    .iter()
+                    .map(|&position| HostedPosition {
+                        line: positions[&position],
+                        position,
+                    })
+                    .collect();
+            }
+            let gap = if !range.contains(&line) {
                 Some("backfill_selection_outside_interval")
+            } else if record.dependencies.iter().any(|d| !range.contains(&d.line)) {
+                Some("backfill_metadata_outside_interval")
             } else if changed.contains(&host.record_id) {
                 Some("measurement_changed")
             } else {
@@ -162,7 +196,7 @@ impl Review {
             if let Some(reason) = gap {
                 review.gaps.insert(host.record_digest.clone(), reason);
             } else {
-                records.push(HostedRecord::new(line, witness.position, host));
+                records.push(record);
             }
         }
         review.windows.push(HostedBackfillImport {
