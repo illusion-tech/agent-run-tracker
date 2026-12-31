@@ -27,14 +27,18 @@ private. Nothing is published without a separate approval.
 | Operation | Consent |
 | --- | --- |
 | Record this session's Runs, commits and outcomes | Covered by the opt-in |
-| Read this session's own log or events and import its redacted usage, model and tool metadata locally | Covered by the opt-in. Do not ask again. |
-| Read another session, a delegated child, a compaction log or any other additional source | Ask, naming the source |
+| Read this session's own log or events and import its redacted usage, model and tool metadata locally | Covered by the opt-in for work that [began after consent](#consent-boundary). Do not ask again. |
+| Read another session, a delegated child, a compaction log or any other additional source | Ask, naming the source. A file or database that mixes sessions counts as one: a `--session` filter limits what is written, not what is read. |
 | Publish records, or enable auto-merge | Ask for each, as in [section 3.6](#36-preview-and-publish) |
 
 A setting that was already `true` may predate this scope. In the first
 reply, state that this session's usage will be collected and that the
-developer can decline. Continue without waiting for an answer. If they
-decline, import nothing and end the Run with `missing_usage`.
+developer can decline. Continue without waiting for an answer.
+
+An explicit refusal, earlier or later, overrides a stored `true`. Stop
+reading and importing from then on. If nothing was imported, end the Run
+with `missing_usage`. If usage was already recorded, keep it, declare the
+remaining gap and never describe it as uncollected.
 
 ### Publication mode
 
@@ -114,19 +118,41 @@ The opt-in is the permission to read and import this session's own source.
 Any other source needs its own authorization ([consent scope](#consent-scope)).
 Import before the first publication of the Run. Follow
 [the reader procedure](../../../skills/agent-run-tracker/references/ingestion.md#inspect-before-writing).
+Stay within the [consent boundary](#consent-boundary).
 Inspect the exact file, range, session, models and pending counts. Stop on
 any redaction violation. Preserve hosted evidence requirements. On a
 supporting pin, bind the direct preview to the destination, Run and month
 and confirm its private `selection` with `--expect-selection`. Review changed
 evidence again. Never finalize a growing file.
 
+#### Consent boundary
+
+Being the same session does not make its whole history importable. With a
+new opt-in, note the reader's native position when the answer arrives, such
+as the prompt, request, turn or ordinal that follows it. Import only units
+of this Run that began after consent. This overrides reader defaults that
+use no bounds or start at the first request of the task. `started_at_ms` of
+the Run does not prove where a request or turn began. If the setting was
+already `true` when the session began, the ordinary Run boundary applies.
+
+| Evidence | Action |
+| --- | --- |
+| Requests finished while the question was open, and later ones can be selected | Set the lower bound at the first unit after consent. Check in the preview that no earlier unit is selected. |
+| A request or turn spans the answer and cannot be split | Leave the whole unit out. Import the later units and declare `partial` with `uncertain_run_boundary`. |
+| The reader takes only the whole file, or the boundary cannot be proven | Import nothing. Declare `partial` with `missing_usage,uncertain_run_boundary`. |
+
+Tell the developer what was left out and why. Do not ask again for the
+units that consent already covers.
+
 ### 3.4 End
 
 End this Run with its actual outcome even if the work failed or stopped.
 Use `run readiness` and `--require-ready` when available. If the harness
-has a supported reader and the developer has not declined, import the usage
-first. Otherwise record `--completeness partial --gap-reason missing_usage`
-or the specific supported gap, and tell the developer why usage is missing.
+has a supported reader, the developer has not declined and a selection
+within the [consent boundary](#consent-boundary) can be proven, import that
+usage first. Otherwise record `--completeness partial` with
+`--gap-reason missing_usage` or the specific supported gap, and tell the
+developer why usage is missing. Never import a wider range to avoid a gap.
 Always retain the original ID. An explicit end
 leaves the pointer in place. [Clear only a verified ended pointer](../../../skills/agent-run-tracker/references/recovery.md#clear-a-pointer-after-end).
 Recheck the destination and verify `active: null`.
