@@ -105,6 +105,17 @@ pub(super) struct Verified {
     pub unlinked_commands: Vec<String>,
 }
 
+/// Local command activities of already verified launches, indexed by the
+/// native thread and root proved by each launch's own T3 anchor.
+pub(super) type CommandOwners = HashMap<PublicAnchor, HashSet<String>>;
+
+fn native_turn(thread: &str, turn: &str) -> PublicAnchor {
+    PublicAnchor::derive(
+        "art-codex-turn-v1",
+        &serde_json::to_string(&(thread, turn)).expect("native identity"),
+    )
+}
+
 #[derive(Deserialize)]
 struct Compacted {
     compaction_response_id: Option<String>,
@@ -257,7 +268,7 @@ impl PriorTurns {
     }
 
     // Keep checking the interrupted IDs through the end of the snapshot.
-    fn check(&mut self, record: &Record, thread: &str) -> Result<(), Reason> {
+    fn check_interrupted(&self, record: &Record) -> Result<(), Reason> {
         let (turn, root) = match record {
             Record::Reference(r) => (r.turn_id.as_ref(), r.root_turn_id.as_ref()),
             Record::Lifecycle(_, e) => (e.turn_id.as_ref(), e.root_turn_id.as_ref()),
@@ -269,13 +280,17 @@ impl PriorTurns {
         {
             return Err(Reason::Turn);
         }
+        Ok(())
+    }
+
+    fn check_open(&mut self, record: &Record, thread: &str) {
         // Ordinary closed history still needs only paired boundaries. Require
         // consistent items and usage on both sides of a missing terminal.
         if let Some(open) = &mut self.open {
             open.verified &= match record {
                 Record::Lifecycle(_, e) if e.kind == "item_completed" => {
-                    turn == Some(&open.id)
-                        && root.is_none_or(|id| id == &open.id)
+                    e.turn_id.as_ref() == Some(&open.id)
+                        && e.root_turn_id.as_ref().is_none_or(|id| id == &open.id)
                         && e.thread_id.as_deref() == Some(thread)
                 }
                 Record::Usage(_, r) => {
@@ -287,7 +302,13 @@ impl PriorTurns {
                 _ => true,
             };
         }
-        Ok(())
+    }
+
+    fn closed_window(&self, owner: &str, active: bool) -> Option<(u64, u64)> {
+        if !active && self.open.as_ref().is_none_or(|open| open.id == owner) {
+            return None;
+        }
+        self.closed.get(owner).copied()
     }
 }
 
@@ -397,6 +418,15 @@ impl Activity {
     }
 
     pub(super) fn resolve(&self, raw: &str, finalize: bool) -> Result<Launch, Reason> {
+        self.resolve_with_owners(raw, finalize, &CommandOwners::new())
+    }
+
+    pub(super) fn resolve_with_owners(
+        &self,
+        raw: &str,
+        finalize: bool,
+        owners: &CommandOwners,
+    ) -> Result<Launch, Reason> {
         let (id, kind) = self.anchor()?;
         if !self.complete() && finalize {
             return Err(Reason::Turn);
@@ -495,32 +525,48 @@ impl Activity {
         let mut results = Vec::new();
         let mut unlinked_commands = Vec::new();
         for record in records {
-            prior.check(&record, &thread)?;
+            prior.check_interrupted(&record)?;
+            // Attribute a delayed result before checking the integrity of the
+            // root that happened to be open when it was written. This applies
+            // equally to the selected turn and to intervening history.
+            if let Record::Lifecycle(n, e) = &record
+                && e.kind == "item_completed"
+                && e.turn_id.as_ref() != Some(&turn)
+            {
+                if e.root_turn_id.as_ref() == Some(&turn)
+                    || commands.claims(e, start, end)
+                    || e.item
+                        .as_ref()
+                        .and_then(|i| i.id.as_ref())
+                        .is_some_and(|id| self.command_items.contains(id))
+                {
+                    return Err(Reason::Turn);
+                }
+                if let Some(owner) = e.turn_id.as_deref()
+                    && let Some((from, to)) = prior.closed_window(owner, active)
+                {
+                    if has_gap(&gaps, to, *n) {
+                        return Err(Reason::Turn);
+                    }
+                    commands.verify(
+                        e,
+                        &thread,
+                        owner,
+                        from,
+                        to,
+                        owners.get(&native_turn(&thread, owner)),
+                    )?;
+                    continue;
+                }
+            }
+            prior.check_open(&record, &thread);
             match record {
                 Record::Reference(_) => {}
                 Record::Lifecycle(n, e) => {
                     let same = e.turn_id.as_ref() == Some(&turn);
                     if !same {
-                        if e.kind == "item_completed"
-                            && (e.root_turn_id.as_ref() == Some(&turn)
-                                || commands.claims(&e, start, end)
-                                || e.item
-                                    .as_ref()
-                                    .and_then(|i| i.id.as_ref())
-                                    .is_some_and(|id| self.command_items.contains(id)))
-                        {
-                            return Err(Reason::Turn);
-                        }
                         if active {
-                            // A previous command can finish while the next root is active.
-                            // Verify its owner without adding anything to this selection.
-                            let owner = e.turn_id.as_ref().ok_or(Reason::Turn)?;
-                            let &(from, to) = prior.closed.get(owner).ok_or(Reason::Turn)?;
-                            if has_gap(&gaps, to, n) {
-                                return Err(Reason::Turn);
-                            }
-                            commands.verify(&e, &thread, owner, from, to, None)?;
-                            continue;
+                            return Err(Reason::Turn);
                         }
                         if start.is_none() {
                             prior.observe(n, e, &thread, &gaps)?;
@@ -641,10 +687,7 @@ impl Activity {
         Ok(Launch {
             turn: Some(Verified {
                 host_run: PublicAnchor::derive("art-t3-run-v1", &self.run.run_id),
-                native_turn: PublicAnchor::derive(
-                    "art-codex-turn-v1",
-                    &serde_json::to_string(&(&thread, &turn)).expect("native identity"),
-                ),
+                native_turn: native_turn(&thread, &turn),
                 compactions,
                 commands: results,
                 unlinked_commands,

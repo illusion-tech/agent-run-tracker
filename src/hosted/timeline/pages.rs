@@ -55,6 +55,7 @@ struct Header {
 #[derive(Default)]
 pub(super) struct Identities {
     codex: HashSet<PublicAnchor>,
+    pub(super) codex_commands: super::CodexCommands,
     claude: HashSet<TranscriptRecord>,
     planners: HashSet<(String, u64)>,
     sends: HashSet<PublicAnchor>,
@@ -72,7 +73,9 @@ impl Identities {
     ) -> Result<String, Reason> {
         match run.engine() {
             Some(CODEX) => {
-                let launch = plan.codex(run, items, raw)?.launch;
+                let launch = plan
+                    .codex(run, items, raw, &mut self.codex_commands)?
+                    .launch;
                 let turn = launch.turn.ok_or(Reason::Turn)?;
                 if !self.codex.insert(turn.native_turn) {
                     return Err(Reason::Claim);

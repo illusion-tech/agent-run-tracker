@@ -191,6 +191,10 @@ the outcome unknown. An explicit result or exit code can establish
 the outcome. The notification timestamp supplies no execution time.
 Conflicting result records retain a tool conflict. Preview again and
 confirm on the original Run, even if another turn has started.
+If A finishes a command during B and B finishes one during C, each
+result is checked against the call in its own closed root. Neither
+result changes the integrity checks or the usage of the receiving turn.
+Interrupted roots and holes in the sequence still cannot prove ownership.
 
 **Nested commands in Codex 0.180.0 Code Mode.** A script can start a
 process whose `exec-` item ID differs from every outer call ID. Use
@@ -202,6 +206,12 @@ reports `unlinked_command_completions` on that turn. The command's
 outcome cannot establish the result of a script. No new attempt or
 duration enters the Run. The single-item projection alone cannot
 verify such a nested command.
+
+If a nested result arrives during the next turn, include both bindings
+in the same `--pages` interval with the same named source. ART first
+verifies the original launch's own anchor and local activity. It uses
+that proof only within the same segment, source snapshot and native
+thread. Only the original launch reports the unlinked completion.
 
 ### Earlier disconnects
 

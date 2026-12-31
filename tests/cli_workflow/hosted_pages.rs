@@ -74,6 +74,198 @@ fn sample() -> Value {
     serde_json::from_str(SAMPLE).unwrap()
 }
 
+// Each invocation closes during the following turn. The last turn has no tools.
+fn consecutive_commands(nested: bool) -> (Value, String) {
+    let count = if nested { 2 } else { 3 };
+    let mut input = sample();
+    input["toOrdinal"] = json!(count + 1);
+    input["pages"][0]["thread"]["runCount"] = json!(count + 1);
+    let sample: Vec<Value> = LOG
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let mut rows = vec![sample[0].clone()];
+    let mut late = None;
+    for i in 0..count {
+        let ordinal = i + 2;
+        let run = format!("run:thread:demo:ordinal:{ordinal}");
+        let message = format!("msg_example{ordinal:010}");
+        let item = format!("turn-item:provider:codex:native-item:{message}");
+        if i > 0 {
+            let page = &mut input["pages"][0];
+            page["recentRuns"].as_array_mut().unwrap().push(json!({
+                "ordinal":ordinal,"runId":run,"providerInstanceId":"studio","status":"completed"
+            }));
+            page["items"].as_array_mut().unwrap().push(json!({
+                "runId":run,"itemId":item,"type":"assistant_message"
+            }));
+            input["bindings"].as_array_mut().unwrap().push(json!({
+                "ordinal":ordinal,"driverKind":"codex","source":"cx",
+                "sessionId":"example-session","itemId":item
+            }));
+        }
+        let mut turn = sample[1..].to_vec();
+        for row in &mut turn {
+            row["payload"]["turn_id"] = json!(format!("turn-{i}"));
+            row["payload"]["root_turn_id"] = row["payload"]["turn_id"].clone();
+        }
+        turn[1]["payload"]["response_id"] = json!(format!("resp_private-{i}"));
+        turn[1]["payload"]["usage"] = json!({"input_tokens":30+i,"output_tokens":5+i});
+        turn[2]["payload"]["item"]["id"] = json!(message);
+        rows.extend_from_slice(&turn[..2]);
+        rows.extend(late.take());
+        if i + 1 < count {
+            let command = format!("exec-private-command-{i:04}");
+            let mut completion = turn[2].clone();
+            completion["payload"]["item"] =
+                json!({"type":"CommandExecution","id":command,"exit_code":0});
+            let call = if nested {
+                input["pages"][0]["items"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({
+                        "runId":run,"type":"command_execution",
+                        "itemId":format!("turn-item:provider:codex:native-item:{command}")
+                    }));
+                completion["payload"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("root_turn_id");
+                completion["payload"]["item"]["source"] = json!("unified_exec_startup");
+                completion["payload"]["item"]["process_id"] = json!("12345");
+                json!({"type":"custom_tool_call","name":"exec","id":"ctc_private-script",
+                    "status":"completed","call_id":"call_private-script","input":"private-input"})
+            } else {
+                json!({"type":"function_call","name":"shell_command","call_id":command,"arguments":"{}"})
+            };
+            rows.push(json!({"type":"response_item","payload":call}));
+            late = Some(completion);
+        }
+        rows.extend_from_slice(&turn[2..]);
+    }
+    let mut log = String::new();
+    for (n, row) in rows.iter_mut().enumerate() {
+        row["ordinal"] = json!(n);
+        log.push_str(&format!("{row}\n"));
+    }
+    (input, log)
+}
+
+fn check_consecutive_commands(nested: bool) {
+    let (w, id) = started("pages-consecutive-commands");
+    let runs = [id];
+    let sources = [("cx", "t3-codex.jsonl")];
+    let (input, log) = consecutive_commands(nested);
+    fs::write(w.tree.join(sources[0].1), &log).unwrap();
+    let before = snapshot(&w, &runs);
+    let plan = success(pages(&w, &input, &sources, &[], None));
+    assert_eq!(plan["required_runs"], 1);
+    assert_eq!(plan["gaps"], json!([]));
+    let dry = success(pages(&w, &input, &sources, &runs, None));
+    let key = Some(dry["selection"].as_str().unwrap());
+    let turns = dry["turns"].as_array().unwrap();
+    let bounds = if nested {
+        vec![(1, 5), (6, 10)]
+    } else {
+        vec![(1, 5), (6, 11), (12, 16)]
+    };
+    assert_eq!(turns.len(), bounds.len());
+    for (i, (turn, (from, to))) in turns.iter().zip(bounds).enumerate() {
+        assert_eq!(turn["ordinal"], i + 2);
+        assert_eq!(
+            turn["codex_turn"],
+            json!({"from":from,"to":to,"active_prefix":false})
+        );
+        assert_eq!(turn["requests"], 1);
+        assert_eq!(turn["observed_usage"]["input_tokens"], 30 + i);
+        assert_eq!(turn["observed_usage"]["output_tokens"], 5 + i);
+        let attempts = usize::from(i + 1 < turns.len());
+        let pending = usize::from(nested && i == 0);
+        assert_eq!(
+            turn["native_tools"],
+            json!({"attempts":attempts,"pending":pending,
+            "confirmed":attempts-pending,"unknown":0,"conflicts":0})
+        );
+        assert_eq!(
+            turn["unlinked_command_completions"].as_u64(),
+            (nested && i == 0).then_some(1)
+        );
+    }
+    if nested {
+        // A later selection cannot borrow an activity without its owner's binding.
+        let mut missing = input.clone();
+        missing["bindings"].as_array_mut().unwrap().remove(0);
+        reject(
+            pages(&w, &missing, &sources, &[], None),
+            "unverified_codex_turn",
+        );
+        reject(
+            pages(&w, &missing, &sources, &runs, key),
+            "unverified_codex_turn",
+        );
+        let mut other = input.clone();
+        other["bindings"][1]["source"] = json!("copy");
+        fs::write(w.tree.join("copy.jsonl"), &log).unwrap();
+        let snapshots = [sources[0], ("copy", "copy.jsonl")];
+        for targets in [&[][..], &runs[..]] {
+            reject(
+                pages(&w, &other, &snapshots, targets, None),
+                "unverified_codex_turn",
+            );
+        }
+        let mut foreign = input.clone();
+        foreign["pages"][0]["recentRuns"][1]["providerInstanceId"] = json!("other");
+        reject(
+            pages(&w, &foreign, &sources, &[], None),
+            "unverified_codex_turn",
+        );
+    } else {
+        // With only C selected, B is still a valid owner. Neither a forged
+        // completion from A nor a hole between A and its result can prove B.
+        let mut last = input.clone();
+        last["fromOrdinal"] = json!(4);
+        last["bindings"].as_array_mut().unwrap().drain(..2);
+        success(pages(&w, &last, &sources, &[], None));
+        let lines: Vec<Value> = log
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        for hole in [false, true] {
+            let mut bad = lines.clone();
+            if hole {
+                bad.remove(7);
+            } else {
+                bad[8]["payload"]["thread_id"] = json!("another");
+            }
+            fs::write(
+                w.tree.join(sources[0].1),
+                bad.iter().map(|r| format!("{r}\n")).collect::<String>(),
+            )
+            .unwrap();
+            reject(
+                pages(&w, &last, &sources, &[], None),
+                "unverified_codex_turn",
+            );
+        }
+        fs::write(w.tree.join(sources[0].1), log).unwrap();
+    }
+    assert_eq!(snapshot(&w, &runs), before);
+    let collect = || success(pages(&w, &input, &sources, &runs, key));
+    assert_eq!(collect()["turns"], dry["turns"]);
+    assert_eq!(collect()["events_written"], 0);
+    assert!(!snapshot(&w, &runs)[0].contains("private-"));
+}
+
+#[test]
+fn a_verified_nested_completion_during_the_next_turn_stays_with_its_owner() {
+    check_consecutive_commands(true);
+}
+
+#[test]
+fn consecutive_late_completions_leave_each_historical_owner_verifiable() {
+    check_consecutive_commands(false);
+}
+
 #[test]
 fn command_completion_on_either_side_of_task_complete_keeps_the_shipped_turn() {
     for late in [true, false] {
